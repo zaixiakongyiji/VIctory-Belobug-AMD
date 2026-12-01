@@ -47,7 +47,9 @@ if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 if ($PSBoundParameters.ContainsKey('FrameGen')) {
     # fidelityfx.rs accepts '1' (FSR 3 analytical FG) and '4' (FSR 4 ML FG); map '3' alias to '1'.
-    $settings.VICTORY_FIDELITYFX_FRAMEGEN = if ($FrameGen -eq '3') { '1' } else { $FrameGen }
+    $fgMode = if ($FrameGen -eq '3') { '1' } else { $FrameGen }
+    $settings.VICTORY_FIDELITYFX_FRAMEGEN = $fgMode
+    if ($fgMode -ne '0' -and -not $Fsr4K) { $settings.VICTORY_FSR_PC = '1' }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 

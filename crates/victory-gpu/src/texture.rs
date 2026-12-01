@@ -746,15 +746,15 @@ struct CardState {
     resource: usize,
     brought: u64,
     prev_card: u64,
-    /// `(list_ptr, write_seq, subs)` of the most recent list that ran its
-    /// deferred card-write step for this texture.
-    last_writer: Option<(usize, u64, u64)>,
+    /// `(list_rec, write_seq, subs)` of the most recent list recording that ran
+    /// its deferred card-write step for this texture.
+    last_writer: Option<(u64, u64, u64)>,
 }
 
 impl CardState {
-    fn note_card_write(&mut self, list_ptr: usize, write_seq: u64, subs: u64, whole: u64) {
+    fn note_card_write(&mut self, list_rec: u64, write_seq: u64, subs: u64, whole: u64) {
         match &mut self.last_writer {
-            Some((ptr, seq, cur)) if *ptr == list_ptr => {
+            Some((rec, seq, cur)) if *rec == list_rec => {
                 *seq = (*seq).max(write_seq);
                 *cur |= subs;
             }
@@ -762,20 +762,20 @@ impl CardState {
                 if let Some((_, _, old_subs)) = other.take() {
                     self.prev_card |= old_subs;
                 }
-                *other = Some((list_ptr, write_seq, subs));
+                *other = Some((list_rec, write_seq, subs));
             }
         }
         self.brought |= whole;
     }
 
     /// Returns `(left, card)` for a prelude upload of `mine` subresources
-    /// recorded on `list_ptr` at `rec_seq`. A list's own later card write does
-    /// not suppress its own prelude (the prelude executes ahead of the list),
-    /// while card writes submitted by earlier lists do.
-    fn skip_mask(&self, list_ptr: usize, rec_seq: u64, mine: u64) -> (u64, u64) {
+    /// recorded on `list_rec` at `rec_seq`. A list recording's own later card
+    /// write does not suppress its own prelude (the prelude executes ahead of
+    /// the list), while card writes submitted by earlier list recordings do.
+    fn skip_mask(&self, list_rec: u64, rec_seq: u64, mine: u64) -> (u64, u64) {
         let own_later = self
             .last_writer
-            .is_some_and(|(ptr, w_seq, _)| ptr == list_ptr && rec_seq < w_seq);
+            .is_some_and(|(rec, w_seq, _)| rec == list_rec && rec_seq < w_seq);
         let card = if own_later {
             self.prev_card
         } else {
@@ -791,25 +791,25 @@ impl CardState {
 }
 
 static CARD_STATE: Mutex<Option<HashMap<u64, CardState>>> = Mutex::new(None);
-/// `(list_ptr, host_texture_raw)` pairs that [`zeros`] initialized whole on
-/// `list_ptr` before a subsequent [`card_writes`].
-static ZEROED: Mutex<Option<std::collections::HashSet<(usize, usize)>>> = Mutex::new(None);
+/// `(list_rec, host_texture_raw)` pairs that [`zeros`] initialized whole on
+/// `list_rec` before a subsequent [`card_writes`].
+static ZEROED: Mutex<Option<std::collections::HashSet<(u64, usize)>>> = Mutex::new(None);
 
-fn note_card_write(serial: u64, resource: usize, list_ptr: usize, write_seq: u64, subs: u64, whole: u64) {
+fn note_card_write(serial: u64, resource: usize, list_rec: u64, write_seq: u64, subs: u64, whole: u64) {
     let mut map = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = map
         .get_or_insert_with(HashMap::new)
         .entry(serial)
         .or_insert_with(|| CardState { resource, ..CardState::default() });
     state.resource = resource;
-    state.note_card_write(list_ptr, write_seq, subs, whole);
+    state.note_card_write(list_rec, write_seq, subs, whole);
 }
 
-fn card_skip_mask(serial: u64, list_ptr: usize, rec_seq: u64, mine: u64) -> (u64, u64) {
+fn card_skip_mask(serial: u64, list_rec: u64, rec_seq: u64, mine: u64) -> (u64, u64) {
     let map = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
         .and_then(|m| m.get(&serial))
-        .map_or((0, 0), |s| s.skip_mask(list_ptr, rec_seq, mine))
+        .map_or((0, 0), |s| s.skip_mask(list_rec, rec_seq, mine))
 }
 
 fn note_brought(serial: u64, resource: usize, mask: u64) {
@@ -1016,7 +1016,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         copy,
         resource: resource as usize,
         on_demand,
-        list_ptr: list as *const HostList as usize,
+        list_rec: list.recording_id(),
         rec_seq: NEXT_REC_SEQ.fetch_add(1, Relaxed),
         skip: Arc::new([
             std::sync::atomic::AtomicU64::new(0),
@@ -1033,7 +1033,7 @@ pub(crate) struct PreludeUpload {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     resource: usize,
     on_demand: Option<crate::resource::OnDemand>,
-    list_ptr: usize,
+    list_rec: u64,
     rec_seq: u64,
     /// `[left, card]` bitmasks computed in [`Self::finish_refresh`] and read in
     /// [`Self::record`].
@@ -1061,7 +1061,7 @@ impl PreludeUpload {
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         let mine = (0..self.staging.footprints.len()).fold(0, |subs, i| subs | sub_bit(self.sub(i)));
-        let (left, card) = card_skip_mask(self.copy.serial, self.list_ptr, self.rec_seq, mine);
+        let (left, card) = card_skip_mask(self.copy.serial, self.list_rec, self.rec_seq, mine);
         self.skip[0].store(left, Relaxed);
         self.skip[1].store(card, Relaxed);
         if left != 0 && left == mine {
@@ -1295,7 +1295,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    let key = (list as *const HostList as usize, windows::core::Interface::as_raw(texture) as usize);
+    let key = (list.recording_id(), windows::core::Interface::as_raw(texture) as usize);
     ZEROED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1321,13 +1321,13 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         && title_written(texture)
     {
         ahead::listed(&copy);
-        let list_ptr = list as *const HostList as usize;
+        let list_rec = list.recording_id();
         let tex_raw = windows::core::Interface::as_raw(texture) as usize;
         let zeroed = ZEROED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
-            .is_some_and(|set| set.remove(&(list_ptr, tex_raw)));
+            .is_some_and(|set| set.remove(&(list_rec, tex_raw)));
         let subs = match level {
             Some(sub) => sub_bit(sub),
             None => EVERY_SUB,
@@ -1337,7 +1337,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         let serial = copy.serial;
         let res_key = resource as usize;
         list.defer_host(move || {
-            note_card_write(serial, res_key, list_ptr, write_seq, subs, whole);
+            note_card_write(serial, res_key, list_rec, write_seq, subs, whole);
         });
     }
     let Some(on_demand) = crate::resource::host_tiled(resource) else {
@@ -2861,35 +2861,39 @@ mod card_write_tests {
 
     /// A list's own prelude upload ahead of its card copy runs and initializes
     /// `brought`, while a stale upload recorded earlier on another list (or a
-    /// later recording) skips card-written subresources instead of overwriting
-    /// what the GPU baked.
+    /// recycled recording of the same list after `reset`) skips card-written
+    /// subresources instead of overwriting what the GPU baked.
     #[test]
     fn stale_cpu_upload_does_not_overwrite_card_written_subresources() {
         let mut state = CardState { resource: 0x1000, ..CardState::default() };
-        let list_a = 0xaaaausize;
-        let list_b = 0xbbbbusize;
+        let list_a_rec1 = 101u64;
+        let list_b_rec1 = 102u64;
         let mine = sub_bit(0) | sub_bit(1);
 
-        // List B recorded a prelude upload (seq 10) and then a partial GPU bake
-        // into subresource 0 (seq 11). On submission of List B, its deferred
-        // card-write step runs before its prelude `finish_refresh`: List B's own
-        // prelude must still run so the texture background is uploaded first.
-        state.note_card_write(list_b, 11, sub_bit(0), 0);
-        assert_eq!(state.skip_mask(list_b, 10, mine), (0, 0));
+        // List B (rec 102) recorded a prelude upload (seq 10) and then a partial
+        // GPU bake into subresource 0 (seq 11). On submission of List B, its
+        // deferred card-write step runs before its prelude `finish_refresh`:
+        // List B's own prelude must still run so the background is uploaded first.
+        state.note_card_write(list_b_rec1, 11, sub_bit(0), 0);
+        assert_eq!(state.skip_mask(list_b_rec1, 10, mine), (0, 0));
         state.note_brought(EVERY_SUB);
 
-        // List A recorded an earlier CPU upload (seq 5) and is submitted after
-        // List B: subresource 0 is left out, subresource 1 is still allowed.
-        assert_eq!(state.skip_mask(list_a, 5, mine), (sub_bit(0), sub_bit(0)));
-        // An upload of subresource 0 alone is completely left out (`left == mine`).
-        assert_eq!(state.skip_mask(list_a, 5, sub_bit(0)), (sub_bit(0), sub_bit(0)));
+        // List A (rec 101) recorded an earlier CPU upload (seq 5) and is submitted
+        // after List B: subresource 0 is left out, subresource 1 is still allowed.
+        assert_eq!(state.skip_mask(list_a_rec1, 5, mine), (sub_bit(0), sub_bit(0)));
+        assert_eq!(state.skip_mask(list_a_rec1, 5, sub_bit(0)), (sub_bit(0), sub_bit(0)));
 
-        // A later list C writes subresource 1 whole: both 0 and 1 are now
-        // protected against stale uploads from any list (including a recycled
-        // recording of List B with rec_seq > write_seq).
-        let list_c = 0xccccusize;
-        state.note_card_write(list_c, 20, sub_bit(1), EVERY_SUB);
-        assert_eq!(state.skip_mask(list_a, 5, mine), (mine, mine));
-        assert_eq!(state.skip_mask(list_b, 25, mine), (mine, mine));
+        // Suppose List B is recycled (`reset` assigns a new recording id 103) and
+        // records a new upload (seq 15) + partial bake into subresource 1 (seq 16).
+        // Because `list_rec` changed (103 != 102), subresource 0 from rec 102 is
+        // flushed into `prev_card` and MUST be skipped by rec 103's prelude, while
+        // subresource 1 (baked later in rec 103 itself) is still uploaded first.
+        let list_b_rec2 = 103u64;
+        state.note_card_write(list_b_rec2, 16, sub_bit(1), 0);
+        assert_eq!(state.skip_mask(list_b_rec2, 15, mine), (sub_bit(0), sub_bit(0)));
+
+        // Any subsequent recording sees both subresources 0 and 1 protected.
+        let list_c_rec1 = 104u64;
+        assert_eq!(state.skip_mask(list_c_rec1, 25, mine), (mine, mine));
     }
 }

@@ -2011,6 +2011,9 @@ pub(crate) struct HostList {
     /// `DEPTH_READ`) first-use texture transitions: reading a new texture does
     /// not invalidate already-ready SRV caches in the same pass.
     write_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic identifier unique to the current recording of this list
+    /// (assigned on creation and bumped on [`HostList::reset`]).
+    recording_id: std::sync::atomic::AtomicU64,
     resets: std::sync::atomic::AtomicU32,
     oom_retired: AtomicBool,
     /// Set when `pass_plane` runs mid-list inside `twin_use` so the next draw
@@ -4136,10 +4139,30 @@ fn insert_span_with_gap(spans: &mut Vec<(usize, usize)>, from: usize, to: usize,
     }
 }
 
+/// Maximum number of disjoint refresh sub-intervals kept per host copy in a
+/// single submission plan. When exceeded, the two adjacent sub-intervals
+/// separated by the smallest gap are merged first so the widest holes stay
+/// excluded.
+const MAX_REFRESH_SPANS_PER_SHADOW: usize = 64;
+
 /// Inserts `[from, to)` into a sorted list of disjoint refresh sub-intervals,
-/// coalescing gaps up to [`REFRESH_GAP_BYTES`].
+/// coalescing gaps up to [`REFRESH_GAP_BYTES`] and capping at
+/// [`MAX_REFRESH_SPANS_PER_SHADOW`].
 fn insert_refresh_span(spans: &mut Vec<(usize, usize)>, from: usize, to: usize) {
     insert_span_with_gap(spans, from, to, REFRESH_GAP_BYTES);
+    while spans.len() > MAX_REFRESH_SPANS_PER_SHADOW {
+        let mut best = 0usize;
+        let mut best_gap = usize::MAX;
+        for i in 0..spans.len() - 1 {
+            let gap = spans[i + 1].0.saturating_sub(spans[i].1);
+            if gap < best_gap {
+                best_gap = gap;
+                best = i;
+            }
+        }
+        spans[best].1 = spans[best].1.max(spans[best + 1].1);
+        spans.remove(best + 1);
+    }
 }
 
 /// Inserts `[from, to)` into a sorted list of exact refreshed intervals,
@@ -5451,6 +5474,7 @@ impl Host {
             coming: Mutex::default(),
             epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
             write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+            recording_id: std::sync::atomic::AtomicU64::new(next_epoch()),
             resets: std::sync::atomic::AtomicU32::new(0),
             oom_retired: AtomicBool::new(false),
             plane_clobbered: AtomicBool::new(false),
@@ -8069,10 +8093,16 @@ impl HostList {
         self.resets.load(Ordering::Relaxed) >= max_resets
     }
 
+    /// Monotonic identifier unique to the current recording of this list.
+    pub(crate) fn recording_id(&self) -> u64 {
+        self.recording_id.load(Ordering::Relaxed)
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
         self.resets.fetch_add(1, Ordering::Relaxed);
+        self.recording_id.store(next_epoch(), Ordering::Relaxed);
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -10237,6 +10267,25 @@ impl Batch {
             out += 1;
         }
         indices.truncate(out);
+        while indices.len() > MAX_REFRESH_SPANS_PER_SHADOW {
+            let mut best = 0usize;
+            let mut best_gap = usize::MAX;
+            for i in 0..indices.len() - 1 {
+                let a_to = self.refreshes[indices[i]].2;
+                let b_from = self.refreshes[indices[i + 1]].1;
+                let gap = b_from.saturating_sub(a_to);
+                if gap < best_gap {
+                    best_gap = gap;
+                    best = i;
+                }
+            }
+            let keep = indices[best];
+            let drop_pos = indices[best + 1];
+            self.refreshes[keep].2 = self.refreshes[keep].2.max(self.refreshes[drop_pos].2);
+            self.refreshes[drop_pos].1 = 0;
+            self.refreshes[drop_pos].2 = 0;
+            indices.remove(best + 1);
+        }
     }
 
     /// Before shaders are given a range of `shadow`'s copy: its pending
@@ -14111,6 +14160,30 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             .map(|(_, a, b)| (*a, *b))
             .collect();
         assert_eq!(queued, vec![(mid, mid + PAGE)]);
+
+        // Exceeding `MAX_REFRESH_SPANS_PER_SHADOW` (64) merges the smallest
+        // adjacent gaps first while preserving the widest hole.
+        let mut many = Vec::new();
+        let mut cap_batch = Batch::default();
+        for i in 0..70usize {
+            // First 69 spans separated by 300 KiB (> 256 KiB), plus one far tail span.
+            let at = if i == 69 {
+                BASE + SIZE - PAGE
+            } else {
+                BASE + i * (300 * 1024 + PAGE)
+            };
+            insert_refresh_span(&mut many, at, at + PAGE);
+            cap_batch.add(&shadow, at, PAGE);
+        }
+        assert_eq!(many.len(), super::MAX_REFRESH_SPANS_PER_SHADOW);
+        assert_eq!(many.last().copied(), Some((tail_a, tail_a + PAGE)));
+        let cap_live: Vec<(usize, usize)> = cap_batch
+            .refreshes
+            .iter()
+            .filter(|(_, a, b)| a < b)
+            .map(|(_, a, b)| (*a, *b))
+            .collect();
+        assert_eq!(cap_live.len(), super::MAX_REFRESH_SPANS_PER_SHADOW);
     }
 
     /// Multiple disjoint sub-intervals of the same `Shadow` must group into one

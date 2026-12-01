@@ -981,31 +981,65 @@ impl BufferSweep {
         self.evict_copies_matching(|shadow| std::sync::Arc::strong_count(shadow) == 1)
     }
 
-    /// Evicts only slots in `part` whose title record or live status no longer matches,
-    /// keeping unchanged slots intact so they skip `mirror()` and `buffer_copy()`.
+    /// 单遍清理并核验 `part` 分片内已缓存槽位：
+    /// - 已被绘制表接管或记录/存活状态不再匹配的槽位立即摘除；
+    /// - 仍有效且未变动的静态槽位按升序返回 `already_valid`，供后续 `slots.retain` O(1) 跳过，
+    ///   避免对同一分片重复读取客体描述符内存与 `quick_record_matches`；
+    /// - 静态未变 UAV 槽位同步续报 `unordered`（`picked::shown`），防止 16 帧周期内从动态写集合丢失。
     fn prune_stale_in_part(
         &mut self,
         part: u32,
+        frame: u64,
+        picked_on: bool,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
-    ) {
+        unordered: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    ) -> Vec<u32> {
+        self.prune_stale_in_part_with(
+            part,
+            picked_on,
+            unordered,
+            |slot| host.copied_tabled(slot, frame),
+            |slot, expected| {
+                heap.handle(slot)
+                    .is_some_and(|h| host.quick_record_matches(slot, h, expected))
+            },
+        )
+    }
+
+    fn prune_stale_in_part_with(
+        &mut self,
+        part: u32,
+        picked_on: bool,
+        unordered: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+        mut is_tabled: impl FnMut(u32) -> bool,
+        mut still_matches: impl FnMut(u32, u64) -> bool,
+    ) -> Vec<u32> {
         let step = HEAP_ROUND as usize;
         let mut idx = part as usize;
+        let mut already_valid = Vec::new();
         while idx < self.slot_info.len() {
             if let Some((old_key, old_from, old_to)) = self.slot_info[idx] {
-                let expected = self.slot_meta.get(idx).map_or(0, |m| m.0);
-                let still_valid = expected != 0
-                    && heap
-                        .handle(idx as u32)
-                        .is_some_and(|h| host.quick_record_matches(idx as u32, h, expected));
-                if !still_valid {
+                let slot = idx as u32;
+                let (expected, was_uav) = self.slot_meta.get(idx).copied().unwrap_or((0, false));
+                let still_valid =
+                    !is_tabled(slot) && expected != 0 && still_matches(slot, expected);
+                if still_valid {
+                    already_valid.push(slot);
+                    if was_uav
+                        && picked_on
+                        && let Some(entry) = self.copies.get(&old_key)
+                    {
+                        unordered.push((entry.copy.clone(), old_from, old_to));
+                    }
+                } else {
                     self.slot_info[idx] = None;
                     if let Some(m) = self.slot_meta.get_mut(idx) {
                         *m = (0, false);
                     }
                     self.active_views = self.active_views.saturating_sub(1);
                     if let Some(entry) = self.copies.get_mut(&old_key) {
-                        let (empty, became_dirty) = entry.remove_slot(idx as u32, old_from, old_to);
+                        let (empty, became_dirty) = entry.remove_slot(slot, old_from, old_to);
                         if empty {
                             self.copies.remove(&old_key);
                         } else if became_dirty {
@@ -1016,6 +1050,7 @@ impl BufferSweep {
             }
             idx += step;
         }
+        already_valid
     }
 
     fn set(
@@ -1492,6 +1527,54 @@ mod heap_range_tests {
         assert_eq!(sweep.copies.len(), 1);
     }
 
+    /// 验证 `BufferSweep::prune_stale_in_part_with` 单遍完成分片有效槽确认、静态 UAV 续报、
+    /// 绘制表接管剔除与过期槽清理，且不触碰其他 1/16 分片。
+    #[test]
+    fn buffer_sweep_prune_part_deduplicates_static_checks_and_renews_uav() {
+        const BASE: u64 = 0x3000_0000;
+        let mut backing = vec![0u8; 4096];
+        let shadow = crate::shadow::Shadow::unbacked(BASE, backing.as_mut_ptr(), 0x10_0000, false);
+
+        let mut sweep = BufferSweep::default();
+        // part = 3: 槽 3 (静态 SRV), 槽 19 (静态 UAV), 槽 35 (被绘制表接管), 槽 51 (记录已变/过期)
+        // part = 4: 槽 4 (其他分片，不得触碰)
+        sweep.set(3, Some((shadow.clone(), BASE, BASE + 0x1000)), 103, false);
+        sweep.set(19, Some((shadow.clone(), BASE + 0x2000, BASE + 0x3000)), 119, true);
+        sweep.set(35, Some((shadow.clone(), BASE + 0x4000, BASE + 0x5000)), 135, true);
+        sweep.set(51, Some((shadow.clone(), BASE + 0x6000, BASE + 0x7000)), 151, false);
+        sweep.set(4, Some((shadow.clone(), BASE + 0x8000, BASE + 0x9000)), 104, false);
+        assert_eq!(sweep.flush_dirty(), 5);
+
+        let mut unordered = Vec::new();
+        let mut match_calls = Vec::new();
+        let already_valid = sweep.prune_stale_in_part_with(
+            3,
+            true,
+            &mut unordered,
+            |slot| slot == 35,
+            |slot, expected| {
+                match_calls.push((slot, expected));
+                slot == 3 || slot == 19
+            },
+        );
+
+        assert_eq!(already_valid, vec![3, 19]);
+        // 槽 35 被绘制表接管后应短路，不应触发 `still_matches` 读客体内存。
+        assert_eq!(match_calls, vec![(3, 103), (19, 119), (51, 151)]);
+        // 仅静态 UAV 槽 19 续报 `picked::shown`。
+        assert_eq!(unordered.len(), 1);
+        assert_eq!((unordered[0].1, unordered[0].2), (BASE + 0x2000, BASE + 0x3000));
+        // 槽 35、51 已摘除；槽 3、19、4 保留。
+        assert!(sweep.has_slot(3));
+        assert!(sweep.has_slot(19));
+        assert!(!sweep.has_slot(35));
+        assert!(!sweep.has_slot(51));
+        assert!(sweep.has_slot(4));
+        assert_eq!(sweep.meta(35), (0, false));
+        assert_eq!(sweep.meta(51), (0, false));
+        assert_eq!(sweep.active_views, 3);
+    }
+
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
     /// makes them, incrementally vs from a flat table. Run with
     /// `--ignored --nocapture`.
@@ -1721,6 +1804,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let picked_on = crate::picked::on();
     let slots = {
         let _p2_sl = crate::phase2_prof::span(crate::phase2_prof::t::HBP_SLOTS);
+        let mut already_valid = Vec::new();
         let mut slots = if all {
             kept.clear_all();
             host.buffer_slots()
@@ -1732,7 +1816,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             let has_changed = !changed.is_empty();
             let mut slots = if spread {
                 let part = (kept.passes % HEAP_ROUND) as u32;
-                kept.prune_stale_in_part(part, heap, host);
+                already_valid = kept.prune_stale_in_part(part, frame, picked_on, heap, host, &mut unordered);
                 let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
                 if has_changed {
                     slots.extend(changed);
@@ -1753,8 +1837,18 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // Pre-filter slots owned by a draw table (`copied_tabled`) AND slots
         // whose descriptor record + host mirror + live generation are completely
         // unchanged since the last pass (skipping ~85% of `mirror()` + `buffer_copy()`!).
+        // `already_valid` 与 `slots` 均严格升序，双指针 O(1) 跳过已在 `prune_stale_in_part` 验过的静态槽。
+        let mut valid_pos = 0usize;
         let mut skipped = 0u64;
         slots.retain(|&index| {
+            while valid_pos < already_valid.len() && already_valid[valid_pos] < index {
+                valid_pos += 1;
+            }
+            if already_valid.get(valid_pos) == Some(&index) {
+                valid_pos += 1;
+                skipped += 1;
+                return false;
+            }
             if host.copied_tabled(index, frame) {
                 if kept.has_slot(index) {
                     kept.set(index, None, 0, false);
@@ -1830,8 +1924,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let written = picked_on && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), rkey, written))
     };
-    // Some slots at a time, on several threads.
-    const AT_A_TIME: usize = 256;
+    // 细粒度动态微批（64 槽）派发至 `victory-views`，压平高耗时 `mirror`/`buffer_copy` 长尾。
+    const AT_A_TIME: usize = 64;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
     if !parts.is_empty() {

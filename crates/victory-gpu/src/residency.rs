@@ -589,22 +589,46 @@ pub(crate) fn vram_keep_for(budget: u64, used: u64, base_keep_pct: u64, avail_co
     }
 }
 
-/// Dynamic replacement for `host::vram_keep` called by `resource::let_go_idle`:
-/// scales automatically by DXGI VRAM tier (`auto`) while still respecting manual
-/// `VICTORY_TEXTURE_KEEP_PERCENT` overrides and live host commit headroom.
-/// Setting `VICTORY_VRAM_MODE=legacy` delegates directly to `host::vram_keep`.
-pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+/// Returns `true` when `VICTORY_VRAM_MODE=legacy` selects the legacy fixed
+/// VRAM policy (`host::vram_keep` and `85%` room ceiling).
+pub(crate) fn legacy_vram_mode() -> bool {
     static LEGACY: OnceLock<bool> = OnceLock::new();
-    if *LEGACY.get_or_init(|| {
+    *LEGACY.get_or_init(|| {
         std::env::var("VICTORY_VRAM_MODE")
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("legacy"))
-    }) {
+    })
+}
+
+/// Pure texture-eviction helper matching [`vram_keep_for`] plus the `86 % -> 82 %`
+/// raw physical `LOCAL.used` hysteresis guardrail so fragmented texture-pool
+/// holes cannot suppress cold eviction when physical VRAM nears exhaustion.
+#[cfg(test)]
+pub(crate) fn vram_keep_for_with_raw(
+    budget: u64,
+    used: u64,
+    base_keep_pct: u64,
+    avail_commit: Option<u64>,
+    raw_used: Option<u64>,
+    prev_raw_pressure: bool,
+) -> ((u64, u64), bool) {
+    let eff = vram_keep_for(budget, used, base_keep_pct, avail_commit);
+    crate::host::apply_raw_local_guardrail(budget, eff, raw_used, prev_raw_pressure)
+}
+
+/// Dynamic replacement for `host::vram_keep` called by `resource::let_go_idle`:
+/// scales automatically by DXGI VRAM tier (`auto`) while still respecting manual
+/// `VICTORY_TEXTURE_KEEP_PERCENT` overrides, live host commit headroom, and the
+/// `86 % -> 82 %` raw physical `LOCAL.used` hysteresis guardrail.
+/// Setting `VICTORY_VRAM_MODE=legacy` delegates directly to `host::vram_keep`.
+pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    if legacy_vram_mode() {
         return crate::host::vram_keep(budget, used);
     }
     let base = base_texture_keep_percent();
     let commit = on().then(|| sample_commit(crate::host::coarse_ms()));
-    vram_keep_for(budget, used, base, commit)
+    let eff = vram_keep_for(budget, used, base, commit);
+    crate::host::apply_latched_raw_local_guardrail(budget, eff)
 }
 
 #[cfg(test)]
@@ -725,5 +749,38 @@ mod tests {
         assert!(next_pressure_for_host(true, 300 * MIB, 3000 * MIB, 16 * GIB));
         assert!(!next_pressure_for_host(true, 300 * MIB, 4000 * MIB, 16 * GIB));
         assert!(!next_pressure_for_host(true, 384 * MIB, 2560 * MIB, 16 * GIB));
+    }
+
+    #[test]
+    fn auto_vram_keep_enforces_raw_local_guardrail_without_weakening_effective_tiers() {
+        let budget = 13_579 * MIB;
+        let effective = 10_925 * MIB; // ~80.5%, below 88% auto keep line on 16 GB GPU
+        let raw_high = 12_322 * MIB; // ~90.7%, above 86% raw entry line
+
+        // Without raw guardrail, auto 16 GB policy (88%) would sleep 600 s.
+        assert_eq!(vram_keep_for(budget, effective, 88, Some(8 * GIB)), (600_000, u64::MAX));
+        // With raw guardrail, soft eviction activates targeting 82%.
+        let ((idle_ms, evict), active) =
+            vram_keep_for_with_raw(budget, effective, 88, Some(8 * GIB), Some(raw_high), false);
+        assert!(active);
+        assert_eq!(idle_ms, 5_000);
+        assert_eq!(evict, raw_high - (budget / 100 * crate::host::VRAM_RAW_SOFT_EXIT_PCT));
+
+        // Hysteresis stays latched at 84% raw and clears at 82% raw.
+        let ((idle_hold, _), active_hold) =
+            vram_keep_for_with_raw(budget, effective, 88, Some(8 * GIB), Some(budget / 100 * 84), true);
+        assert!(active_hold);
+        assert_eq!(idle_hold, 5_000);
+        let ((idle_exit, _), active_exit) =
+            vram_keep_for_with_raw(budget, effective, 88, Some(8 * GIB), Some(budget / 100 * 82), true);
+        assert!(!active_exit);
+        assert_eq!(idle_exit, 600_000);
+
+        // Stricter commit-stepped hard tier (3_000 ms) is never weakened by raw soft tier.
+        let ((idle_hard, evict_hard), active_hard) =
+            vram_keep_for_with_raw(100 * GIB, 80 * GIB, 83, Some(GIB), Some(86 * GIB), false);
+        assert!(active_hard);
+        assert_eq!(idle_hard, 3_000);
+        assert_eq!(evict_hard, 80 * GIB - (100 * GIB / 100 * 56));
     }
 }

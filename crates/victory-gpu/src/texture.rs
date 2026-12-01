@@ -302,7 +302,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
-    let first = list.first_use(placed as usize);
+    list.first_use(placed as usize);
+    // An upload of this view from title memory earlier in the list has used
+    // `placed as usize` already: track alias copies under a separate key so a
+    // prior title-memory upload never suppresses the alias copy.
+    const ALIASED: usize = 1 << 61;
+    let first = list.first_use(ALIASED | placed as usize);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
@@ -320,6 +325,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && before.is_none() {
         return true;
     }
+    before_card_copy(placed);
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
@@ -630,6 +636,7 @@ static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::ne
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
+    before_card_copy(resource);
     let new = {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default).insert(resource as usize)
@@ -702,6 +709,122 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
+/// A list is about to record a write of `resource`'s host copy by a copy or a
+/// resolve: an upload on its way on the copy queue lands first, and none is
+/// taken after it ([`ahead`]). It would land on what the card wrote.
+fn before_card_copy(resource: This) {
+    if let Some(copy) = crate::resource::host_copy(resource)
+        && title_written(&copy.texture)
+    {
+        ahead::listed(&copy);
+    }
+}
+
+/// Bits that tell subresources apart; the last one stands for all the rest.
+const SUBS: u32 = 64;
+/// Every subresource.
+const EVERY_SUB: u64 = u64::MAX;
+
+/// The bit of subresource `sub`.
+fn sub_bit(sub: u32) -> u64 {
+    1 << sub.min(SUBS - 1)
+}
+
+/// Uploads left out because a list submitted before them wrote their texture
+/// on the card, since the start.
+static LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic recording sequence for ordering uploads and card copies within
+/// the same command list recording.
+static NEXT_REC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Per-`HostTexture::serial` submission-time tracking of which subresources
+/// have been initialized (`brought`) and which have been written by GPU
+/// copy/resolve/alias commands (`prev_card` / `last_writer`).
+#[derive(Default)]
+struct CardState {
+    resource: usize,
+    brought: u64,
+    prev_card: u64,
+    /// `(list_ptr, write_seq, subs)` of the most recent list that ran its
+    /// deferred card-write step for this texture.
+    last_writer: Option<(usize, u64, u64)>,
+}
+
+impl CardState {
+    fn note_card_write(&mut self, list_ptr: usize, write_seq: u64, subs: u64, whole: u64) {
+        match &mut self.last_writer {
+            Some((ptr, seq, cur)) if *ptr == list_ptr => {
+                *seq = (*seq).max(write_seq);
+                *cur |= subs;
+            }
+            other => {
+                if let Some((_, _, old_subs)) = other.take() {
+                    self.prev_card |= old_subs;
+                }
+                *other = Some((list_ptr, write_seq, subs));
+            }
+        }
+        self.brought |= whole;
+    }
+
+    /// Returns `(left, card)` for a prelude upload of `mine` subresources
+    /// recorded on `list_ptr` at `rec_seq`. A list's own later card write does
+    /// not suppress its own prelude (the prelude executes ahead of the list),
+    /// while card writes submitted by earlier lists do.
+    fn skip_mask(&self, list_ptr: usize, rec_seq: u64, mine: u64) -> (u64, u64) {
+        let own_later = self
+            .last_writer
+            .is_some_and(|(ptr, w_seq, _)| ptr == list_ptr && rec_seq < w_seq);
+        let card = if own_later {
+            self.prev_card
+        } else {
+            self.prev_card | self.last_writer.map_or(0, |(_, _, subs)| subs)
+        };
+        let left = mine & card & self.brought;
+        (left, card)
+    }
+
+    fn note_brought(&mut self, mask: u64) {
+        self.brought |= mask;
+    }
+}
+
+static CARD_STATE: Mutex<Option<HashMap<u64, CardState>>> = Mutex::new(None);
+/// `(list_ptr, host_texture_raw)` pairs that [`zeros`] initialized whole on
+/// `list_ptr` before a subsequent [`card_writes`].
+static ZEROED: Mutex<Option<std::collections::HashSet<(usize, usize)>>> = Mutex::new(None);
+
+fn note_card_write(serial: u64, resource: usize, list_ptr: usize, write_seq: u64, subs: u64, whole: u64) {
+    let mut map = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = map
+        .get_or_insert_with(HashMap::new)
+        .entry(serial)
+        .or_insert_with(|| CardState { resource, ..CardState::default() });
+    state.resource = resource;
+    state.note_card_write(list_ptr, write_seq, subs, whole);
+}
+
+fn card_skip_mask(serial: u64, list_ptr: usize, rec_seq: u64, mine: u64) -> (u64, u64) {
+    let map = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|m| m.get(&serial))
+        .map_or((0, 0), |s| s.skip_mask(list_ptr, rec_seq, mine))
+}
+
+fn note_brought(serial: u64, resource: usize, mask: u64) {
+    if mask == 0 {
+        return;
+    }
+    let mut map = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = map
+        .get_or_insert_with(HashMap::new)
+        .entry(serial)
+        .or_insert_with(|| CardState { resource, ..CardState::default() });
+    state.resource = resource;
+    state.note_brought(mask);
+}
+
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -718,6 +841,10 @@ pub(crate) fn forget(resource: usize) {
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
+    }
+    let mut card = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(card) = card.as_mut() {
+        card.retain(|_, state| state.resource != resource);
     }
 }
 
@@ -889,6 +1016,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         copy,
         resource: resource as usize,
         on_demand,
+        list_ptr: list as *const HostList as usize,
+        rec_seq: NEXT_REC_SEQ.fetch_add(1, Relaxed),
+        skip: Arc::new([
+            std::sync::atomic::AtomicU64::new(0),
+            std::sync::atomic::AtomicU64::new(0),
+        ]),
     });
 }
 
@@ -900,9 +1033,19 @@ pub(crate) struct PreludeUpload {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     resource: usize,
     on_demand: Option<crate::resource::OnDemand>,
+    list_ptr: usize,
+    rec_seq: u64,
+    /// `[left, card]` bitmasks computed in [`Self::finish_refresh`] and read in
+    /// [`Self::record`].
+    skip: Arc<[std::sync::atomic::AtomicU64; 2]>,
 }
 
 impl PreludeUpload {
+    /// The host subresource of footprint `i`.
+    fn sub(&self, i: usize) -> u32 {
+        self.staging.first - self.staging.level0 + i as u32
+    }
+
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         self.staging.memory()
@@ -911,8 +1054,30 @@ impl PreludeUpload {
     /// Called on the submitting thread after `self.staging.refresh()` has
     /// completed for this submission. Returns `Some(first_upload)` when the
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
+    ///
+    /// Subresources that a list submitted before wrote on the card (and whose
+    /// background was already brought) are left out so a stale CPU upload
+    /// cannot overwrite what the GPU baked or copied.
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        let mine = (0..self.staging.footprints.len()).fold(0, |subs, i| subs | sub_bit(self.sub(i)));
+        let (left, card) = card_skip_mask(self.copy.serial, self.list_ptr, self.rec_seq, mine);
+        self.skip[0].store(left, Relaxed);
+        self.skip[1].store(card, Relaxed);
+        if left != 0 && left == mine {
+            let n = LEFT_OUT.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    texture = format_args!("{:#x}", self.resource),
+                    "an upload submitted behind a list that wrote its texture on the card is left out"
+                );
+            }
+            if self.staging.first == self.staging.level0 && self.copy.grown.swap(false, Relaxed) {
+                crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
+            }
+            return None;
+        }
         let last = self.staging.last.lock().unwrap_or_else(|e| e.into_inner());
         let Some(first_upload) = last.claim(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
@@ -945,10 +1110,16 @@ impl PreludeUpload {
             if waiting {
                 crate::descriptor::host::levels_waiting(self.staging.memory as u64);
             }
-        } else {
+        } else if left == 0 {
             *self.staging.holds.lock().unwrap_or_else(|e| e.into_inner()) =
                 hash.map(|hash| (self.staging.first, hash));
         }
+        let whole = if self.staging.first == self.staging.level0 {
+            EVERY_SUB
+        } else {
+            mine & !sub_bit(SUBS)
+        };
+        note_brought(self.copy.serial, self.resource, whole & !left);
         Some(first_upload)
     }
 
@@ -956,25 +1127,38 @@ impl PreludeUpload {
     /// (the prelude command list). `self.copy.texture` must already be in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
     pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let left = self.skip[0].load(Relaxed);
+        let card = self.skip[1].load(Relaxed);
         let texture = &self.copy.texture;
         // A host copy made whole from the store (`crate::texstore`): its larger
-        // levels, once, before the ones from title memory.
-        let prefill = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // levels, once, before the ones from title memory. (Not over what the
+        // card wrote.)
+        let prefill = if card != 0 {
+            None
+        } else {
+            self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take()
+        };
         if let Some((levels, bytes)) = prefill {
             let _p2_pf = crate::phase2_prof::span(crate::phase2_prof::t::PREL_PREFILL);
             if prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes) {
+                let prefilled_mask = (0..levels.min(SUBS - 1)).fold(0, |subs, level| subs | sub_bit(level));
+                note_brought(self.copy.serial, self.resource, prefilled_mask);
                 crate::texlate::whole(self.resource);
             }
         }
         // The staging buffer lives as long as `self.staging`, which the list's
         // deferred steps hold until the list is reset after GPU completion.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
+            if left & sub_bit(self.sub(i)) != 0 {
+                continue;
+            }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
+                    SubresourceIndex: self.sub(i),
                 },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1111,6 +1295,12 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    let key = (list as *const HostList as usize, windows::core::Interface::as_raw(texture) as usize);
+    ZEROED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(key);
 }
 
 /// Levels on demand (`crate::tiles`): the card itself is about to write
@@ -1120,11 +1310,36 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 /// submitted, ahead of it on the queue; the ones that have none yet are
 /// first written with zeros, here in the same list, so that what the
 /// card's write does not cover is not what the tiles' last owner left.
+/// Also records the submission-time card-write bitmask so stale CPU uploads
+/// submitted behind this list never overwrite what the GPU wrote.
 /// To be called before the list is brought to the state of that write.
 /// shortcut: two lists that write the same new level, submitted in the
 /// other order than recorded, lose the first one's write under the zeros
-/// of the other; so does an upload recorded and not yet submitted.
+/// of the other.
 pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resource, level: Option<u32>) {
+    if let Some(copy) = crate::resource::host_copy(resource)
+        && title_written(texture)
+    {
+        ahead::listed(&copy);
+        let list_ptr = list as *const HostList as usize;
+        let tex_raw = windows::core::Interface::as_raw(texture) as usize;
+        let zeroed = ZEROED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .is_some_and(|set| set.remove(&(list_ptr, tex_raw)));
+        let subs = match level {
+            Some(sub) => sub_bit(sub),
+            None => EVERY_SUB,
+        };
+        let whole = if level.is_none() || zeroed { EVERY_SUB } else { 0 };
+        let write_seq = NEXT_REC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let serial = copy.serial;
+        let res_key = resource as usize;
+        list.defer_host(move || {
+            note_card_write(serial, res_key, list_ptr, write_seq, subs, whole);
+        });
+    }
     let Some(on_demand) = crate::resource::host_tiled(resource) else {
         return;
     };
@@ -1642,9 +1857,14 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
+/// Most bytes [`fingerprint`] reads whole. It was 48 KiB, the three windows'
+/// size: the title's smallest tiled textures are 64 KiB, of which the windows
+/// leave 16 KiB unread, and what it wrote there alone was never found.
+const WHOLE_BYTES: usize = 64 << 10;
+
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
-/// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
-/// (a texture streams in whole mips; the small ones lie first). Read
+/// it up to [`WHOLE_BYTES`], else of 16 KiB at its start, its middle and its
+/// end (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
@@ -1655,13 +1875,13 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     let mut print = 0u128;
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
+        read.resize(WHOLE_BYTES, 0);
         let mut take = |from: usize, bytes: usize| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
         };
-        if len <= 3 * WINDOW {
+        if len <= WHOLE_BYTES {
             take(0, len);
         } else {
             take(0, WINDOW);
@@ -2601,5 +2821,75 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::{WHOLE_BYTES, fingerprint};
+
+    /// A byte changed anywhere in memory of up to 64 KiB changes its
+    /// fingerprint, also between the windows read of larger memory; of larger
+    /// memory one within the windows does.
+    #[test]
+    fn a_change_anywhere_in_64_kib_is_found() {
+        for len in [4096usize, 48 << 10, (48 << 10) + 4096, WHOLE_BYTES] {
+            let mut memory = vec![0x5au8; len];
+            let print = |m: &[u8]| fingerprint(m.as_ptr() as u64, m.len() as u64);
+            let before = print(&memory);
+            assert_eq!(print(&memory), before);
+            for at in (0..len).step_by(1024).chain([len - 1]) {
+                memory[at] ^= 1;
+                assert_ne!(print(&memory), before, "byte {at} of {len}");
+                memory[at] ^= 1;
+            }
+            assert_eq!(print(&memory), before);
+        }
+        let mut memory = vec![0x5au8; 1 << 20];
+        let before = fingerprint(memory.as_ptr() as u64, 1 << 20);
+        for at in [0, (16 << 10) - 1, 512 << 10, (1 << 20) - 1] {
+            memory[at] ^= 1;
+            assert_ne!(fingerprint(memory.as_ptr() as u64, 1 << 20), before, "byte {at}");
+            memory[at] ^= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod card_write_tests {
+    use super::{CardState, EVERY_SUB, sub_bit};
+
+    /// A list's own prelude upload ahead of its card copy runs and initializes
+    /// `brought`, while a stale upload recorded earlier on another list (or a
+    /// later recording) skips card-written subresources instead of overwriting
+    /// what the GPU baked.
+    #[test]
+    fn stale_cpu_upload_does_not_overwrite_card_written_subresources() {
+        let mut state = CardState { resource: 0x1000, ..CardState::default() };
+        let list_a = 0xaaaausize;
+        let list_b = 0xbbbbusize;
+        let mine = sub_bit(0) | sub_bit(1);
+
+        // List B recorded a prelude upload (seq 10) and then a partial GPU bake
+        // into subresource 0 (seq 11). On submission of List B, its deferred
+        // card-write step runs before its prelude `finish_refresh`: List B's own
+        // prelude must still run so the texture background is uploaded first.
+        state.note_card_write(list_b, 11, sub_bit(0), 0);
+        assert_eq!(state.skip_mask(list_b, 10, mine), (0, 0));
+        state.note_brought(EVERY_SUB);
+
+        // List A recorded an earlier CPU upload (seq 5) and is submitted after
+        // List B: subresource 0 is left out, subresource 1 is still allowed.
+        assert_eq!(state.skip_mask(list_a, 5, mine), (sub_bit(0), sub_bit(0)));
+        // An upload of subresource 0 alone is completely left out (`left == mine`).
+        assert_eq!(state.skip_mask(list_a, 5, sub_bit(0)), (sub_bit(0), sub_bit(0)));
+
+        // A later list C writes subresource 1 whole: both 0 and 1 are now
+        // protected against stale uploads from any list (including a recycled
+        // recording of List B with rec_seq > write_seq).
+        let list_c = 0xccccusize;
+        state.note_card_write(list_c, 20, sub_bit(1), EVERY_SUB);
+        assert_eq!(state.skip_mask(list_a, 5, mine), (mine, mine));
+        assert_eq!(state.skip_mask(list_b, 25, mine), (mine, mine));
     }
 }

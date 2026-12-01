@@ -48,6 +48,12 @@ pub(crate) struct Pending {
     /// the character head blend-shape map (`61e54e90adccaf6a`) permanently lose
     /// their output for the session if dropped on first bind.
     compute: bool,
+    /// Microseconds compute dispatches have waited for it, over all frames
+    /// ([`compute_each`]).
+    waited_us: AtomicU64,
+    /// The last frame whose wait for it was counted into `waited_us`, plus
+    /// one: the recording threads of a frame wait side by side.
+    counted_frame: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -89,6 +95,8 @@ impl Pending {
             key: digest.to_hex()[..32].to_owned(),
             key_bytes,
             used: AtomicBool::new(false),
+            waited_us: AtomicU64::new(0),
+            counted_frame: AtomicU64::new(0),
         }
     }
 
@@ -426,6 +434,26 @@ fn compute_budget() -> Duration {
     })
 }
 
+/// The most a compute pass's pipeline is waited for over all frames
+/// (`VICTORY_COMPUTE_WAIT_EACH_MS`; 10 s, 0: no end). One that is never made
+/// (a compiler that does not come back on it) would otherwise consume the full
+/// per-frame wait budget on every frame for the rest of the run.
+fn compute_each() -> Option<Duration> {
+    static EACH: OnceLock<Option<Duration>> = OnceLock::new();
+    *EACH.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_WAIT_EACH_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(10_000);
+        (millis != 0).then(|| Duration::from_millis(millis))
+    })
+}
+
+/// Time left of a pipeline's own wait limit `limit` after `waited` so far.
+fn pipeline_left(limit: Option<Duration>, waited: Duration) -> Duration {
+    limit.map_or(Duration::MAX, |each| each.saturating_sub(waited))
+}
+
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
     !screen_budget().is_zero() || !compute_budget().is_zero()
@@ -554,6 +582,30 @@ fn wait(p: &Pending, frame: u64) {
     if budget.is_zero() {
         return;
     }
+    wait_in_bucket(p, frame, bucket, budget, shared, compute, screen);
+}
+
+fn wait_in_bucket(
+    p: &Pending,
+    frame: u64,
+    bucket: usize,
+    budget: Duration,
+    shared: bool,
+    compute: bool,
+    screen: bool,
+) {
+    let own_left = if compute {
+        let left = pipeline_left(
+            compute_each(),
+            Duration::from_micros(p.waited_us.load(Ordering::Relaxed)),
+        );
+        if left.is_zero() {
+            return;
+        }
+        left
+    } else {
+        Duration::MAX
+    };
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now): 0 graphics, 1 screen passes, 2 compute.
     static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
@@ -563,7 +615,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = budget.saturating_sub(spent.1).min(own_left);
         if shared {
             spent.1 += left;
         }
@@ -588,6 +640,10 @@ fn wait(p: &Pending, frame: u64) {
     WAITERS.fetch_sub(1, Ordering::AcqRel);
     let waited = started.elapsed().min(left);
     waiting.end();
+    // (Once a frame, not once a thread: they wait at the same time.)
+    if compute && p.counted_frame.swap(frame.wrapping_add(1), Ordering::Relaxed) != frame.wrapping_add(1) {
+        p.waited_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -981,5 +1037,47 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    /// A compute pipeline that is never made is waited for until its own
+    /// limit is spent, then no more, frame after frame; the threads of one
+    /// frame that wait side by side count once.
+    #[test]
+    fn a_compute_pipeline_that_stays_being_made_is_not_waited_for_without_end() {
+        let Some(each) = compute_each() else { return };
+        let budget = Duration::from_millis(40);
+        let mut p = Pending::new(Vec::new(), None);
+        p.compute = true;
+        // Never queued, so never made.
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| wait_in_bucket(&p, u64::MAX - 200, 2, budget, false, true, false));
+            }
+        });
+        let one = Duration::from_micros(p.waited_us.load(Ordering::Relaxed));
+        assert!(
+            one >= Duration::from_millis(20) && one < Duration::from_millis(100),
+            "counted {one:?} for one frame of 40 ms"
+        );
+        // 20 ms of its limit left: that is all it gets.
+        p.waited_us.store(
+            each.saturating_sub(Duration::from_millis(20)).as_micros() as u64,
+            Ordering::Relaxed,
+        );
+        let started = Instant::now();
+        wait_in_bucket(&p, u64::MAX - 199, 2, Duration::from_millis(500), false, true, false);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "past its own limit: {:?}",
+            started.elapsed()
+        );
+        for frame in [u64::MAX - 198, u64::MAX - 197] {
+            let started = Instant::now();
+            wait_in_bucket(&p, frame, 2, Duration::from_millis(500), false, true, false);
+            assert!(
+                started.elapsed() < Duration::from_millis(10),
+                "waited again in frame {frame}"
+            );
+        }
     }
 }

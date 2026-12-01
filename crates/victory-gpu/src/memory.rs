@@ -199,6 +199,8 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    /// Of them, replaced by another one at the same address.
+    replaced: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -428,6 +430,15 @@ impl Memory {
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
 
+    /// Gives back one arena page owned only by a packed structure.
+    fn give_back(&mut self, page: u64) {
+        if let Some(held) = self.pages.remove(&page) {
+            self.free.push((held.copy, held.at));
+            // SAFETY: an entry of the directory, under the mutex.
+            unsafe { self.entry(page).write_volatile(0) };
+        }
+    }
+
     /// The packed structure at `address` is gone: the pages it alone had are
     /// given back.
     fn gone(&mut self, address: u64) {
@@ -436,10 +447,37 @@ impl Memory {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
-                self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
+                self.give_back(page);
+            }
+        }
+        self.stats.gone += 1;
+    }
+
+    /// The packed structure at `address` gave way to another one at the same
+    /// address ([`Memory::land`]): as [`Memory::gone`], but its pages stay
+    /// where they are, and the new structure of `len` bytes takes them as they
+    /// are (`VICTORY_BVH_KEEP_REPLACED=0`: given back, as before). Those past
+    /// its end are given back as ever.
+    ///
+    /// Given back and placed again they would go to other places in the
+    /// arenas, while the submission that lands the new structure has asked
+    /// the write watch already: the card's directory would still name the old
+    /// places when the builder unpacks the new structure there, and its
+    /// packed bytes would go up to the new ones, where nothing unpacks them
+    /// again; rays then walk packed bytes as nodes. VIctory-NVIDIA 49269a7,
+    /// MJ26 792c4c1a.
+    fn replaced(&mut self, address: u64, len: u64) {
+        self.stats.replaced += 1;
+        if !keep_replaced() {
+            return self.gone(address);
+        }
+        let Some(packed) = self.packed.remove(&address) else { return };
+        let last = (address + len - 1) / PAGE;
+        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
+            let Some(held) = self.pages.get_mut(&page) else { continue };
+            held.owners = held.owners.saturating_sub(1);
+            if held.owners == 0 && held.theirs && page > last {
+                self.give_back(page);
             }
         }
         self.stats.gone += 1;
@@ -602,7 +640,7 @@ impl Memory {
                 return;
             }
             if known.header != header {
-                self.gone(address);
+                self.replaced(address, len);
             }
         }
         let last = (address + len - 1) / PAGE;
@@ -784,7 +822,7 @@ impl Memory {
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
-             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
+             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went ({} replaced), \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
@@ -803,6 +841,7 @@ impl Memory {
             self.windows,
             s.packed_bytes >> 10,
             s.gone,
+            s.replaced,
             s.came[0],
             s.came[1],
             s.came[2],
@@ -990,6 +1029,26 @@ pub fn prepare_inputs(ranges: &[(u64, u64)], apply: bool) -> (u32, u32, u64) {
     (before, after, m.frame)
 }
 
+/// Free pages there are, at least, when a list that builds is recorded:
+/// [`SPARE`], or `VICTORY_ARENA_SPARE=<pages>`. A packed structure that comes
+/// at a submission takes its pages from these alone, and a page it finds no
+/// place for reads 0 while the builder unpacks it there.
+fn spare() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_ARENA_SPARE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(SPARE)
+    })
+}
+
+/// See [`Memory::replaced`].
+fn keep_replaced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BVH_KEEP_REPLACED").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
@@ -1031,7 +1090,7 @@ pub(crate) fn ready(
     if builds && size_copies() && asks_size(written, constants, threads) {
         SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(written[0] / 4096);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    while builds && m.free.len() < spare() && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -1414,5 +1473,39 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    /// A packed structure replaced at its address keeps its pages where they
+    /// are (the card's directory names them already), but for those past the
+    /// new one's end; one that is gone gives all of them back.
+    #[test]
+    fn a_structure_replaced_at_its_address_keeps_its_pages() {
+        let Some(mut m) = Memory::new() else {
+            return;
+        };
+        assert!(m.another());
+        let first = (1u64 << 32) / PAGE;
+        let pages = first..first + 3;
+        for page in pages.clone() {
+            let (copy, at) = m.free.pop().expect("arena page");
+            m.hold(page, at, copy);
+            let held = m.pages.get_mut(&page).unwrap();
+            (held.owners, held.theirs) = (1, true);
+        }
+        // SAFETY: directory entries of pages within the directory.
+        let entry = |m: &Memory, page: u64| unsafe { m.entry(page).read_volatile() };
+        let address = first * PAGE;
+        m.packed.insert(address, Packed { frame: 1, len: 3 * PAGE, header: 1 });
+        let before: Vec<_> = pages.clone().map(|p| entry(&m, p)).collect();
+        assert!(before.iter().all(|&e| e != 0));
+        m.replaced(address, 2 * PAGE);
+        assert_eq!(entry(&m, first), before[0]);
+        assert_eq!(entry(&m, first + 1), before[1]);
+        assert_eq!(entry(&m, first + 2), 0, "past the new one's end");
+        assert!(m.packed.is_empty() && m.pages[&first].owners == 0 && m.pages[&first].theirs);
+        m.pages.get_mut(&first).unwrap().owners = 1;
+        m.packed.insert(address, Packed { frame: 1, len: PAGE, header: 2 });
+        m.gone(address);
+        assert_eq!(entry(&m, first), 0);
     }
 }

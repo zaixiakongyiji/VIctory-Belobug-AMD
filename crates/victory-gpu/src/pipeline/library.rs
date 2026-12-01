@@ -214,24 +214,58 @@ enum Blob {
     Mapped(Mapped),
 }
 
+/// `Blob` 的磁盘来源，用于决定是否触发旧库无损迁移以及是否计入映射下文件替换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlobSource {
+    None,
+    /// 当前翻译指纹对应的 `host-pipelines-<hash>.bin`。
+    Hashed,
+    /// 旧版未分指纹的 `host-pipelines.bin`。
+    Legacy,
+}
+
 impl Blob {
-    /// The library file in `dir`: a library a save left beside it
-    /// ([`NEXT_FILE`]) takes its place first.
-    fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
-        if next.exists() && std::fs::rename(&next, &path).is_err() {
-            tracing::warn!("the host pipeline library saved last could not take the old one's place");
-        }
+    /// 读取或映射单个库文件路径；文件不存在或为空时返回 `Blob::None`。
+    fn from_path(path: &std::path::Path) -> Blob {
         if mapped()
-            && let Some(file) = Mapped::open(&path)
+            && let Some(file) = Mapped::open(path)
         {
             return Blob::Mapped(file);
         }
-        match std::fs::read(&path) {
+        match std::fs::read(path) {
             Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
             _ => Blob::None,
         }
+    }
+
+    /// 加载翻译指纹 `hash` 对应的库文件：
+    /// 1. 先尝试将残留的 `host-pipelines-<hash>.next` 就位并读取 `host-pipelines-<hash>.bin`；
+    /// 2. 若目标文件仍不存在或为空，则尝试合并旧版 `host-pipelines.next` 并回退读取 `host-pipelines.bin`。
+    fn of_hash(dir: &std::path::Path, hash: &str) -> (Blob, BlobSource) {
+        let hashed = library_path(dir, hash);
+        let hashed_next = next_path(dir, hash);
+        if hashed_next.exists() && std::fs::rename(&hashed_next, &hashed).is_err() {
+            tracing::warn!(
+                hash,
+                "the host pipeline library saved last could not take the old one's place"
+            );
+        }
+        let blob = Blob::from_path(&hashed);
+        if !blob.is_empty() {
+            return (blob, BlobSource::Hashed);
+        }
+
+        let legacy = dir.join(LEGACY_LIBRARY_FILE);
+        let legacy_next = dir.join(LEGACY_NEXT_FILE);
+        if legacy_next.exists() && std::fs::rename(&legacy_next, &legacy).is_err() {
+            tracing::warn!("the legacy host pipeline library saved last could not take the old one's place");
+        }
+        let legacy_blob = Blob::from_path(&legacy);
+        if !legacy_blob.is_empty() {
+            return (legacy_blob, BlobSource::Legacy);
+        }
+
+        (Blob::None, BlobSource::None)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -240,6 +274,10 @@ impl Blob {
             Blob::Held(bytes) => bytes,
             Blob::Mapped(file) => file.bytes(),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes().is_empty()
     }
 }
 
@@ -410,6 +448,10 @@ struct Library {
     library: ID3D12PipelineLibrary1,
     /// The blob the library was made from: it must outlive the library.
     _blob: Blob,
+    /// 当前进程着色器翻译指纹的前 16 位小写十六进制标识。
+    hash: String,
+    /// 本轮是否直接映射了 `host-pipelines-<hash>.bin`（仅此时就地保存才会替换映射下的底层文件）。
+    replaces_mapped_file: bool,
     /// Pipelines stored since the last save.
     added: AtomicU64,
     /// Stores share it and a save takes it alone: the size the library
@@ -442,14 +484,162 @@ fn one_call() -> Option<MutexGuard<'static, ()>> {
         .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-const LIBRARY_FILE: &str = "host-pipelines.bin";
-/// A saved library that could not replace [`LIBRARY_FILE`] while this run
-/// had it mapped (a system that refuses to replace a mapped file): the next
-/// start renames it over the library first ([`Blob::of`]).
-const NEXT_FILE: &str = "host-pipelines.next";
+/// 旧版未按翻译指纹隔离的库文件名（只读兜底与无损迁移来源，永不主动删除）。
+const LEGACY_LIBRARY_FILE: &str = "host-pipelines.bin";
+const LEGACY_NEXT_FILE: &str = "host-pipelines.next";
+/// 按着色器翻译指纹隔离的库文件名前缀与长度（`host-pipelines-<16位小写十六进制>.{bin,next,tmp}`）。
+const LIBRARY_PREFIX: &str = "host-pipelines-";
+const HASH_LEN: usize = 16;
+/// 磁盘上保留的最近翻译指纹库文件数量上限。
+const KEPT: usize = 3;
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
+
+/// 取 32 字节着色器翻译指纹的前 8 字节，格式化为 16 位小写十六进制字符串。
+fn translation_hash_hex(digest: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(HASH_LEN);
+    for &byte in &digest[..8] {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// 校验字符串是否为合法的 16 位小写十六进制翻译指纹。
+fn is_valid_hash(hash: &str) -> bool {
+    hash.len() == HASH_LEN && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn library_path(dir: &std::path::Path, hash: &str) -> PathBuf {
+    dir.join(format!("{LIBRARY_PREFIX}{hash}.bin"))
+}
+
+fn next_path(dir: &std::path::Path, hash: &str) -> PathBuf {
+    dir.join(format!("{LIBRARY_PREFIX}{hash}.next"))
+}
+
+fn tmp_path(dir: &std::path::Path, hash: &str) -> PathBuf {
+    dir.join(format!("{LIBRARY_PREFIX}{hash}.tmp"))
+}
+
+/// 严格解析 `host-pipelines-<16位小写十六进制>.{bin,next,tmp}` 文件名。
+/// 不符合该格式的共享缓存文件或旧版 `host-pipelines.bin` 一律返回 `None`。
+fn parse_hashed_library_name(file_name: &str) -> Option<(&str, &str)> {
+    let rest = file_name.strip_prefix(LIBRARY_PREFIX)?;
+    let (hash, ext) = rest.split_once('.')?;
+    if !is_valid_hash(hash) {
+        return None;
+    }
+    match ext {
+        "bin" | "next" | "tmp" => Some((hash, ext)),
+        _ => None,
+    }
+}
+
+/// 将已通过 `CreatePipelineLibrary` 校验的旧版 `host-pipelines.bin` 无损落盘为
+/// `host-pipelines-<hash>.bin`，不修改、截断或删除正在被映射的旧文件 inode。
+fn migrate_legacy_library(dir: &std::path::Path, hash: &str, fallback_bytes: &[u8]) -> std::io::Result<()> {
+    let legacy = dir.join(LEGACY_LIBRARY_FILE);
+    let target = library_path(dir, hash);
+
+    // 若目标路径恰好为 0 字节空文件，先移除空占位文件以便 hard_link 成功。
+    if std::fs::metadata(&target).is_ok_and(|m| m.len() == 0) {
+        let _ = std::fs::remove_file(&target);
+    }
+
+    if std::fs::hard_link(&legacy, &target).is_ok() {
+        return Ok(());
+    }
+
+    // 硬链接不可用时回退为复制到独立临时文件再原子重命名。
+    migrate_via_temp_file(&legacy, &target, fallback_bytes)
+}
+
+fn migrate_via_temp_file(
+    legacy: &std::path::Path,
+    target: &std::path::Path,
+    fallback_bytes: &[u8],
+) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".migrate-{}-{n}.tmp", std::process::id()));
+    let tmp = target.with_file_name(name);
+
+    let copied = std::fs::copy(legacy, &tmp)
+        .map(|_| ())
+        .or_else(|_| std::fs::write(&tmp, fallback_bytes));
+    let res = copied.and_then(|()| std::fs::rename(&tmp, target));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// 清理 `dir` 中超出 `kept` 上限的旧翻译指纹库文件及其残留 `.next`/`.tmp`。
+/// 仅处理严格匹配 `host-pipelines-<16位小写十六进制>.{bin,next,tmp}` 的文件，
+/// 始终保留 `current_hash`，绝不触碰旧版 `host-pipelines.bin` 及共享缓存文件。
+fn prune_old_libraries(dir: &std::path::Path, current_hash: &str, kept: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut bins: Vec<(String, std::time::SystemTime)> = Vec::new();
+    let mut sidecars: Vec<(String, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some((hash, ext)) = parse_hashed_library_name(name) else {
+            continue;
+        };
+        match ext {
+            "bin" => {
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                bins.push((hash.to_owned(), modified));
+            }
+            "next" | "tmp" => sidecars.push((hash.to_owned(), entry.path())),
+            _ => {}
+        }
+    }
+
+    let has_current_bin = bins.iter().any(|(h, _)| h == current_hash);
+    let mut others: Vec<_> = bins.into_iter().filter(|(h, _)| h != current_hash).collect();
+    // 按最后修改时间降序保留最新文件，时间相同时按 hash 降序保证结果确定。
+    others.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+
+    let other_limit = if has_current_bin {
+        kept.saturating_sub(1)
+    } else {
+        kept
+    };
+
+    let mut keep = HashSet::with_capacity(kept + 1);
+    keep.insert(current_hash.to_owned());
+    for (hash, _) in others.iter().take(other_limit) {
+        keep.insert(hash.clone());
+    }
+
+    for (hash, _) in others.iter().skip(other_limit) {
+        let path = library_path(dir, hash);
+        if let Err(e) = std::fs::remove_file(&path) {
+            tracing::debug!(path = %path.display(), error = %e, "could not remove old host pipeline library");
+        }
+    }
+    for (hash, path) in sidecars {
+        if !keep.contains(&hash) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
 
 /// The host's pipeline library, made on first use.
 ///
@@ -467,8 +657,11 @@ fn library() -> Option<&'static Library> {
             }
             let _opening = crate::timeline::span("pipeline: open the host pipeline library");
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
-            let library = open(&device, blob);
+            let hash = translation_hash_hex(&crate::shader_cache::translation());
+            let library = match DIR.get() {
+                Some(dir) => open_in_dir(&device, dir, &hash),
+                None => open(&device, Blob::None, BlobSource::None, None, hash),
+            };
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
@@ -477,32 +670,47 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
-/// The library in `blob`, or an empty one if the host rejects the blob (an
-/// adapter or driver change, damage).
-fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
-        }
-    };
-    if !blob.bytes().is_empty() {
+/// 从 `dir` 加载指定 `hash` 的库文件，并在校验与可能的旧库无损迁移完成后淘汰超额陈旧版本。
+fn open_in_dir(device: &ID3D12Device1, dir: &std::path::Path, hash: &str) -> Option<Library> {
+    let (blob, source) = Blob::of_hash(dir, hash);
+    let library = open(device, blob, source, Some(dir), hash.to_owned())?;
+    prune_old_libraries(dir, hash, KEPT);
+    Some(library)
+}
+
+/// 校验并加载 `blob`：若来自旧版 `host-pipelines.bin` 且被 `make` 接受，立即无损落盘为
+/// `host-pipelines-<hash>.bin`；若被拒绝则不迁移并释放 `blob`，回退创建空库。
+/// 返回 `(library, held_blob, replaces_mapped_file)`。
+fn load_and_migrate<L, E: std::fmt::Display>(
+    blob: Blob,
+    source: BlobSource,
+    dir: Option<&std::path::Path>,
+    hash: &str,
+    make: impl Fn(&[u8]) -> Result<L, E>,
+) -> Option<(L, Blob, bool)> {
+    if !blob.is_empty() {
         match make(blob.bytes()) {
             Ok(library) => {
-                let bytes = blob.bytes().len();
-                BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
-                if let Blob::Mapped(file) = &blob {
-                    VIEW[1].store(file.len, Ordering::Relaxed);
-                    VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
-                    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+                let is_mapped = matches!(blob, Blob::Mapped(_));
+                if source == BlobSource::Legacy
+                    && let Some(dir) = dir
+                {
+                    match migrate_legacy_library(dir, hash, blob.bytes()) {
+                        Ok(()) => tracing::info!(
+                            hash,
+                            bytes = blob.bytes().len(),
+                            "migrated legacy host pipeline library"
+                        ),
+                        Err(e) => tracing::warn!(
+                            hash,
+                            error = %e,
+                            "could not migrate legacy host pipeline library"
+                        ),
+                    }
                 }
-                return Some(Library {
-                    library,
-                    _blob: blob,
-                    added: AtomicU64::new(0),
-                    saving: RwLock::new(()),
-                });
+                // 仅当本轮直接映射目标 `host-pipelines-<hash>.bin` 时，就地保存才会替换映射下的文件。
+                let replaces_mapped_file = is_mapped && source == BlobSource::Hashed;
+                return Some((library, blob, replaces_mapped_file));
             }
             Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
         }
@@ -513,9 +721,46 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     // empty library is made: nothing reads them any more.
     drop(blob);
     let library = make(&[]).ok()?;
+    Some((library, Blob::None, false))
+}
+
+/// The library in `blob`, or an empty one if the host rejects the blob (an
+/// adapter or driver change, damage).
+fn open(
+    device: &ID3D12Device1,
+    blob: Blob,
+    source: BlobSource,
+    dir: Option<&std::path::Path>,
+    hash: String,
+) -> Option<Library> {
+    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
+        // SAFETY: the bytes outlive the library (kept beside it).
+        unsafe {
+            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
+        }
+    };
+    let (library, blob, replaces_mapped_file) = load_and_migrate(blob, source, dir, &hash, make)?;
+    if !blob.is_empty() {
+        let bytes = blob.bytes().len();
+        BLOB.store(bytes as u64, Ordering::Relaxed);
+        tracing::info!(
+            hash = %hash,
+            bytes,
+            mapped = matches!(blob, Blob::Mapped(_)),
+            migrated = source == BlobSource::Legacy,
+            "host pipeline library loaded"
+        );
+        if let Blob::Mapped(file) = &blob {
+            VIEW[1].store(file.len, Ordering::Relaxed);
+            VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
+            LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+        }
+    }
     Some(Library {
         library,
-        _blob: Blob::None,
+        _blob: blob,
+        hash,
+        replaces_mapped_file,
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
     })
@@ -689,6 +934,11 @@ fn save_seconds(value: Option<&str>) -> u64 {
     seconds.unwrap_or(20).max(5)
 }
 
+/// 判断本次就地保存是否替换了当前内存映射依赖的底层文件。
+fn should_count_replaced(in_place: bool, replaces_mapped_file: bool, mapped_view_active: bool) -> bool {
+    in_place && replaces_mapped_file && mapped_view_active
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and [`save_every`] has passed (or `now`). With no library
 /// (`VICTORY_LIBRARY=0`) nothing is written, the early and slow lists
@@ -730,7 +980,7 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    let tmp = tmp_path(dir, &library.hash);
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
@@ -764,11 +1014,17 @@ pub(crate) fn save(now: bool) {
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used_lock().read().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
-    if bytes > 0 && library_written.is_ok() {
-        // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
-        if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
+    let library_written = if bytes > 0 {
+        replace_library_hash(dir, &library.hash, &tmp)
+    } else {
+        Ok(false)
+    };
+    if bytes > 0
+        && let Ok(replaced_in_place) = library_written
+    {
+        // 仅当目标成功就地覆盖且无对应 `.next` 残留时，才视作就地替换。
+        let in_place = replaced_in_place && !next_path(dir, &library.hash).exists();
+        if should_count_replaced(in_place, library.replaces_mapped_file, VIEW[0].load(Ordering::Relaxed) != 0) {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
         }
@@ -778,6 +1034,7 @@ pub(crate) fn save(now: bool) {
                 if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
             )
         });
+        prune_old_libraries(dir, &library.hash, KEPT);
     }
     let slow: Vec<String> = slow_lock()
         .read()
@@ -786,10 +1043,12 @@ pub(crate) fn save(now: bool) {
         .map(|(key, ms)| format!("{key} {ms}"))
         .collect();
     let written = library_written
+        .map(|_| ())
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
         Ok(()) => tracing::info!(
+            hash = %library.hash,
             bytes,
             early = used.len(),
             made = MADE.load(Ordering::Relaxed),
@@ -830,14 +1089,22 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
     std::fs::write(tmp, &bytes)
 }
 
-/// Renames the written library `tmp` over the library's file in `dir`. This
-/// run may have that file mapped: Windows 11 replaces a mapped file, and
-/// the mapping goes on reading the old one for as long as a handle on it
-/// is open ([`holds`]; with none, only the pages in memory at that moment
-/// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start.
-fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+/// 将已写入的临时库文件 `tmp` 替换到 `host-pipelines-<hash>.bin`；
+/// 若系统拒绝覆盖正在映射的文件，则暂存为 `host-pipelines-<hash>.next` 供下次启动就位。
+/// 返回 `Ok(true)` 表示已就地覆盖 `.bin`，`Ok(false)` 表示暂存为 `.next`。
+fn replace_library_hash(dir: &std::path::Path, hash: &str, tmp: &std::path::Path) -> std::io::Result<bool> {
+    let target = library_path(dir, hash);
+    let next = next_path(dir, hash);
+    match std::fs::rename(tmp, &target) {
+        Ok(()) => {
+            // 成功就地覆盖 `.bin` 后清理可能遗留的旧 `.next`，避免下次启动被旧文件反覆盖。
+            if next.exists() {
+                let _ = std::fs::remove_file(&next);
+            }
+            Ok(true)
+        }
+        Err(_) => std::fs::rename(tmp, &next).map(|()| false),
+    }
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -955,6 +1222,9 @@ pub(crate) fn note_used(key: &str) {
 mod tests {
     use super::*;
 
+    const HASH_A: &str = "0123456789abcdef";
+    const HASH_B: &str = "fedcba9876543210";
+
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
         let a = name("graphics", b"root", &[b"vs", b"ps"], "state");
@@ -968,14 +1238,68 @@ mod tests {
     }
 
     #[test]
+    fn translation_hash_and_file_name_parsing() {
+        let mut digest = [0u8; 32];
+        digest[..8].copy_from_slice(&[0x00, 0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0xff]);
+        digest[8..].fill(0xaa);
+        let hex = translation_hash_hex(&digest);
+        assert_eq!(hex, "000a1b2c3d4e5fff");
+        assert!(is_valid_hash(&hex));
+        // 后 24 字节变化不影响前 8 字节截取结果。
+        digest[8..].fill(0x55);
+        assert_eq!(translation_hash_hex(&digest), hex);
+
+        assert_eq!(
+            parse_hashed_library_name("host-pipelines-0123456789abcdef.bin"),
+            Some((HASH_A, "bin"))
+        );
+        assert_eq!(
+            parse_hashed_library_name("host-pipelines-0123456789abcdef.next"),
+            Some((HASH_A, "next"))
+        );
+        assert_eq!(
+            parse_hashed_library_name("host-pipelines-0123456789abcdef.tmp"),
+            Some((HASH_A, "tmp"))
+        );
+
+        for rejected in [
+            "host-pipelines.bin",
+            "host-pipelines.next",
+            "host-pipelines-.bin",
+            "host-pipelines-0123456789ABCDEF.bin",
+            "host-pipelines-0123456789abcde.bin",
+            "host-pipelines-0123456789abcdef0.bin",
+            "host-pipelines-0123456789abcdeg.bin",
+            "host-pipelines-0123456789abcdef.bin.bak",
+            "host-pipelines-0123456789abcdef.txt",
+            "known-shaders.bin",
+            "known-pipelines.bin",
+            "early-pipelines.txt",
+            "slow-pipelines.txt",
+            "warm-done.txt",
+            "warm-bad.txt",
+        ] {
+            assert_eq!(parse_hashed_library_name(rejected), None, "should ignore {rejected}");
+        }
+    }
+
+    #[test]
     fn a_rejected_blob_gives_an_empty_library() {
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
             return; // no host GPU here
         };
-        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16))).expect("an empty library");
+        let library = open(
+            &device,
+            Blob::Held(b"not a pipeline library".repeat(16)),
+            BlobSource::Hashed,
+            None,
+            HASH_A.to_owned(),
+        )
+        .expect("an empty library");
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.library.GetSerializedSize() } > 0);
         assert!(matches!(library._blob, Blob::None));
+        assert!(!library.replaces_mapped_file);
     }
 
     /// A mapped file reads as the file's bytes, a file written through a
@@ -984,31 +1308,46 @@ mod tests {
     #[test]
     fn the_library_file_is_mapped_and_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LIBRARY_FILE);
-        assert!(matches!(Blob::of(dir.path()), Blob::None), "no file yet");
+        let path = library_path(dir.path(), HASH_A);
+        let (empty_blob, empty_src) = Blob::of_hash(dir.path(), HASH_A);
+        assert!(matches!(empty_blob, Blob::None), "no file yet");
+        assert_eq!(empty_src, BlobSource::None);
+
         std::fs::write(&path, b"").unwrap();
-        assert!(matches!(Blob::of(dir.path()), Blob::None), "an empty file");
+        let (zero_blob, zero_src) = Blob::of_hash(dir.path(), HASH_A);
+        assert!(matches!(zero_blob, Blob::None), "an empty file");
+        assert_eq!(zero_src, BlobSource::None);
+
         let old: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
         std::fs::write(&path, &old).unwrap();
-        let blob = Blob::of(dir.path());
+        let (blob, source) = Blob::of_hash(dir.path(), HASH_A);
+        assert_eq!(source, BlobSource::Hashed);
         assert!(matches!(blob, Blob::Mapped(_)) || !mapped());
         assert_eq!(blob.bytes(), &old[..]);
+
+        // 预先放入一份陈旧 `.next`，验证就地替换成功时会将其一并清除。
+        let stale_next = next_path(dir.path(), HASH_A);
+        std::fs::write(&stale_next, b"stale next").unwrap();
+
         // A save while the old file is mapped.
-        let tmp = path.with_extension("tmp");
+        let tmp = tmp_path(dir.path(), HASH_A);
         let new: Vec<u8> = (0..300_000u32).map(|i| (i * 7) as u8).collect();
         {
             let mut file = Mapped::create(&tmp, new.len()).expect("a new file, mapped");
             file.bytes_mut().copy_from_slice(&new);
         }
         assert_eq!(std::fs::read(&tmp).unwrap(), new);
-        replace_library(dir.path(), &tmp).unwrap();
+        let in_place = replace_library_hash(dir.path(), HASH_A, &tmp).unwrap();
         assert!(!tmp.exists());
+        assert_eq!(in_place, !stale_next.exists());
         // The mapping still reads the old library.
         assert_eq!(blob.bytes(), &old[..]);
         drop(blob);
         // The next start reads the new one, wherever the save left it.
-        assert_eq!(Blob::of(dir.path()).bytes(), &new[..]);
-        assert!(!dir.path().join(NEXT_FILE).exists());
+        let (reloaded, reloaded_src) = Blob::of_hash(dir.path(), HASH_A);
+        assert_eq!(reloaded_src, BlobSource::Hashed);
+        assert_eq!(reloaded.bytes(), &new[..]);
+        assert!(!next_path(dir.path(), HASH_A).exists());
     }
 
     /// The bytes at `at` of the pattern the test below writes.
@@ -1060,24 +1399,330 @@ mod tests {
     fn a_replaced_library_file_still_reads_from_the_disk() {
         const LEN: usize = 8 << 20;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LIBRARY_FILE);
+        let path = library_path(dir.path(), HASH_A);
         if !write_uncached(&path, LEN) {
             return; // no uncached writes here: nothing to show
         }
         let mapped = Mapped::open_holding(&path, true).expect("the file, mapped");
         // A save: the new library, renamed over the mapped one.
-        let tmp = path.with_extension("tmp");
+        let tmp = tmp_path(dir.path(), HASH_A);
         {
             let mut file = Mapped::create(&tmp, LEN).expect("a new file, mapped");
             file.bytes_mut().fill(0xEE);
         }
-        replace_library(dir.path(), &tmp).unwrap();
+        replace_library_hash(dir.path(), HASH_A, &tmp).unwrap();
         // Every page of the old mapping, read for the first time now.
         let mut expected = vec![0u8; 4096];
         for (page, bytes) in mapped.bytes().chunks(4096).enumerate() {
             pattern(page * 4096, &mut expected);
             assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
         }
+    }
+
+    #[test]
+    fn distinct_translation_hashes_are_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload_a = vec![0x11u8; 16_384];
+        let payload_b = vec![0x22u8; 24_576];
+        let updated_a = vec![0x33u8; 20_480];
+
+        let tmp_a = tmp_path(dir.path(), HASH_A);
+        std::fs::write(&tmp_a, &payload_a).unwrap();
+        assert!(replace_library_hash(dir.path(), HASH_A, &tmp_a).unwrap());
+
+        let tmp_b = tmp_path(dir.path(), HASH_B);
+        std::fs::write(&tmp_b, &payload_b).unwrap();
+        assert!(replace_library_hash(dir.path(), HASH_B, &tmp_b).unwrap());
+
+        let (blob_a, src_a) = Blob::of_hash(dir.path(), HASH_A);
+        let (blob_b, src_b) = Blob::of_hash(dir.path(), HASH_B);
+        assert_eq!(src_a, BlobSource::Hashed);
+        assert_eq!(src_b, BlobSource::Hashed);
+        assert_eq!(blob_a.bytes(), &payload_a[..]);
+        assert_eq!(blob_b.bytes(), &payload_b[..]);
+        drop(blob_a);
+        drop(blob_b);
+
+        // 仅更新 HASH_A，并在 HASH_B 旁放置待就位的 `.next`，验证彼此互不干扰。
+        std::fs::write(next_path(dir.path(), HASH_B), b"next-for-b").unwrap();
+        std::fs::write(&tmp_a, &updated_a).unwrap();
+        assert!(replace_library_hash(dir.path(), HASH_A, &tmp_a).unwrap());
+
+        let (reloaded_a, _) = Blob::of_hash(dir.path(), HASH_A);
+        assert_eq!(reloaded_a.bytes(), &updated_a[..]);
+        assert!(next_path(dir.path(), HASH_B).exists(), "HASH_A load must not touch HASH_B.next");
+        drop(reloaded_a);
+
+        // 加载 HASH_B 时才会合并 HASH_B.next，且不影响 HASH_A。
+        let (reloaded_b, _) = Blob::of_hash(dir.path(), HASH_B);
+        assert_eq!(reloaded_b.bytes(), b"next-for-b");
+        assert!(!next_path(dir.path(), HASH_B).exists());
+        assert_eq!(std::fs::read(library_path(dir.path(), HASH_A)).unwrap(), updated_a);
+    }
+
+    #[test]
+    fn legacy_library_migrates_losslessly_and_keeps_mapped_pages_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_bytes: Vec<u8> = (0..131_072u32).map(|i| (i.wrapping_mul(13) ^ 0x5a) as u8).collect();
+
+        // 目标指纹文件为空壳，且旧版仅有 `.next` 待合并。
+        std::fs::write(library_path(dir.path(), HASH_A), b"").unwrap();
+        std::fs::write(dir.path().join(LEGACY_NEXT_FILE), &legacy_bytes).unwrap();
+
+        let (blob, source) = Blob::of_hash(dir.path(), HASH_A);
+        assert_eq!(source, BlobSource::Legacy);
+        assert!(dir.path().join(LEGACY_LIBRARY_FILE).exists());
+        assert!(!dir.path().join(LEGACY_NEXT_FILE).exists());
+        assert_eq!(blob.bytes(), &legacy_bytes[..]);
+
+        // 校验通过后立即无损落盘 `host-pipelines-<hash>.bin`，且保留原 `host-pipelines.bin`。
+        let (accepted_len, held_blob, replaces_mapped) = load_and_migrate(
+            blob,
+            source,
+            Some(dir.path()),
+            HASH_A,
+            |bytes| Ok::<usize, &str>(bytes.len()),
+        )
+        .expect("library accepted");
+        assert_eq!(accepted_len, legacy_bytes.len());
+        assert!(!replaces_mapped, "legacy mapping should not be counted as replacing hashed target");
+        assert!(!should_count_replaced(true, replaces_mapped, true));
+        assert!(should_count_replaced(true, true, true));
+        assert!(!should_count_replaced(false, true, true));
+
+        let hashed_path = library_path(dir.path(), HASH_A);
+        assert_eq!(std::fs::read(&hashed_path).unwrap(), legacy_bytes);
+        assert_eq!(std::fs::read(dir.path().join(LEGACY_LIBRARY_FILE)).unwrap(), legacy_bytes);
+
+        // 本轮持有旧 Mapped 视图期间覆盖保存 `host-pipelines-<hash>.bin`，旧映射与旧文件均不受影响。
+        let new_bytes = vec![0x77u8; 65_536];
+        let tmp = tmp_path(dir.path(), HASH_A);
+        std::fs::write(&tmp, &new_bytes).unwrap();
+        assert!(replace_library_hash(dir.path(), HASH_A, &tmp).unwrap());
+        assert_eq!(held_blob.bytes(), &legacy_bytes[..]);
+        assert_eq!(std::fs::read(dir.path().join(LEGACY_LIBRARY_FILE)).unwrap(), legacy_bytes);
+        assert_eq!(std::fs::read(&hashed_path).unwrap(), new_bytes);
+        drop(held_blob);
+
+        // 独立验证回退路径（临时文件拷贝 + 原子 rename）无损落盘且不残留临时文件。
+        let fallback_target = library_path(dir.path(), HASH_B);
+        migrate_via_temp_file(&dir.path().join(LEGACY_LIBRARY_FILE), &fallback_target, &legacy_bytes).unwrap();
+        assert_eq!(std::fs::read(&fallback_target).unwrap(), legacy_bytes);
+        let leftover_tmp = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".migrate-"));
+        assert!(!leftover_tmp);
+    }
+
+    #[test]
+    fn legacy_mapped_migration_preserves_all_uncached_pages() {
+        const LEN: usize = 8 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join(LEGACY_LIBRARY_FILE);
+        if !write_uncached(&legacy_path, LEN) {
+            return;
+        }
+
+        let (blob, source) = Blob::of_hash(dir.path(), HASH_A);
+        assert_eq!(source, BlobSource::Legacy);
+        let (_, held_blob, replaces_mapped) = load_and_migrate(
+            blob,
+            source,
+            Some(dir.path()),
+            HASH_A,
+            |bytes| Ok::<usize, &str>(bytes.len()),
+        )
+        .expect("legacy library accepted");
+        assert!(!replaces_mapped);
+        assert_eq!(std::fs::metadata(library_path(dir.path(), HASH_A)).unwrap().len(), LEN as u64);
+
+        // 迁移后若同进程再次保存覆盖 `host-pipelines-<hash>.bin`，旧映射每一页仍必须完整可读。
+        let tmp = tmp_path(dir.path(), HASH_A);
+        {
+            let mut file = Mapped::create(&tmp, LEN).expect("a new file, mapped");
+            file.bytes_mut().fill(0xEE);
+        }
+        replace_library_hash(dir.path(), HASH_A, &tmp).unwrap();
+
+        let mut expected = vec![0u8; 4096];
+        for (page, bytes) in held_blob.bytes().chunks(4096).enumerate() {
+            pattern(page * 4096, &mut expected);
+            assert!(
+                bytes == &expected[..],
+                "page {page} of the migrated legacy mapping no longer reads as the old file"
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_legacy_library_is_not_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = b"corrupted legacy pipeline library payload".repeat(32);
+        std::fs::write(dir.path().join(LEGACY_LIBRARY_FILE), &corrupt).unwrap();
+
+        let (blob, source) = Blob::of_hash(dir.path(), HASH_A);
+        assert_eq!(source, BlobSource::Legacy);
+
+        let (loaded_len, held_blob, replaces_mapped) = load_and_migrate(
+            blob,
+            source,
+            Some(dir.path()),
+            HASH_A,
+            |bytes| {
+                if bytes.is_empty() {
+                    Ok(0usize)
+                } else {
+                    Err("rejected by driver")
+                }
+            },
+        )
+        .expect("fallback to empty library");
+
+        assert_eq!(loaded_len, 0);
+        assert!(matches!(held_blob, Blob::None));
+        assert!(!replaces_mapped);
+        assert!(
+            !library_path(dir.path(), HASH_A).exists(),
+            "rejected legacy file must not pollute hashed library path"
+        );
+        assert_eq!(std::fs::read(dir.path().join(LEGACY_LIBRARY_FILE)).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn real_device_validates_and_migrates_legacy_library() {
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return; // no host GPU here
+        };
+        let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
+            // SAFETY: 仅在测试作用域内有效，`held_blob` 晚于返回库释放。
+            unsafe {
+                device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
+            }
+        };
+
+        // 1. 合法旧库：驱动接受并立即迁移为 `host-pipelines-<HASH_A>.bin`。
+        let valid_dir = tempfile::tempdir().unwrap();
+        let empty_lib = make(&[]).expect("empty D3D12 pipeline library");
+        // SAFETY: a plain query on a live library.
+        let size = unsafe { empty_lib.GetSerializedSize() };
+        let legacy_valid = valid_dir.path().join(LEGACY_LIBRARY_FILE);
+        serialise(&empty_lib, &legacy_valid, size).unwrap();
+        drop(empty_lib);
+
+        let (blob, source) = Blob::of_hash(valid_dir.path(), HASH_A);
+        assert_eq!(source, BlobSource::Legacy);
+        let (lib, held_blob, replaces_mapped) =
+            load_and_migrate(blob, source, Some(valid_dir.path()), HASH_A, make).expect("valid legacy library");
+        assert!(!held_blob.is_empty());
+        assert!(!replaces_mapped);
+        assert!(library_path(valid_dir.path(), HASH_A).exists());
+        assert_eq!(
+            std::fs::read(library_path(valid_dir.path(), HASH_A)).unwrap(),
+            std::fs::read(&legacy_valid).unwrap()
+        );
+        drop(lib);
+        drop(held_blob);
+
+        // 2. 损坏旧库：驱动拒绝，回退空库且不生成 `host-pipelines-<HASH_B>.bin`。
+        let bad_dir = tempfile::tempdir().unwrap();
+        std::fs::write(bad_dir.path().join(LEGACY_LIBRARY_FILE), b"corrupt-d3d12-lib".repeat(16)).unwrap();
+        let (blob, source) = Blob::of_hash(bad_dir.path(), HASH_B);
+        assert_eq!(source, BlobSource::Legacy);
+        let (lib, held_blob, _) =
+            load_and_migrate(blob, source, Some(bad_dir.path()), HASH_B, make).expect("empty fallback");
+        assert!(matches!(held_blob, Blob::None));
+        assert!(!library_path(bad_dir.path(), HASH_B).exists());
+        drop(lib);
+    }
+
+    #[test]
+    fn prune_keeps_latest_three_plus_current_and_protects_shared_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_with_mtime = |path: PathBuf, content: &[u8], offset_secs: u64| {
+            std::fs::write(&path, content).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(base + std::time::Duration::from_secs(offset_secs)).unwrap();
+        };
+
+        let h1 = "1111111111111111"; // 最旧，但作为 current_hash 必须保留
+        let h2 = "2222222222222222"; // 应淘汰
+        let h3 = "3333333333333333"; // 应淘汰
+        let h4 = "4444444444444444"; // 次新，保留
+        let h5 = "5555555555555555"; // 最新，保留
+        let orphan = "aaaaaaaaaaaaaaaa";
+
+        for (i, h) in [h1, h2, h3, h4, h5].into_iter().enumerate() {
+            let secs = (i as u64 + 1) * 100;
+            write_with_mtime(library_path(dir.path(), h), format!("bin-{h}").as_bytes(), secs);
+            std::fs::write(next_path(dir.path(), h), format!("next-{h}")).unwrap();
+            std::fs::write(tmp_path(dir.path(), h), format!("tmp-{h}")).unwrap();
+        }
+        std::fs::write(next_path(dir.path(), orphan), b"orphan-next").unwrap();
+        std::fs::write(tmp_path(dir.path(), orphan), b"orphan-tmp").unwrap();
+
+        // 所有根目录共享缓存文件、旧版兜底文件及非规范命名文件均必须 100% 保护。
+        let protected = [
+            (LEGACY_LIBRARY_FILE, b"legacy-bin".as_slice()),
+            (LEGACY_NEXT_FILE, b"legacy-next".as_slice()),
+            ("known-shaders.bin", b"known-shaders".as_slice()),
+            ("known-pipelines.bin", b"known-pipelines".as_slice()),
+            ("early-pipelines.txt", b"early".as_slice()),
+            ("slow-pipelines.txt", b"slow".as_slice()),
+            ("warm-done.txt", b"warm-done".as_slice()),
+            ("warm-bad.txt", b"warm-bad".as_slice()),
+            ("host-pipelines-0123456789ABCDEF.bin", b"uppercase-ignored".as_slice()),
+            ("host-pipelines-short.bin", b"short-ignored".as_slice()),
+            ("host-pipelines-0123456789abcdef.txt", b"wrong-ext-ignored".as_slice()),
+        ];
+        for (name, content) in protected {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        }
+
+        prune_old_libraries(dir.path(), h1, KEPT);
+
+        // 保留集合：h1（当前活跃，尽管最旧）、h5（最新）、h4（次新），共 KEPT=3 个。
+        for kept in [h1, h4, h5] {
+            assert!(library_path(dir.path(), kept).exists(), "{kept}.bin should be kept");
+            assert!(next_path(dir.path(), kept).exists(), "{kept}.next should be kept");
+            assert!(tmp_path(dir.path(), kept).exists(), "{kept}.tmp should be kept");
+        }
+        // 超额旧版本与孤儿伴生文件应被清理。
+        for evicted in [h2, h3] {
+            assert!(!library_path(dir.path(), evicted).exists(), "{evicted}.bin should be pruned");
+            assert!(!next_path(dir.path(), evicted).exists(), "{evicted}.next should be pruned");
+            assert!(!tmp_path(dir.path(), evicted).exists(), "{evicted}.tmp should be pruned");
+        }
+        assert!(!next_path(dir.path(), orphan).exists(), "orphan .next should be pruned");
+        assert!(!tmp_path(dir.path(), orphan).exists(), "orphan .tmp should be pruned");
+
+        // 全部受保护文件 100% 完好无损。
+        for (name, content) in protected {
+            assert_eq!(
+                std::fs::read(dir.path().join(name)).unwrap(),
+                content,
+                "protected file {name} must stay intact"
+            );
+        }
+
+        // 场景二：当前活跃指纹尚无 `.bin`（仅有 `.next`），另有 4 个历史 `.bin`，保留最新 3 个且保护当前 `.next`。
+        let dir2 = tempfile::tempdir().unwrap();
+        let current_pending = "ffffffffffffffff";
+        for (i, h) in [h1, h2, h3, h4].into_iter().enumerate() {
+            write_with_mtime(library_path(dir2.path(), h), b"old", (i as u64 + 1) * 100);
+        }
+        std::fs::write(next_path(dir2.path(), current_pending), b"pending-next").unwrap();
+
+        prune_old_libraries(dir2.path(), current_pending, KEPT);
+        assert!(!library_path(dir2.path(), h1).exists(), "oldest of 4 should be pruned");
+        for kept in [h2, h3, h4] {
+            assert!(library_path(dir2.path(), kept).exists(), "{kept}.bin should stay");
+        }
+        assert!(
+            next_path(dir2.path(), current_pending).exists(),
+            "current hash pending .next must never be pruned"
+        );
     }
 
     #[test]

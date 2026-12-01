@@ -86,23 +86,29 @@ pub(super) fn stage() -> u32 {
 
 /// Whether a copy at its place in a list ([`place`]) is only in the way of
 /// what is done on the card in front of the lists if that stands behind it in
-/// them (`VICTORY_PLACED_ORDER=1`; off: wherever it stands), and a
-/// submission where it does is cut behind the copy's list ([`cut_for`]). Off:
-/// the case did not come up once in runs submit-1 to submit-3, so it has only
-/// its tests behind it.
+/// them (`VICTORY_PLACED_ORDER=1`, on by default; `=0` reverts to rejecting
+/// wherever it stands), and a submission where it does is cut behind the
+/// copy's list ([`cut_for`]).
 ///
 /// The fills of constant buffers read the title's ring (7,500 a frame in the
 /// opening), and one copy of a few hundred bytes a frame writes into it at its
 /// place in a list. The whole submission was refused for it, and stood 40 to
 /// 60 ms until the flights had landed (run n19).
+fn placed_order_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
 fn placed_order() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PLACED_ORDER") {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
+    *ON.get_or_init(|| placed_order_enabled(std::env::var_os("VICTORY_PLACED_ORDER").as_deref()))
 }
+
+/// `VICTORY_PLACED_ORDER` 诊断统计：`[0]` 跨 list 成功切分次数、`[1]` 同 list 真后继保守拒绝次数。
+static PLACED_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
@@ -219,7 +225,18 @@ enum Does {
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
-    Placed { dst: usize, src: usize, len: usize },
+    /// - `cpu_src`: 提交期在 CPU 侧读 `src` 填入上传中转缓冲（`Placed::from.is_some()`）；
+    /// - `waits_yes`: `Placed::waits(written) == Waits::Yes`，CPU 源读直接撞在途写，不可绕过等待；
+    /// - `waits_for_readers`: `Placed::waits(written) == Waits::ForReaders` 或目标为 `in_place`，
+    ///   提交期不把 `dst` 写入客体 CPU 内存，排在其后的任何 CPU 读 `dst` 都必须切分或保守等待。
+    Placed {
+        dst: usize,
+        src: usize,
+        len: usize,
+        cpu_src: bool,
+        waits_yes: bool,
+        waits_for_readers: bool,
+    },
     /// Anything, anywhere.
     Run,
 }
@@ -232,8 +249,8 @@ fn meet(a: (usize, usize), b: (usize, usize)) -> bool {
 /// what it does not).
 fn reads_writes(d: &Does) -> Option<((usize, usize), (usize, usize))> {
     match *d {
-        Does::Copy { dst, src, len, .. } => Some(((src, src + len), (dst, dst + len))),
-        Does::Fill { src, len, .. } => Some(((src, src + len), (0, 0))),
+        Does::Copy { dst, src, len, .. } => Some(((src, src.saturating_add(len)), (dst, dst.saturating_add(len)))),
+        Does::Fill { src, len, .. } => Some(((src, src.saturating_add(len)), (0, 0))),
         _ => None,
     }
 }
@@ -265,21 +282,33 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     let mut taken = vec![false; does.len()];
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let (mut has_copy, mut has_placed) = (false, false);
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
-            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
+            Does::Copy { asked, .. } => {
+                has_copy = true;
+                if asked {
+                    more.push(i);
+                }
+            }
+            Does::Fill { asked: true, .. } => more.push(i),
+            Does::Placed { .. } => has_placed = true,
             _ => {}
         }
     }
+    let mut taken_count = 0usize;
     while !more.is_empty() {
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
-            taken[i] = true;
+            if !taken[i] {
+                taken[i] = true;
+                taken_count += 1;
+            }
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
@@ -292,8 +321,12 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken_count > MOST {
             return Err("too many steps depend on it");
+        }
+        // 无任何 Copy 步骤时 `written` 恒为空且无任何写区间，首轮收集即收敛，跳过第二轮全表空扫。
+        if !has_copy {
+            break;
         }
         for (i, d) in does.iter().enumerate() {
             // A fill that cannot be taken is looked at below.
@@ -310,20 +343,51 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     // A copy at its place in a list comes after what is done in front of all
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
-    for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
-            && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
-        {
-            let (to, from) = ((dst, dst + len), (src, src + len));
-            let in_the_way = |i: usize| {
-                reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
+    if has_placed {
+        for (p, d) in does.iter().enumerate() {
+            let Does::Placed { dst, src, len, waits_yes, waits_for_readers, .. } = *d else {
+                continue;
             };
-            let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
-            *behind = found.map(|i| (p, i));
-            if !by_order || found.is_some() {
+            if waits_yes {
+                return Err("a copy at its place reads title memory flights may write on the CPU");
+            }
+            if len == 0 {
+                continue;
+            }
+            let (to, from) = ((dst, dst.saturating_add(len)), (src, src.saturating_add(len)));
+            let taken_touches = touched(&read, to) || touched(&written, to) || touched(&written, from);
+            let taken_in_the_way = |i: usize| {
+                taken[i]
+                    && reads_writes(&does[i])
+                        .is_some_and(|(r, w)| meet(r, to) || (w.0 < w.1 && (meet(w, to) || meet(w, from))))
+            };
+            // 当 `Placed` 命中在途写或目标为 `in_place`（提交期不会更新客体 CPU 内存 `dst`）时，
+            // 任何排在其后且留在 CPU 上读 `dst` 的步骤都会读到旧值，必须同样视为后继冲突。
+            let cpu_reads_dst = |i: usize| match does[i] {
+                Does::Copy { src, len, .. } | Does::Fill { src, len, .. } => {
+                    !taken[i] && meet((src, src.saturating_add(len)), to)
+                }
+                Does::Read { from, to: end, .. } => meet((from, end), to),
+                // 后继 `Placed` 只要在 CPU 侧读 `src`（`cpu_src` 填上传缓冲，或 `!p_deferred` 即 `free == true` 时
+                // `Placed::prepare` 读 CPU `src` 镜像写入客体 `dst`），就会读到或传递旧字节。
+                Does::Placed { src, len, cpu_src, waits_for_readers: p_deferred, .. }
+                    if cpu_src || !p_deferred =>
+                {
+                    meet((src, src.saturating_add(len)), to)
+                }
+                _ => false,
+            };
+            let found = (p + 1..does.len())
+                .find(|&i| (taken_touches && taken_in_the_way(i)) || (waits_for_readers && cpu_reads_dst(i)));
+            if found.is_some() || (!by_order && taken_touches) {
+                *behind = found.map(|i| (p, i));
                 return Err(BEHIND_PLACED);
             }
         }
+    }
+    // 无 Copy 写区间时不存在任何“后续 CPU 读依赖已取 Copy 写”与层级依赖，直接 O(taken) 产出 level 0。
+    if !has_copy {
+        return Ok((0..does.len()).filter(|&i| taken[i]).map(|i| (i, 0)).collect());
     }
     let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i]).collect();
     // What stays on the CPU and reads what an earlier taken copy writes
@@ -342,8 +406,15 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             Does::Read { from, to, .. } if touched(&behind, (from, to)) => {
                 return Err("a texture or expanded vertices read what it writes");
             }
-            Does::Fill { src, len, .. } if touched(&behind, (src, src + len)) => {
+            Does::Fill { src, len, .. } if touched(&behind, (src, src.saturating_add(len))) => {
                 return Err("a fill of memory the card cannot be given the bytes of reads what it writes");
+            }
+            // 当 `Placed` 在 CPU 侧读取 `src`（`cpu_src` 填上传中转缓冲，或 `free == true` 时 `Placed::prepare`
+            // 读 CPU `src` 镜像写入客体 `dst`）时，若前序已移至卡上的 Copy 写了 `src`，CPU 内存仍为旧值，必须保守拒绝。
+            Does::Placed { src, len, cpu_src, waits_for_readers, .. }
+                if len > 0 && (cpu_src || !waits_for_readers) && touched(&behind, (src, src.saturating_add(len))) =>
+            {
+                return Err("a copy at its place reads on the CPU what an earlier taken copy writes");
             }
             _ => {}
         }
@@ -525,10 +596,13 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 
 /// What the steps of `runs` do, which step each is (its list by address, its
 /// place in it), and any `FillTo` captured while the list lock is already held
-/// (avoiding thousands of redundant mutex locks and linear searches in `take_steps`).
+/// when `with_fill_to` is true (avoiding thousands of redundant mutex locks and
+/// linear searches in `take_steps`, and avoiding unnecessary `FillTo` clones in
+/// `cut_for`).
 fn does_of(
     written: &[(usize, usize)],
     runs: &[&HostList],
+    with_fill_to: bool,
 ) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>) {
     let mut does = Vec::new();
     let mut steps = Vec::new();
@@ -545,7 +619,9 @@ fn does_of(
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
                 Step::Fill(_, src, len, to) => {
-                    fill_target = to.clone();
+                    if with_fill_to {
+                        fill_target = to.clone();
+                    }
                     Does::Fill {
                         src: *src,
                         len: *len,
@@ -568,14 +644,49 @@ fn does_of(
                     to: *at + *len,
                 },
                 Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+                Step::Placed(p) => {
+                    let waits = p.waits(written);
+                    let cpu_src =
+                        p.len > 0 && matches!(p.waits(&[(p.src, p.src.saturating_add(p.len))]), place::Waits::Yes);
+                    Does::Placed {
+                        dst: p.dst,
+                        src: p.src,
+                        len: p.len,
+                        cpu_src,
+                        waits_yes: matches!(waits, place::Waits::Yes),
+                        waits_for_readers: matches!(waits, place::Waits::ForReaders) || p.shadow.in_place(),
+                    }
+                }
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((list_addr, i));
-            targets.push(fill_target);
+            if with_fill_to {
+                targets.push(fill_target);
+            }
         }
     }
     (does, steps, targets)
+}
+
+/// 纯规划辅助函数：根据 `does` 与各步所属列表下标 `list_of` 计算 `VICTORY_PLACED_ORDER` 的跨列表安全切分点；
+/// 同列表真后继、非 `BEHIND_PLACED` 拒绝或关闭 `by_order` 时一律保守返回 `None`。
+fn cut_index_for(does: &[Does], list_of: &[usize], stage: u32, by_order: bool) -> Option<usize> {
+    if stage == 0 || !by_order || does.len() != list_of.len() {
+        return None;
+    }
+    let mut behind = None;
+    if plan(does, stage, true, &mut behind) != Err(BEHIND_PLACED) {
+        return None;
+    }
+    let (placed, reader) = behind?;
+    let cut = *list_of.get(placed)? + 1;
+    let reader_list = *list_of.get(reader)?;
+    if reader_list >= cut {
+        Some(cut)
+    } else {
+        PLACED_STATS[1].fetch_add(1, Ordering::Relaxed);
+        None
+    }
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -593,15 +704,14 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps, _) = does_of(&written, runs);
-    let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
-        return None;
-    }
-    let (placed, reader) = behind?;
-    let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
-    let cut = place(placed)? + 1;
-    (place(reader)? >= cut).then_some(cut)
+    let (does, steps, _) = does_of(&written, runs, false);
+    let list_of: Option<Vec<usize>> = steps
+        .iter()
+        .map(|s| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == s.0))
+        .collect();
+    let cut = cut_index_for(&does, &list_of?, stage(), true)?;
+    PLACED_STATS[0].fetch_add(1, Ordering::Relaxed);
+    Some(cut)
 }
 
 /// Cross-submission cache of verified readable memory regions and pages, using
@@ -1016,7 +1126,7 @@ impl Host {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps, mut targets) = {
             let _p2_do = crate::phase2_prof::span(crate::phase2_prof::t::CS_DOES_OF);
-            does_of(written, runs)
+            does_of(written, runs, true)
         };
         let chosen = {
             let _p2_pl = crate::phase2_prof::span(crate::phase2_prof::t::CS_PLAN);
@@ -1328,6 +1438,16 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    let cuts = PLACED_STATS[0].swap(0, Ordering::Relaxed);
+    let same_list = PLACED_STATS[1].swap(0, Ordering::Relaxed);
+    if cfg!(feature = "diagnostics") || cuts > 0 || same_list > 0 {
+        tracing::info!(
+            "VICTORY_PLACED_ORDER={} per frame: {:.2} cross-list cuts, {:.2} same-list true successors conservatively refused",
+            u8::from(placed_order()),
+            cuts as f64 / frames,
+            same_list as f64 / frames,
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let r: Vec<f64> = place::READERS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -1445,11 +1565,43 @@ mod tests {
         assert_eq!(planned(&[copy(7000, 5000, 10, false), taken]), [(1, 0)]);
     }
 
+    fn placed_gpu(dst: usize, src: usize, len: usize) -> Does {
+        Does::Placed {
+            dst,
+            src,
+            len,
+            cpu_src: false,
+            waits_yes: false,
+            waits_for_readers: false,
+        }
+    }
+
+    fn placed_cpu(dst: usize, src: usize, len: usize, waits_yes: bool, waits_for_readers: bool) -> Does {
+        Does::Placed {
+            dst,
+            src,
+            len,
+            cpu_src: true,
+            waits_yes,
+            waits_for_readers,
+        }
+    }
+
+    /// `VICTORY_PLACED_ORDER` 默认开启，设为 `0` 时可一键回退关闭。
+    #[test]
+    fn placed_order_defaults_on_and_allows_zero_rollback() {
+        use std::ffi::OsStr;
+        assert!(placed_order_enabled(None));
+        assert!(placed_order_enabled(Some(OsStr::new("1"))));
+        assert!(placed_order_enabled(Some(OsStr::new("true"))));
+        assert!(!placed_order_enabled(Some(OsStr::new("0"))));
+    }
+
     /// A copy at its place in a list is in the way of what reads or writes its
     /// bytes behind it, not of what did ahead of it.
     #[test]
     fn copies_at_their_place_stand_in_the_way_of_what_is_behind_them() {
-        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let placed = placed_gpu(2000, 3000, 64);
         let behind = |does: &[Does]| {
             let mut found = None;
             let refused = plan(does, 2, true, &mut found);
@@ -1461,11 +1613,487 @@ mod tests {
         assert_eq!(behind(&[placed, fill(2032, 64, true)]), Some((0, 1)));
         assert_eq!(behind(&[placed, fill(5000, 64, true)]), None);
         assert_eq!(behind(&[fill(2000, 8, true), placed, fill(2000, 8, true)]), Some((1, 2)));
-        // One that writes what it copies from, and one that writes over it.
-        assert_eq!(behind(&[copy(3000, 5000, 8, true), placed]), None);
+        // 写 Placed.dst（WAW）：前序安全、后继拒绝；写 Placed.src（RAW）：仅当 Placed 不在 CPU 读 src（gpu 源且 !free）时前序安全。
+        let placed_gpu_deferred = Does::Placed {
+            dst: 2000,
+            src: 3000,
+            len: 64,
+            cpu_src: false,
+            waits_yes: false,
+            waits_for_readers: true,
+        };
+        assert_eq!(behind(&[copy(3000, 5000, 8, true), placed_gpu_deferred]), None);
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+        // `free == true`（`waits_for_readers == false`）的 Placed 提交期会读 CPU `src` 镜像到 `dst`，前序卡上 Copy 写 `src` 必须拒绝！
+        assert!(plan(&[copy(3000, 5000, 8, true), placed], 2, true, &mut None).is_err());
+        // CPU 源 Placed（`Placed::from.is_some()`）：前序卡上 Copy 写 `Placed.src` 同样必须保守拒绝。
+        let placed_from_cpu = placed_cpu(2000, 3000, 64, false, false);
+        assert!(plan(&[copy(3000, 5000, 8, true), placed_from_cpu], 2, true, &mut None).is_err());
+        // `Placed.waits(written) == Waits::Yes`（CPU 源读直接撞在途写）：必须保守拒绝，绝不跳过等待。
+        let placed_waits_yes = placed_cpu(2000, 3000, 64, true, false);
+        assert!(plan(&[fill(5000, 32, true), placed_waits_yes], 2, true, &mut None).is_err());
+    }
+
+    /// 跨 list 切分、同 list 真后继保守拒绝、以及 `waits_for_readers` 下非卡上后继 CPU 读防读旧值。
+    #[test]
+    fn placed_order_cuts_across_lists_and_conservatively_refuses_same_list_successors() {
+        let p_gpu = placed_gpu(2000, 3000, 64);
+        // 1. 先于 Placed 的独立/前驱 fill：无需切分，直接允许卡上执行。
+        let pre = [fill(2000, 32, true), p_gpu];
+        assert_eq!(plan(&pre, 2, true, &mut None), Ok(vec![(0, 0)]));
+        assert_eq!(cut_index_for(&pre, &[0, 0], 2, true), None);
+
+        // 2. 跨 list 真后继（L0 含 Placed，L1 含读 Placed.dst 的 Fill）：在 cut=1 切分。
+        let cross = [fill(2000, 32, true), p_gpu, fill(2032, 32, true)];
+        assert_eq!(cut_index_for(&cross, &[0, 0, 1], 2, true), Some(1));
+        // 回退 `VICTORY_PLACED_ORDER=0`（by_order=false）时不切分且拒绝。
+        assert_eq!(cut_index_for(&cross, &[0, 0, 1], 2, false), None);
+        assert_eq!(plan(&pre, 2, false, &mut None), Err(BEHIND_PLACED));
+
+        // 3. 同 list 真后继（Placed 与后继 Fill 同在 L0）：绝不放行、绝不误切，必须保守拒绝回退等待。
+        assert_eq!(cut_index_for(&cross, &[0, 0, 0], 2, true), None);
+        assert_eq!(plan(&cross, 2, true, &mut None), Err(BEHIND_PLACED));
+
+        // 4. `waits_for_readers=true`（提交期 `free == false` 不写 CPU 客体 `dst`）：
+        //    排在 Placed 之后的非卡上 Fill（`asked=false`）若读 `dst` 会读到旧值！
+        let p_deferred = Does::Placed {
+            dst: 2000,
+            src: 1000,
+            len: 64,
+            cpu_src: false,
+            waits_yes: false,
+            waits_for_readers: true,
+        };
+        let stale_cpu_after = [fill(1000, 32, true), p_deferred, fill(2016, 16, false)];
+        let mut behind = None;
+        assert_eq!(plan(&stale_cpu_after, 2, true, &mut behind), Err(BEHIND_PLACED));
+        assert_eq!(behind, Some((1, 2)));
+        // 跨 list 时切分在 Placed 所在 list 之后，使 L0 先跑并将 dst 写入 `line.written`；同 list 则保守拒绝。
+        assert_eq!(cut_index_for(&stale_cpu_after, &[0, 0, 1], 2, true), Some(1));
+        assert_eq!(cut_index_for(&stale_cpu_after, &[0, 0, 0], 2, true), None);
+
+        // 5. 同理，即使 `asked=false` 且没有其他 taken 步骤，后继非卡上 Read/Fill 仍被捕获（防漏检）。
+        let no_asked = [p_deferred, Does::Read { from: 2000, to: 2032, asked: false }];
+        assert_eq!(plan(&no_asked, 2, true, &mut behind), Err(BEHIND_PLACED));
+        assert_eq!(behind, Some((0, 1)));
+        assert_eq!(cut_index_for(&no_asked, &[0, 1], 2, true), Some(1));
+        assert_eq!(cut_index_for(&no_asked, &[0, 0], 2, true), None);
+
+        // 6. 同一 Placed 在同 list 有真后继、同时在后续 list 也有后继：最早冲突在同 list，保守不切。
+        let same_and_cross = [p_gpu, fill(2000, 16, true), fill(2000, 16, true)];
+        assert_eq!(cut_index_for(&same_and_cross, &[0, 0, 1], 2, true), None);
+
+        // 7. 零长度 Placed 不产生虚假冲突。
+        let empty_placed = placed_gpu(2000, 3000, 0);
+        assert_eq!(plan(&[empty_placed, fill(2000, 32, true)], 2, true, &mut None), Ok(vec![(1, 0)]));
+    }
+
+    /// 字节解释器随机因果验算 1（多 list `Placed` + `Fill` + `Read` + 前序/独立 `Copy`）：
+    /// 模拟 `cut_index_for` + `plan(by_order=true)` 递归切分提交，断言每条 Fill/Read/Placed 观察到的
+    /// 字节快照与最终客体内存与严格按程序顺序单步执行的参考模型 100% 逐字节一致。
+    #[test]
+    fn placed_order_causal_oracle_matches_sequential_execution() {
+        let mut seed = 0x5EED_CAFEu32;
+        let mut rand = move |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        #[derive(Clone, Copy, Debug)]
+        enum Op {
+            Copy { dst: usize, src: usize, len: usize },
+            Fill { src: usize, len: usize, to: bool },
+            Read { from: usize, len: usize },
+            Placed { dst: usize, src: usize, len: usize, cpu_src: bool },
+        }
+        let mut total_cuts = 0usize;
+        let mut total_card = 0usize;
+        let mut total_wait = 0usize;
+
+        for _ in 0..2000 {
+            let num_lists = 1 + rand(4) as usize;
+            let mut ops: Vec<(usize, Op)> = Vec::new();
+            let mut placed_touched: Vec<(usize, usize)> = Vec::new();
+            for list in 0..num_lists {
+                let steps_in_list = 1 + rand(4) as usize;
+                for _ in 0..steps_in_list {
+                    let a = rand(48) as usize;
+                    let b = rand(48) as usize;
+                    let len = 1 + rand(8) as usize;
+                    let op = match rand(10) {
+                        // 在 `COPIES_IN_PLACE=1` 下，落入已有 Shadow 的拷贝都经 `Placed` 路径而非 CPU `Copy`；
+                        // 若此处生成 `Copy` 且写范围不覆写前序 `Placed` 的源/目标，则参考语义严格等同顺序执行。
+                        0..2 if !placed_touched.iter().any(|&r| meet((a, a + len), r)) => {
+                            Op::Copy { dst: a, src: b, len }
+                        }
+                        0..6 => Op::Fill { src: a, len, to: rand(5) != 0 },
+                        6 => Op::Read { from: a, len },
+                        _ => {
+                            placed_touched.push((a, a + len));
+                            placed_touched.push((b, b + len));
+                            Op::Placed { dst: a, src: b, len, cpu_src: rand(2) == 0 }
+                        }
+                    };
+                    ops.push((list, op));
+                }
+            }
+            // 初始模拟在途 flight 写区间（位于地址 0..24 内某段），其 GPU 权威值写入 `gpu_base`，
+            // 而 `cpu_base` 在飞行落地前仍保留旧值。
+            let air_from = rand(20) as usize;
+            let air_len = 4 + rand(12) as usize;
+            let air_range = (air_from, air_from + air_len);
+            let cpu_base: Vec<u32> = (0..64).collect();
+            let mut gpu_base = cpu_base.clone();
+            for x in &mut gpu_base[air_range.0..air_range.1] {
+                *x ^= 0xA000_0000;
+            }
+
+            // 参考语义：先等飞行落地（内存为 `gpu_base`），再严格按程序顺序逐步执行。
+            let mut ref_mem = gpu_base.clone();
+            let mut ref_obs: Vec<Vec<u32>> = Vec::new();
+            for &(_, op) in &ops {
+                match op {
+                    Op::Copy { dst, src, len } => {
+                        ref_obs.push(ref_mem[src..src + len].to_vec());
+                        ref_mem.copy_within(src..src + len, dst);
+                    }
+                    Op::Fill { src, len, .. } => {
+                        ref_obs.push(ref_mem[src..src + len].to_vec());
+                    }
+                    Op::Read { from, len } => {
+                        ref_obs.push(ref_mem[from..from + len].to_vec());
+                    }
+                    Op::Placed { dst, src, len, .. } => {
+                        ref_obs.push(ref_mem[src..src + len].to_vec());
+                        ref_mem.copy_within(src..src + len, dst);
+                    }
+                }
+            }
+
+            // 模拟 `execute_parts` + `cut_index_for` + `plan` 的真实双轨（CPU 内存 + GPU 内存）执行。
+            let mut cpu = cpu_base.clone();
+            let mut gpu = gpu_base.clone();
+            let mut air: Vec<(usize, usize)> = vec![air_range];
+            let mut actual_obs: Vec<Option<Vec<u32>>> = vec![None; ops.len()];
+
+            let mut stack: Vec<(usize, usize)> = vec![(0, num_lists)];
+            while let Some((l_lo, l_hi)) = stack.pop() {
+                let sub_indices: Vec<usize> = (0..ops.len()).filter(|&i| ops[i].0 >= l_lo && ops[i].0 < l_hi).collect();
+                if sub_indices.is_empty() {
+                    continue;
+                }
+                let mut does = Vec::with_capacity(sub_indices.len());
+                let mut list_of = Vec::with_capacity(sub_indices.len());
+                for &idx in &sub_indices {
+                    let (l, op) = ops[idx];
+                    list_of.push(l - l_lo);
+                    let d = match op {
+                        Op::Copy { dst, src, len } => Does::Copy {
+                            dst,
+                            src,
+                            len,
+                            asked: touches(&air, src, src + len) || touches(&air, dst, dst + len),
+                        },
+                        Op::Fill { src, len, to } => Does::Fill {
+                            src,
+                            len,
+                            asked: touches(&air, src, src + len),
+                            to,
+                        },
+                        Op::Read { from, len } => Does::Read {
+                            from,
+                            to: from + len,
+                            asked: touches(&air, from, from + len),
+                        },
+                        Op::Placed { dst, src, len, cpu_src } => {
+                            let src_hit = touches(&air, src, src + len);
+                            let dst_hit = touches(&air, dst, dst + len);
+                            Does::Placed {
+                                dst,
+                                src,
+                                len,
+                                cpu_src,
+                                waits_yes: src_hit && cpu_src,
+                                waits_for_readers: (src_hit && !cpu_src) || dst_hit,
+                            }
+                        }
+                    };
+                    does.push(d);
+                }
+
+                if l_hi - l_lo >= 2
+                    && let Some(rel_cut) = cut_index_for(&does, &list_of, 2, true)
+                {
+                    total_cuts += 1;
+                    let abs_cut = l_lo + rel_cut;
+                    stack.push((abs_cut, l_hi));
+                    stack.push((l_lo, abs_cut));
+                    continue;
+                }
+
+                // 尝试 `card_steps` 规划；拒绝或空计划时走回退等待（落地 `air` -> `cpu = gpu`）。
+                let chosen = match plan(&does, 2, true, &mut None) {
+                    Ok(c) if !c.is_empty() => {
+                        total_card += 1;
+                        Some(c)
+                    }
+                    _ => {
+                        total_wait += 1;
+                        cpu.copy_from_slice(&gpu);
+                        air.clear();
+                        None
+                    }
+                };
+
+                let taken_set: std::collections::HashSet<usize> =
+                    chosen.as_ref().map(|c| c.iter().map(|&(k, _)| k).collect()).unwrap_or_default();
+
+                let mut placed_uploads: Vec<Option<Vec<u32>>> = vec![None; sub_indices.len()];
+                for (k, &idx) in sub_indices.iter().enumerate() {
+                    if taken_set.contains(&k) {
+                        continue;
+                    }
+                    match ops[idx].1 {
+                        Op::Copy { dst, src, len } => {
+                            let bytes = cpu[src..src + len].to_vec();
+                            actual_obs[idx] = Some(bytes.clone());
+                            cpu[dst..dst + len].copy_from_slice(&bytes);
+                            gpu[dst..dst + len].copy_from_slice(&bytes);
+                        }
+                        Op::Fill { src, len, .. } => {
+                            actual_obs[idx] = Some(cpu[src..src + len].to_vec());
+                        }
+                        Op::Read { from, len } => {
+                            actual_obs[idx] = Some(cpu[from..from + len].to_vec());
+                        }
+                        Op::Placed { dst, src, len, cpu_src } => {
+                            let free = !touches(&air, src, src + len) && !touches(&air, dst, dst + len);
+                            if cpu_src {
+                                let snap = cpu[src..src + len].to_vec();
+                                placed_uploads[k] = Some(snap.clone());
+                                if free {
+                                    cpu[dst..dst + len].copy_from_slice(&snap);
+                                }
+                            } else if free {
+                                let snap = cpu[src..src + len].to_vec();
+                                cpu[dst..dst + len].copy_from_slice(&snap);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(chosen) = chosen {
+                    let max_lvl = chosen.iter().map(|c| c.1).max().unwrap_or(0);
+                    for lvl in 0..=max_lvl {
+                        let snap = gpu.clone();
+                        for &(k, l) in &chosen {
+                            if l != lvl {
+                                continue;
+                            }
+                            let idx = sub_indices[k];
+                            match ops[idx].1 {
+                                Op::Copy { dst, src, len } => {
+                                    actual_obs[idx] = Some(snap[src..src + len].to_vec());
+                                    gpu[dst..dst + len].copy_from_slice(&snap[src..src + len]);
+                                    join_ranges(&mut air, [(dst, dst + len)]);
+                                }
+                                Op::Fill { src, len, .. } => {
+                                    actual_obs[idx] = Some(snap[src..src + len].to_vec());
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                }
+
+                for (k, &idx) in sub_indices.iter().enumerate() {
+                    if let Op::Placed { dst, src, len, cpu_src } = ops[idx].1 {
+                        let bytes = if cpu_src {
+                            placed_uploads[k].clone().unwrap()
+                        } else {
+                            gpu[src..src + len].to_vec()
+                        };
+                        actual_obs[idx] = Some(bytes.clone());
+                        gpu[dst..dst + len].copy_from_slice(&bytes);
+                        join_ranges(&mut air, [(dst, dst + len)]);
+                    }
+                }
+            }
+
+            cpu.copy_from_slice(&gpu);
+            for i in 0..ops.len() {
+                assert_eq!(
+                    actual_obs[i].as_deref(),
+                    Some(ref_obs[i].as_slice()),
+                    "observation mismatch at step {i}, air={air_range:?}, ops={ops:?}"
+                );
+            }
+            assert_eq!(cpu, ref_mem, "final guest memory mismatch, air={air_range:?}, ops={ops:?}");
+        }
+        assert!(total_cuts > 50 && total_card > 200 && total_wait > 100, "{total_cuts} {total_card} {total_wait}");
+    }
+
+    /// 字节解释器随机因果验算 2（完全无限制混合 `Copy` + `Placed` + `Fill` + `Read`）：
+    /// 验证 `plan(by_order=true)` 放行的每一批单提交执行结果，与先彻底等待飞行落地再按原 `run_deferred` + GPU 顺序执行
+    /// 的基线语义 100% 逐字节等价，零回归、零提前读旧值、零把读推迟到写之后。
+    #[test]
+    fn placed_order_accepted_plan_matches_wait_baseline_for_arbitrary_mixed_steps() {
+        let mut seed = 0xBADC_0DE5u32;
+        let mut rand = move |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        #[derive(Clone, Copy, Debug)]
+        enum Op {
+            Copy { dst: usize, src: usize, len: usize },
+            Fill { src: usize, len: usize, to: bool },
+            Read { from: usize, len: usize },
+            Placed { dst: usize, src: usize, len: usize, cpu_src: bool },
+        }
+        let mut accepted = 0usize;
+        let mut refused = 0usize;
+
+        for _ in 0..2000 {
+            let count = 2 + rand(9) as usize;
+            let ops: Vec<Op> = (0..count)
+                .map(|_| {
+                    let a = rand(48) as usize;
+                    let b = rand(48) as usize;
+                    let len = 1 + rand(8) as usize;
+                    match rand(10) {
+                        0..3 => Op::Copy { dst: a, src: b, len },
+                        3..6 => Op::Fill { src: a, len, to: rand(5) != 0 },
+                        6 => Op::Read { from: a, len },
+                        _ => Op::Placed { dst: a, src: b, len, cpu_src: rand(2) == 0 },
+                    }
+                })
+                .collect();
+            let air_from = rand(20) as usize;
+            let air_len = 4 + rand(12) as usize;
+            let air = [(air_from, air_from + air_len)];
+            let cpu_base: Vec<u32> = (0..64).collect();
+            let mut gpu_base = cpu_base.clone();
+            for x in &mut gpu_base[air[0].0..air[0].1] {
+                *x ^= 0x5000_0000;
+            }
+
+            let does: Vec<Does> = ops
+                .iter()
+                .map(|&op| match op {
+                    Op::Copy { dst, src, len } => Does::Copy {
+                        dst,
+                        src,
+                        len,
+                        asked: touches(&air, src, src + len) || touches(&air, dst, dst + len),
+                    },
+                    Op::Fill { src, len, to } => Does::Fill {
+                        src,
+                        len,
+                        asked: touches(&air, src, src + len),
+                        to,
+                    },
+                    Op::Read { from, len } => Does::Read {
+                        from,
+                        to: from + len,
+                        asked: touches(&air, from, from + len),
+                    },
+                    Op::Placed { dst, src, len, cpu_src } => {
+                        let src_hit = touches(&air, src, src + len);
+                        let dst_hit = touches(&air, dst, dst + len);
+                        Does::Placed {
+                            dst,
+                            src,
+                            len,
+                            cpu_src,
+                            waits_yes: src_hit && cpu_src,
+                            waits_for_readers: (src_hit && !cpu_src) || dst_hit,
+                        }
+                    }
+                })
+                .collect();
+
+            let Ok(chosen) = plan(&does, 2, true, &mut None) else {
+                refused += 1;
+                continue;
+            };
+            if chosen.is_empty() {
+                continue;
+            }
+            accepted += 1;
+
+            // 基线语义：等飞行全部落地（cpu = gpu = gpu_base），执行全部 CPU 步，再执行全部 GPU Placed 步。
+            let run_sim = |use_chosen: Option<&[(usize, u32)]>| -> (Vec<Vec<u32>>, Vec<u32>) {
+                let mut cpu = if use_chosen.is_some() { cpu_base.clone() } else { gpu_base.clone() };
+                let mut gpu = gpu_base.clone();
+                let air_now: &[(usize, usize)] = if use_chosen.is_some() { &air } else { &[] };
+                let taken_set: std::collections::HashSet<usize> =
+                    use_chosen.map(|c| c.iter().map(|&(k, _)| k).collect()).unwrap_or_default();
+                let mut obs: Vec<Option<Vec<u32>>> = vec![None; ops.len()];
+                let mut uploads: Vec<Option<Vec<u32>>> = vec![None; ops.len()];
+                for (k, &op) in ops.iter().enumerate() {
+                    if taken_set.contains(&k) {
+                        continue;
+                    }
+                    match op {
+                        Op::Copy { dst, src, len } => {
+                            let bytes = cpu[src..src + len].to_vec();
+                            obs[k] = Some(bytes.clone());
+                            cpu[dst..dst + len].copy_from_slice(&bytes);
+                            gpu[dst..dst + len].copy_from_slice(&bytes);
+                        }
+                        Op::Fill { src, len, .. } => obs[k] = Some(cpu[src..src + len].to_vec()),
+                        Op::Read { from, len } => obs[k] = Some(cpu[from..from + len].to_vec()),
+                        Op::Placed { dst, src, len, cpu_src } => {
+                            let free = !touches(air_now, src, src + len) && !touches(air_now, dst, dst + len);
+                            if cpu_src {
+                                let snap = cpu[src..src + len].to_vec();
+                                uploads[k] = Some(snap.clone());
+                                if free {
+                                    cpu[dst..dst + len].copy_from_slice(&snap);
+                                }
+                            } else if free {
+                                let snap = cpu[src..src + len].to_vec();
+                                cpu[dst..dst + len].copy_from_slice(&snap);
+                            }
+                        }
+                    }
+                }
+                if let Some(c) = use_chosen {
+                    let max_lvl = c.iter().map(|x| x.1).max().unwrap_or(0);
+                    for lvl in 0..=max_lvl {
+                        let snap = gpu.clone();
+                        for &(k, l) in c {
+                            if l != lvl {
+                                continue;
+                            }
+                            match ops[k] {
+                                Op::Copy { dst, src, len } => {
+                                    obs[k] = Some(snap[src..src + len].to_vec());
+                                    gpu[dst..dst + len].copy_from_slice(&snap[src..src + len]);
+                                }
+                                Op::Fill { src, len, .. } => obs[k] = Some(snap[src..src + len].to_vec()),
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                }
+                for (k, &op) in ops.iter().enumerate() {
+                    if let Op::Placed { dst, src, len, cpu_src } = op {
+                        let bytes = if cpu_src { uploads[k].clone().unwrap() } else { gpu[src..src + len].to_vec() };
+                        obs[k] = Some(bytes.clone());
+                        gpu[dst..dst + len].copy_from_slice(&bytes);
+                    }
+                }
+                (obs.into_iter().map(Option::unwrap).collect(), gpu)
+            };
+
+            let (base_obs, base_gpu) = run_sim(None);
+            let (card_obs, card_gpu) = run_sim(Some(&chosen));
+            assert_eq!(card_obs, base_obs, "obs diverged from wait baseline: ops={ops:?}, chosen={chosen:?}");
+            assert_eq!(card_gpu, base_gpu, "gpu diverged from wait baseline: ops={ops:?}, chosen={chosen:?}");
+        }
+        assert!(accepted > 150 && refused > 500, "{accepted} {refused}");
     }
 
     #[test]
@@ -1602,6 +2230,27 @@ mod tests {
         assert!(!elsewhere(&does, 7, 100, 200));
         assert!(elsewhere(&does, 8, 199, 300));
         assert!(!elsewhere(&does, 8, 200, 300));
+    }
+
+    #[test]
+    fn fill_only_fast_path_matches_full_planner() {
+        let does = [
+            fill(1000, 64, true),
+            fill(2000, 128, false),
+            fill(3000, 256, true),
+            Does::Read { from: 4000, to: 4128, asked: false },
+            stuck(5000, 64),
+        ];
+        assert_eq!(plan(&does, 2, true, &mut None), Ok(vec![(0, 0), (2, 0)]));
+        assert_eq!(plan(&does, 1, true, &mut None), Ok(vec![(0, 0), (2, 0)]));
+        // 含 Placed 时即使无 Copy 也必须检测 Placed 顺序约束。
+        let with_placed = [placed_gpu(1000, 9000, 64), fill(1032, 64, true)];
+        let mut behind = None;
+        assert_eq!(plan(&with_placed, 2, true, &mut behind), Err(BEHIND_PLACED));
+        assert_eq!(behind, Some((0, 1)));
+        // 含不可取 Fill 且被 asked 时仍必须拒绝。
+        let bad_fill = [fill(1000, 64, true), Does::Fill { src: 2000, len: 64, asked: true, to: false }];
+        assert!(plan(&bad_fill, 2, true, &mut None).is_err());
     }
 
     /// A value written behind a flight, or a read-back, is in no host copy

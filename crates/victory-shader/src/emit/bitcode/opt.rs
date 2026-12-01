@@ -219,11 +219,10 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Effect {
     /// Nothing, and the result depends on the arguments alone for the whole
-    /// run of the shader (arithmetic, handles, inputs, constant buffers,
-    /// resource sizes).
+    /// run of the shader (arithmetic, handles, inputs, constant buffers).
     Pure,
     /// Nothing, but the result depends on memory a store may change
-    /// (buffer and texture reads).
+    /// (buffer and texture reads, resource size queries).
     Reads,
     /// Nothing, but the result depends on which lanes run the instruction
     /// (wave and quad operations).
@@ -236,12 +235,10 @@ pub(super) fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
         Some(Attr::ReadNone) => Effect::Pure,
-        // A shader cannot write a constant buffer or resize a resource.
-        Some(Attr::ReadOnly)
-            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
-        {
-            Effect::Pure
-        }
+        // A shader cannot write a constant buffer. `getDimensions` stays
+        // `Effect::Reads` (and `None` in `key`) so size queries are never
+        // hoisted across branches ahead of the resource's first load on RDNA4.
+        Some(Attr::ReadOnly) if name.starts_with("cbufferLoadLegacy") => Effect::Pure,
         Some(Attr::ReadOnly) if name.starts_with("wave") => Effect::Lanes,
         Some(Attr::ReadOnly) => Effect::Reads,
         // Declared with the attribute of calls that have effects, and have
@@ -254,6 +251,12 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        if passes & DEAD != 0 && passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+            // Sweep speculatively emitted dead instructions (e.g. dead handles
+            // or dead pure ops in dominating blocks) before `merge(REUSE)` can
+            // let them hijack and hoist live instructions out of child blocks.
+            self.drop_dead_insts();
+        }
         if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -1080,7 +1083,9 @@ impl Module {
             // pipeline of some compute programs when one `getDimensions`
             // serves the uses of another below it (29 of the title's
             // `CS_RaytracingResolve` programs; RDNA2 makes them either way).
-            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.getDimensions" => return None,
+            Op::Call(f, _) if self.funcs[*f as usize].name.starts_with("dx.op.getDimensions") => {
+                return None;
+            }
             Op::Call(f, args) => {
                 let mut key_args = args.clone();
                 if self.funcs[*f as usize].name == "dx.op.binary.i32"
@@ -1370,10 +1375,10 @@ impl Module {
         }
     }
 
-    /// [`DEAD`]: keeps the instructions with an effect, the branch
-    /// conditions, and what they read, transitively; the rest leave their
-    /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    /// Sweeps dead instructions from reached blocks and empties unreachable
+    /// blocks without compacting function/global tables (safe to run ahead of
+    /// `merge` as well as inside `drop_dead`).
+    fn drop_dead_insts(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -1413,6 +1418,13 @@ impl Module {
                 blk.phis.clear();
             }
         }
+    }
+
+    /// [`DEAD`]: keeps the instructions with an effect, the branch
+    /// conditions, and what they read, transitively; the rest leave their
+    /// blocks. Blocks no branch reaches are emptied (they are not written).
+    fn drop_dead(&mut self) {
+        self.drop_dead_insts();
         self.drop_unused_functions();
         self.drop_unused_tables();
     }
@@ -1512,11 +1524,15 @@ impl Module {
             used[old - 1]
         });
         let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            V::Global(g) if used.get(g as usize).copied().unwrap_or(false) => {
+                V::Global(new[g as usize])
+            }
             v => v,
         };
-        for inst in &mut self.insts {
-            map_operands(&mut inst.op, renumber);
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut self.insts[i as usize].op, renumber);
+            }
         }
         for md in &mut self.mds {
             if let MdDef::Value(_, v) = md {
@@ -1560,13 +1576,13 @@ impl Module {
             .enumerate()
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
-        // Instructions that left their block keep a stale number: nothing
-        // reads them again.
-        for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if let Op::Call(f, _) = &mut self.insts[i as usize].op
+                    && used.get(*f as usize).copied().unwrap_or(false)
+                {
+                    *f = new[*f as usize];
+                }
             }
         }
         for md in &mut self.mds {
@@ -1880,13 +1896,45 @@ mod tests {
         let fty = m.func_ty(i32t, vec![i32t, i32t]);
         m.ptr(fty);
         let dims = m.function("dx.op.getDimensions", fty, Some(Attr::ReadOnly), false);
+        let V::Func(fid) = dims else { panic!() };
+        assert_eq!(effect(&m.funcs[fid as usize]), Effect::Reads);
         let top = m.call(b, dims, vec![x, y]);
         m.call(b, writes, vec![top, top]);
         let again = m.call(then, dims, vec![x, y]);
         m.call(then, writes, vec![again, again]);
-        m.optimise(REUSE);
+        m.optimise(REUSE | LOADS);
         assert_eq!(stores(&m, then), [[again, again]]);
         assert_eq!(body(&m, then), 2);
+        m.write();
+    }
+
+    #[test]
+    fn dead_instruction_in_dominator_does_not_hoist_live_reuse() {
+        let Diamond {
+            k:
+                Kit {
+                    mut m,
+                    b,
+                    pure,
+                    writes,
+                    ..
+                },
+            x,
+            y,
+            then,
+            ..
+        } = diamond();
+        let dead_top = m.call(b, pure, vec![x, y]);
+        let live_child = m.call(then, pure, vec![x, y]);
+        let live_child_again = m.call(then, pure, vec![x, y]);
+        m.call(then, writes, vec![live_child, live_child_again]);
+
+        m.optimise(DEAD | REUSE);
+        let V::Inst(dead_id) = dead_top else { panic!() };
+        let V::Inst(live_id) = live_child else { panic!() };
+        assert!(!m.blocks[b].body.contains(&dead_id));
+        assert!(m.blocks[then].body.contains(&live_id));
+        assert_eq!(stores(&m, then), [vec![live_child, live_child]]);
         m.write();
     }
 

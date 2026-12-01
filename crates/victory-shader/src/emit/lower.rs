@@ -12620,6 +12620,10 @@ impl<'a> Lower<'a> {
                 &args,
             )
         };
+        // `call_sample` advances `self.cur` to `merge` when dispatching across
+        // multiple static samplers; rebind `c` so subsequent `extract` / `d16`
+        // packing ops emit after the merge phi rather than in the pre-branch block.
+        let c = self.cur;
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };

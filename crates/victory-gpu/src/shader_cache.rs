@@ -143,6 +143,8 @@ fn build() -> [u8; BUILD_LEN] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // RDNA4 DXIL pre-merge dead-instruction sweep & d16 sampler-phi block fix.
+        bytes.extend_from_slice(b"|opt6-rdna4-dxil-1");
         bytes
     });
     let mut hash = blake3::Hasher::new();

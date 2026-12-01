@@ -49,6 +49,16 @@ fn select_pipelines(
     all
 }
 
+/// Default worker process count: cap `<= 16` logical-core CPUs at `(cores / 2).clamp(1, 6)`
+/// so `amdxc64.dll` cold compiles do not contend heavily on 8C/16T machines.
+fn default_jobs(cores: usize) -> usize {
+    if cores <= 16 {
+        (cores / 2).clamp(1, 6)
+    } else {
+        (cores * 2 / 3).max(1)
+    }
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -79,7 +89,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let early: HashSet<&str> = early.lines().collect();
     let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs.unwrap_or_else(|| default_jobs(cores)).max(1);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
@@ -87,12 +97,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
+    let _ = std::io::stdout().flush();
     // Nothing to do (a new install has no pipeline book yet): not an error,
     // the launcher runs this before every start.
     if all.is_empty() {
         return Ok(());
     }
-    let state =Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize, Instant::now()));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -109,19 +120,39 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             state.0.push(ms);
             state.1 += usize::from(!there);
             let count = state.0.len();
-            if count.is_multiple_of(1000) {
-                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+            let crashed_so_far = state.2;
+            let processed = count + crashed_so_far;
+            let report_now = count.is_multiple_of(200)
+                || state.3.elapsed() >= Duration::from_secs(15);
+            if report_now {
+                state.3 = Instant::now();
+                println!(
+                    "{processed} of {} ({:.1}%), {:.0} s",
+                    all.len(),
+                    processed as f64 * 100.0 / all.len() as f64,
+                    began.elapsed().as_secs_f64()
+                );
+                let _ = std::io::stdout().flush();
             }
             drop(state);
             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
         },
         |n, why| {
-            println!("pipeline {n} {}: {why}", keys[n]);
             let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, &why));
-            lock(&state).2 += 1;
+            let mut st = lock(&state);
+            st.2 += 1;
+            let processed = st.0.len() + st.2;
+            st.3 = Instant::now();
+            drop(st);
+            println!(
+                "pipeline {n} {}: {why} (quarantined in warm-bad.txt; {processed} of {} processed, continuing...)",
+                keys[n],
+                all.len()
+            );
+            let _ = std::io::stdout().flush();
         },
     )?;
-    let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (mut times, refused, crashed, _) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
@@ -166,7 +197,29 @@ fn run_batches(
                                 let Some((&n, after)) = remaining.split_first() else {
                                     break;
                                 };
-                                bad(n, why);
+                                // When a multi-pipeline batch worker crashes (not a hang),
+                                // re-run `n` alone once so transient concurrency or prior-batch
+                                // driver state does not falsely quarantine a healthy pipeline.
+                                let confirmed_why = if remaining.len() > 1 && !why.starts_with("hung for ") {
+                                    let single = [n];
+                                    match start(&single)
+                                        .context("could not start warm worker")
+                                        .and_then(|process| child(process, &each))
+                                    {
+                                        Ok(None) => None,
+                                        Ok(Some((0, retry_why))) => Some(retry_why),
+                                        Ok(Some(_)) => None,
+                                        Err(error) => {
+                                            let _ = failure.set(error);
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    Some(why)
+                                };
+                                if let Some(bad_why) = confirmed_why {
+                                    bad(n, bad_why);
+                                }
                                 rest = after;
                             }
                             Ok(None) => break,
@@ -334,6 +387,7 @@ mod tests {
             1,
             |rest| match rest {
                 [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                [8] => fake_child("exit /b 7", Stdio::piped()),
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
@@ -346,6 +400,28 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
+    }
+
+    #[test]
+    fn transient_batch_crash_recovers_on_isolated_retry() {
+        let done = Mutex::new(Vec::new());
+        let bad = Mutex::new(Vec::new());
+        run_batches(
+            &[7, 8, 9],
+            1,
+            |rest| match rest {
+                [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                [8] => fake_child("echo made 8 1.5 1", Stdio::piped()),
+                [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
+                _ => panic!("unexpected batch {rest:?}"),
+            },
+            |n, ms, there| lock(&done).push((n, ms, there)),
+            |n, why| lock(&bad).push((n, why)),
+        )
+        .unwrap();
+        assert_eq!(default_jobs(16), 6);
+        assert_eq!(*lock(&done), [(7, 3.5, true), (8, 1.5, true), (9, 2.0, false)]);
+        assert!(lock(&bad).is_empty());
     }
 
     #[test]

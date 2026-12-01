@@ -3148,14 +3148,32 @@ struct CardRange {
     picked: bool,
 }
 
+/// 从单条 `picked` 探测区间中找出首个被 GPU 比对标脏且不属于 `WC_NO_BACK` 已登记卡上持有范围的片偏移。
+fn picked_changed_piece(differs: &[u32], r: &CardRange, wc_no_back: bool) -> Option<usize> {
+    let base = r.shadow.span().0 as usize;
+    (0..r.span.pieces).find_map(|p| {
+        if !differs
+            .get((r.at + p) as usize)
+            .is_some_and(|&d| torn::flagged(d))
+        {
+            return None;
+        }
+        let (lo, hi) = r.shadow.card_piece(&r.span, p);
+        if wc_no_back && r.shadow.card_owned_overlaps(base + lo, hi.saturating_sub(lo)) {
+            return None;
+        }
+        Some(lo)
+    })
+}
+
 impl CardPlan {
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
     fn picked_found(&self, differs: &[u32]) {
+        let wc_no_back = crate::wc::no_back();
         for r in self.ranges.iter().filter(|r| r.picked) {
-            let changed = (0..r.span.pieces).find(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
-            if let Some(p) = changed {
-                crate::picked::found(&r.shadow, r.shadow.card_piece(&r.span, p).0);
+            if let Some(off) = picked_changed_piece(differs, r, wc_no_back) {
+                crate::picked::found(&r.shadow, off);
             }
         }
     }
@@ -5690,9 +5708,19 @@ impl Host {
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
-        // (Of a copy with a declared range here, that says it.)
-        let looked: Vec<&crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+        // (Of a copy with a declared range here, that says it; with
+        // `VICTORY_WC_NO_BACK=1`, ranges already claimed via `card_owns` in
+        // `HostList::defer_gpu_write` are normal declared WC writes and must
+        // not be probed as undeclared picked writes.)
+        let wc_no_back = crate::wc::no_back();
+        let looked: Vec<&crate::picked::Range> = picked
+            .looked
+            .iter()
+            .filter(|l| {
+                !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))
+                    && !(wc_no_back && l.0.card_owned_covers(l.1, l.2))
+            })
+            .collect();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_QUEUE_ORDER, &QUEUE_ORDER));
@@ -14351,6 +14379,56 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
                 );
             }
         }
+    }
+
+    #[test]
+    fn wc_no_back_card_owned_ranges_prevent_picked_writes_false_positives() {
+        use super::{CardRange, picked_changed_piece};
+
+        const PIECE: usize = 64 << 10;
+        const BASE: usize = 0x1000_0000;
+        let mut backing = vec![0u8; 4 * PIECE];
+        let shadow = crate::shadow::Shadow::unbacked(
+            BASE as u64,
+            backing.as_mut_ptr(),
+            (4 * PIECE) as u64,
+            false,
+        );
+
+        // 尚未登记任何 WC 卡上持有区间：无锁快径均返回 false。
+        assert!(!shadow.card_owned_covers(BASE, PIECE));
+        assert!(!shadow.card_owned_overlaps(BASE, 4 * PIECE));
+
+        // 登记前两片 [BASE, BASE + 2*PIECE) 为 WC 卡上持有（模拟 `defer_gpu_write` 命中 `wc::skip_back`）。
+        shadow.card_owns(BASE, 2 * PIECE);
+        assert!(shadow.card_owned_covers(BASE, 2 * PIECE));
+        assert!(shadow.card_owned_covers(BASE + 4096, PIECE));
+        assert!(!shadow.card_owned_covers(BASE, 4 * PIECE));
+        assert!(shadow.card_owned_overlaps(BASE + PIECE, PIECE));
+        assert!(!shadow.card_owned_overlaps(BASE + 2 * PIECE, 2 * PIECE));
+
+        let span = shadow.card_span(BASE, BASE + 4 * PIECE).expect("4-piece span");
+        assert_eq!(span.pieces, 4);
+        let range = CardRange {
+            shadow: shadow.clone(),
+            declared: (BASE, BASE + 4 * PIECE),
+            span,
+            at: 0,
+            compared: true,
+            picked: true,
+        };
+
+        // 仅第 0、1 片（WC 已声明区）发生变化：开启 WC_NO_BACK 时不得误判为 picked 写入；关闭时正常检出。
+        let differs_wc_only = [1u32, 1, 0, 0];
+        assert_eq!(picked_changed_piece(&differs_wc_only, &range, true), None);
+        assert_eq!(picked_changed_piece(&differs_wc_only, &range, false), Some(0));
+
+        // 第 0 片为 WC 已声明区，第 2 片为真正未声明的 picked 写入：跳过第 0 片并准确检出第 2 片。
+        let differs_mixed = [1u32, 0, 1, 0];
+        assert_eq!(
+            picked_changed_piece(&differs_mixed, &range, true),
+            Some(2 * PIECE)
+        );
     }
 }
 

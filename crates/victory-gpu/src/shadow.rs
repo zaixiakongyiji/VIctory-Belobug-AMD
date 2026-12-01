@@ -62,6 +62,8 @@ pub(crate) struct Shadow {
     /// than the copy for good, so a refresh that cannot tell what the CPU
     /// wrote (not watched) leaves them out.
     card_owned: Mutex<crate::wc::Ranges>,
+    /// 无锁快径标记 `card_owned` 是否非空（单调 `false -> true`，避免空集加锁）。
+    card_owned_any: std::sync::atomic::AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -3897,6 +3899,7 @@ impl Shadow {
             pending: Mutex::default(),
             pending_count: std::sync::atomic::AtomicUsize::new(0),
             card_owned: Mutex::default(),
+            card_owned_any: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -4706,6 +4709,7 @@ impl Shadow {
             return;
         }
         self.card_owned.lock().unwrap_or_else(|e| e.into_inner()).add(from, to);
+        self.card_owned_any.store(true, Ordering::Release);
         crate::census::note(from, to);
         // Title memory there holds older bytes than the card: a refresh of a
         // part the CPU wrote sends up only the dwords it changed, not the
@@ -4718,6 +4722,43 @@ impl Shadow {
         } else {
             crate::wc::uncarded((to - from) as u64);
         }
+    }
+
+    /// 是否 `[address, address + len)`（截断至本副本范围）已全部由 `VICTORY_WC_NO_BACK` 标记为卡上持有。
+    pub(crate) fn card_owned_covers(&self, address: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if !self.card_owned_any.load(Ordering::Acquire) {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from >= to {
+            return true;
+        }
+        self.card_owned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .covers(from, to)
+    }
+
+    /// 是否 `[address, address + len)`（截断至本副本范围）与 `VICTORY_WC_NO_BACK` 标记的卡上持有区间重叠。
+    pub(crate) fn card_owned_overlaps(&self, address: usize, len: usize) -> bool {
+        if len == 0 || !self.card_owned_any.load(Ordering::Acquire) {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from >= to {
+            return false;
+        }
+        self.card_owned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .overlapping(from, to)
+            .next()
+            .is_some()
     }
 
     /// At submission: copies what changed of `[address, address + len)`

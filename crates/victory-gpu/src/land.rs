@@ -29,7 +29,8 @@
 //! [`crate::watch::landed_beside`] notes the blocks written afterwards, so
 //! that the next refresh takes them as before.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 /// The unit pieces are cut in (of title memory), and the guards' blocks.
@@ -38,6 +39,8 @@ pub(crate) const BLOCK: usize = 64 << 10;
 const PAGE: usize = 4096;
 /// About this many bytes to a job.
 const JOB: usize = 256 << 10;
+/// 线程局部 `Notes` 缓冲保留容量上限，避免偶发大帧长期占用内存。
+const TLS_NOTES_CAP_LIMIT: usize = 4096;
 
 /// See the file.
 pub(crate) fn on() -> bool {
@@ -203,8 +206,8 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
-    next: std::sync::atomic::AtomicUsize,
-    stop: std::sync::atomic::AtomicBool,
+    next: AtomicUsize,
+    stop: AtomicBool,
 }
 
 struct State {
@@ -218,11 +221,55 @@ struct State {
 }
 
 #[derive(Clone, Copy)]
-struct Work(*const (dyn Fn(usize) + Sync));
+enum Work {
+    Plain(*const (dyn Fn(usize) + Sync)),
+    WithNotes(*const (dyn Fn(usize, &mut Notes) + Sync)),
+}
 
 // SAFETY: the closure may be called from any thread (`Sync`), and
-// `Pool::each` keeps it alive until no helper is inside a call.
+// `Pool::run_batch` keeps it alive until no helper is inside a call.
 unsafe impl Send for Work {}
+
+thread_local! {
+    /// 线程局部 `Notes` 复用缓冲，消除每作业重复分配 3 个 `Vec`。
+    static TLS_NOTES: RefCell<Notes> = const { RefCell::new(Notes::new()) };
+}
+
+/// 线程局部 `Notes` 的 RAII 借用守卫：正常完成时统一刷新并归还容量，
+/// 发生 panic 时先冲刷已完成统计并强制清空原始指针防悬挂，再归还空容器。
+struct TlsNotesGuard {
+    notes: Notes,
+}
+
+impl TlsNotesGuard {
+    fn take() -> Self {
+        let notes = TLS_NOTES.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        Self { notes }
+    }
+
+    fn flush_and_finish(mut self) {
+        self.notes.flush();
+        // `Drop` 归还已清空的缓冲区容量到 TLS。
+    }
+}
+
+impl Drop for TlsNotesGuard {
+    fn drop(&mut self) {
+        self.notes.flush_stats();
+        self.notes.clear_all();
+        self.notes.trim_capacity(TLS_NOTES_CAP_LIMIT);
+        let returned = std::mem::take(&mut self.notes);
+        let _ = TLS_NOTES.try_with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.pages.capacity() < returned.pages.capacity()
+                || slot.spans.capacity() < returned.spans.capacity()
+                || slot.landed.capacity() < returned.landed.capacity()
+            {
+                *slot = returned;
+            }
+        });
+    }
+}
 
 impl Pool {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -240,8 +287,8 @@ impl Pool {
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
-            next: std::sync::atomic::AtomicUsize::new(0),
-            stop: std::sync::atomic::AtomicBool::new(false),
+            next: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -281,24 +328,9 @@ impl Pool {
             if let Some(p) = &mut priority {
                 p.keep();
             }
-            let mut panicked = false;
-            loop {
-                if self.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
-                if i >= count {
-                    break;
-                }
-                let working = crate::timeline::span("a landing's job");
-                // SAFETY: counted in `running`, so `each` has not returned.
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
-                working.end();
-                if ran.is_err() {
-                    self.stop.store(true, Ordering::Relaxed);
-                    panicked = true;
-                    break;
-                }
+            let panicked = self.run_worker(work, count, true).is_err();
+            if panicked {
+                self.stop.store(true, Ordering::Release);
             }
 
             state = self.state();
@@ -310,20 +342,51 @@ impl Pool {
         }
     }
 
-    /// Calls `f` with every number below `count`, on the pool's threads and
-    /// this one, and returns when every call has.
-    fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
-        if count < 2 || self.threads < 2 {
-            (0..count).for_each(f);
-            return;
+    fn run_worker(&self, work: Work, count: usize, span: bool) -> std::thread::Result<()> {
+        match work {
+            Work::Plain(f) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+                if self.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
+                let working = span.then(|| crate::timeline::span("a landing's job"));
+                // SAFETY: 调用方 `run_batch` 在所有工作线程退出前不会返回。
+                unsafe { (*f)(i) };
+                if let Some(w) = working {
+                    w.end();
+                }
+            })),
+            Work::WithNotes(f) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut guard = TlsNotesGuard::take();
+                loop {
+                    if self.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let i = self.next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    let working = span.then(|| crate::timeline::span("a landing's job"));
+                    // SAFETY: 调用方 `run_batch` 在所有工作线程退出前不会返回，
+                    // 且 `flush_and_finish` 在本批次结束前完成，所有 `Shadow` 指针均有效。
+                    unsafe { (*f)(i, &mut guard.notes) };
+                    if let Some(w) = working {
+                        w.end();
+                    }
+                }
+                guard.flush_and_finish();
+            })),
         }
+    }
+
+    fn run_batch(&self, count: usize, work: Work) {
         let _spread = crate::timeline::span("landing: spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: the lifetime is left out only until this call returns, and
-        // it does not before no helper is inside `f` and none can enter.
-        let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         self.next.store(0, Ordering::Relaxed);
-        self.stop.store(false, Ordering::Relaxed);
+        self.stop.store(false, Ordering::Release);
         {
             let mut state = self.state();
             state.generation = state.generation.wrapping_add(1);
@@ -334,23 +397,12 @@ impl Pool {
         } else {
             (1..count).for_each(|_| self.more.notify_one());
         }
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            loop {
-                if self.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
-                if i >= count {
-                    break;
-                }
-                f(i);
-            }
-        }));
+        let ran = self.run_worker(work, count, false);
         if ran.is_err() {
-            self.stop.store(true, Ordering::Relaxed);
+            self.stop.store(true, Ordering::Release);
         }
         let mut state = self.state();
-        // (After a panic here: nothing more is begun.)
+        // (After a panic or batch end: nothing more is begun.)
         state.work = None;
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -362,12 +414,61 @@ impl Pool {
         }
         assert!(!panicked, "a job of landing panicked");
     }
+
+    /// Calls `f` with every number below `count`, on the pool's threads and
+    /// this one, and returns when every call has.
+    fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        if count < 2 || self.threads < 2 {
+            (0..count).for_each(f);
+            return;
+        }
+        // SAFETY: the lifetime is left out only until this call returns, and
+        // it does not before no helper is inside `f` and none can enter.
+        let work = Work::Plain(unsafe {
+            std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f)
+        });
+        self.run_batch(count, work);
+    }
+
+    /// 并行分发 `0..count`，每个工作线程复用本地 `Notes` 并在批次结束时统一刷入一次，
+    /// 将 `watch::landed_beside` 锁竞争、统计聚合与 `Vec` 临时分配按线程数收敛。
+    fn each_with_notes(&self, count: usize, f: &(dyn Fn(usize, &mut Notes) + Sync)) {
+        if count == 0 {
+            return;
+        }
+        if count < 2 || self.threads < 2 {
+            let mut guard = TlsNotesGuard::take();
+            for i in 0..count {
+                f(i, &mut guard.notes);
+            }
+            guard.flush_and_finish();
+            return;
+        }
+        // SAFETY: 同 `each`，`run_batch` 返回前所有工作线程均已退出且完成 `Notes::flush`。
+        let work = Work::WithNotes(unsafe {
+            std::mem::transmute::<
+                *const (dyn Fn(usize, &mut Notes) + Sync + '_),
+                *const (dyn Fn(usize, &mut Notes) + Sync + 'static),
+            >(f)
+        });
+        self.run_batch(count, work);
+    }
+}
+
+fn land_pool() -> &'static Pool {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new("victory-land", threads()))
 }
 
 /// [`Pool::each`] on the threads kept for landing.
 pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
-    static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
+    land_pool().each(count, f);
+}
+
+/// [`Pool::each_with_notes`] on the threads kept for landing.
+#[allow(dead_code)]
+pub(crate) fn each_with_notes(count: usize, f: &(dyn Fn(usize, &mut Notes) + Sync)) {
+    land_pool().each_with_notes(count, f);
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
@@ -554,6 +655,43 @@ pub(crate) struct Notes {
 unsafe impl Send for Notes {}
 
 impl Notes {
+    const fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            spans: Vec::new(),
+            landed: Vec::new(),
+            pieces: 0,
+            beside: 0,
+            direct: 0,
+            new_pieces: 0,
+            stat_pages: 0,
+            new_pages: 0,
+            new_blocks: 0,
+            dwords: 0,
+            missing: 0,
+            put_pieces: 0,
+            put_bytes: 0,
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.pages.clear();
+        self.spans.clear();
+        self.landed.clear();
+    }
+
+    fn trim_capacity(&mut self, cap: usize) {
+        if self.pages.capacity() > cap {
+            self.pages.shrink_to(cap);
+        }
+        if self.spans.capacity() > cap {
+            self.spans.shrink_to(cap);
+        }
+        if self.landed.capacity() > cap {
+            self.landed.shrink_to(cap);
+        }
+    }
+
     fn flush_stats(&mut self) {
         if self.pieces == 0 {
             return;
@@ -628,27 +766,42 @@ impl Notes {
     pub(crate) fn flush(&mut self) {
         self.flush_stats();
         if self.pages.is_empty() {
+            self.clear_all();
             return;
         }
         let noting = std::time::Instant::now();
         let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
         if taken() {
-            for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
-                    continue;
-                };
-                if !copy.is_null() && through.all(|other| other == copy) {
-                    // SAFETY: the job holds its copies until this is done.
-                    let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+            if self.landed.len() > 8 {
+                self.landed.sort_unstable_by_key(|l| l.0);
+                for (block, before) in blocks {
+                    let start = self.landed.partition_point(|l| l.0 < block);
+                    let mut through = self.landed[start..].iter().take_while(|l| l.0 == block).map(|l| l.1);
+                    let Some(copy) = through.next() else {
+                        continue;
+                    };
+                    if !copy.is_null() && through.all(|other| other == copy) {
+                        // SAFETY: the job holds its copies until this is done.
+                        let copy = unsafe { &*copy };
+                        TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                    }
+                }
+            } else {
+                for (block, before) in blocks {
+                    let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
+                    let Some(copy) = through.next() else {
+                        continue;
+                    };
+                    if !copy.is_null() && through.all(|other| other == copy) {
+                        // SAFETY: the job holds its copies until this is done.
+                        let copy = unsafe { &*copy };
+                        TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                    }
                 }
             }
         }
-        self.pages.clear();
-        self.spans.clear();
-        self.landed.clear();
+        self.clear_all();
         spent(stat::NOTES, noting);
     }
 }
@@ -736,6 +889,12 @@ unsafe fn piece_at(
         if !differing[(title + from) / PAGE - base] {
             return;
         }
+        // `beside` 路径未做前序整页过滤：用 128 B AVX2 `safecopy::differ` 快速跳过无变化页，
+        // 避免无谓进入 `victory_safe_merge` 逐 32 B 循环；对有变化页首块即早退。
+        // SAFETY: 同调用方契约，`[from, from + n)` 位于 `now`/`held` 有效区间内。
+        if beside.is_some() && !unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+            return;
+        }
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
@@ -807,3 +966,93 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod batch_notes_tests {
+    use super::{Notes, Pool, piece_at};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn pool_each_with_notes_runs_lock_free_and_propagates_panics() {
+        let pool = Pool::new("victory-test-land", 3);
+        let hits: Vec<AtomicUsize> = (0..64).map(|_| AtomicUsize::new(0)).collect();
+        pool.each_with_notes(hits.len(), &|i, notes| {
+            hits[i].fetch_add(1, Ordering::Relaxed);
+            // 验证 TLS `Notes` 可写且不触发真实 watch 刷新。
+            notes.pages.reserve(16);
+        });
+        assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.each_with_notes(16, &|i, notes| {
+                notes.landed.push((i, std::ptr::null()));
+                if i == 5 {
+                    panic!("expected test panic");
+                }
+            });
+        }));
+        assert!(panicked.is_err());
+
+        // panic 后工作池仍保持健康可用，且 TLS `Notes` 已被 RAII 清空无悬挂指针残留。
+        let sum = AtomicUsize::new(0);
+        pool.each_with_notes(10, &|i, notes| {
+            assert!(notes.landed.is_empty());
+            sum.fetch_add(i, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 45);
+    }
+
+    #[test]
+    fn piece_direct_and_unchanged_skip_preserve_exact_byte_semantics() {
+        assert!(crate::safecopy::on());
+        let len = 8192usize;
+        let mut title = vec![0xAAu8; len];
+        let mut held = vec![0xAAu8; len];
+        let mut now = held.clone();
+        title[600..640].fill(0x11);
+        title[4096..4128].fill(0x22);
+        for i in 300..312 {
+            now[i] = 0x70 + (i - 300) as u8;
+        }
+        for i in (4096 + 3900)..(4096 + 3916) {
+            now[i] = 0xC0 + (i - (4096 + 3900)) as u8;
+        }
+        let mut expected_title = title.clone();
+        for i in 0..len {
+            if now[i] != held[i] {
+                expected_title[i] = now[i];
+            }
+        }
+        let mut notes = Notes::default();
+        // SAFETY: 本地分配的 8 KiB 缓冲区。
+        let put = unsafe {
+            piece_at(
+                title.as_mut_ptr() as usize,
+                now.as_ptr(),
+                held.as_mut_ptr(),
+                &[(0, 1024), (2048, len)],
+                true,
+                &mut notes,
+                false,
+                std::ptr::null(),
+            )
+        };
+        assert!(put > 0);
+        assert_eq!(title, expected_title);
+        assert_eq!(held[..1024], now[..1024]);
+        assert_eq!(held[2048..], now[2048..]);
+        let put_again = unsafe {
+            piece_at(
+                title.as_mut_ptr() as usize,
+                now.as_ptr(),
+                held.as_mut_ptr(),
+                &[(0, 1024), (2048, len)],
+                true,
+                &mut notes,
+                false,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(put_again, 0);
+    }
+}

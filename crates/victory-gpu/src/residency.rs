@@ -619,16 +619,16 @@ pub(crate) fn vram_keep_for_with_raw(
 /// Dynamic replacement for `host::vram_keep` called by `resource::let_go_idle`:
 /// scales automatically by DXGI VRAM tier (`auto`) while still respecting manual
 /// `VICTORY_TEXTURE_KEEP_PERCENT` overrides, live host commit headroom, and the
-/// `86 % -> 82 %` raw physical `LOCAL.used` hysteresis guardrail.
-/// Setting `VICTORY_VRAM_MODE=legacy` delegates directly to `host::vram_keep`.
-pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+/// unified margin-aware raw physical `LOCAL.used` hysteresis guardrail.
+/// Setting `VICTORY_VRAM_MODE=legacy` delegates directly to `host::vram_keep_with_raw_sample`.
+pub(crate) fn vram_keep_with_raw_sample(budget: u64, used: u64, raw_used: Option<u64>) -> (u64, u64) {
     if legacy_vram_mode() {
-        return crate::host::vram_keep(budget, used);
+        return crate::host::vram_keep_with_raw_sample(budget, used, raw_used);
     }
     let base = base_texture_keep_percent();
     let commit = on().then(|| sample_commit(crate::host::coarse_ms()));
     let eff = vram_keep_for(budget, used, base, commit);
-    crate::host::apply_latched_raw_local_guardrail(budget, eff)
+    crate::host::apply_latched_raw_local_guardrail_with_raw(budget, eff, raw_used)
 }
 
 #[cfg(test)]
@@ -754,25 +754,42 @@ mod tests {
     #[test]
     fn auto_vram_keep_enforces_raw_local_guardrail_without_weakening_effective_tiers() {
         let budget = 13_579 * MIB;
-        let effective = 10_925 * MIB; // ~80.5%, below 88% auto keep line on 16 GB GPU
-        let raw_high = 12_322 * MIB; // ~90.7%, above 86% raw entry line
+        let (raw_enter, raw_exit) = crate::host::raw_vram_bounds(budget);
+        let effective = 10_925 * MIB; // ~80.5%, below 88%/91% auto keep line on 16 GB GPU
+        let raw_high = 12_322 * MIB; // ~90.7%, above raw entry line
 
-        // Without raw guardrail, auto 16 GB policy (88%) would sleep 600 s.
+        // Without raw guardrail, auto 16 GB policy (88%/91%) would sleep 600 s.
         assert_eq!(vram_keep_for(budget, effective, 88, Some(8 * GIB)), (600_000, u64::MAX));
-        // With raw guardrail, soft eviction activates targeting 82%.
+        assert_eq!(vram_keep_for(budget, effective, 91, Some(8 * GIB)), (600_000, u64::MAX));
+        // With raw guardrail, soft eviction activates targeting the unified margin-aware exit line.
         let ((idle_ms, evict), active) =
-            vram_keep_for_with_raw(budget, effective, 88, Some(8 * GIB), Some(raw_high), false);
+            vram_keep_for_with_raw(budget, effective, 91, Some(8 * GIB), Some(raw_high), false);
         assert!(active);
         assert_eq!(idle_ms, 5_000);
-        assert_eq!(evict, raw_high - (budget / 100 * crate::host::VRAM_RAW_SOFT_EXIT_PCT));
+        assert_eq!(evict, raw_high - raw_exit);
 
-        // Hysteresis stays latched at 84% raw and clears at 82% raw.
+        // 16 GB 档 keep_pct=91% 场景下，即使 raw 刚触及含 margin 进入线（~84.9% < 86%），
+        // 驱逐侧仍同步启动并在压回 <= raw_exit（~81.9%）前绝不提前停手，彻底消灭 82%–86% 死锁带。
+        let ((idle_enter, evict_enter), active_enter) =
+            vram_keep_for_with_raw(budget, effective, 91, Some(8 * GIB), Some(raw_enter), false);
+        assert!(active_enter);
+        assert_eq!(idle_enter, 5_000);
+        assert_eq!(evict_enter, raw_enter - raw_exit);
+
+        // Hysteresis stays latched at 84% raw and at bare 82% (> raw_exit), clearing only at <= raw_exit.
         let ((idle_hold, _), active_hold) =
-            vram_keep_for_with_raw(budget, effective, 88, Some(8 * GIB), Some(budget / 100 * 84), true);
+            vram_keep_for_with_raw(budget, effective, 91, Some(8 * GIB), Some(budget / 100 * 84), true);
         assert!(active_hold);
         assert_eq!(idle_hold, 5_000);
+        let bare_82 = budget / 100 * 82;
+        assert!(bare_82 > raw_exit);
+        let ((idle_bare_82, evict_bare_82), active_bare_82) =
+            vram_keep_for_with_raw(budget, effective, 91, Some(8 * GIB), Some(bare_82), true);
+        assert!(active_bare_82);
+        assert_eq!(idle_bare_82, 5_000);
+        assert_eq!(evict_bare_82, bare_82 - raw_exit);
         let ((idle_exit, _), active_exit) =
-            vram_keep_for_with_raw(budget, effective, 88, Some(8 * GIB), Some(budget / 100 * 82), true);
+            vram_keep_for_with_raw(budget, effective, 91, Some(8 * GIB), Some(raw_exit), true);
         assert!(!active_exit);
         assert_eq!(idle_exit, 600_000);
 

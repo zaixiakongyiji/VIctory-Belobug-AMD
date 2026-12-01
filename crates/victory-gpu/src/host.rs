@@ -374,13 +374,78 @@ pub(crate) const VRAM_RAW_SOFT_ENTER_PCT: u64 = 86;
 /// Raw physical `LOCAL.used` exit watermark (4 % hysteresis band below
 /// [`VRAM_RAW_SOFT_ENTER_PCT`] to prevent boundary oscillation).
 pub(crate) const VRAM_RAW_SOFT_EXIT_PCT: u64 = 82;
+/// 独立卡上缓冲准入红线（预算百分比）：`raw_used + margin >= 88%` 进入原始显存高压，
+/// `raw_used + margin <= 85%` 且 `raw_used <= 82%` 退出高压。
+pub(crate) const VRAM_RAW_BUFFER_REDLINE_PCT: u64 = 88;
+const VRAM_RAW_BUFFER_EXIT_PCT: u64 = VRAM_RAW_BUFFER_REDLINE_PCT - 3;
 
 /// Most recent DXGI local `(budget, raw_used)` sample for [`vram_keep`] and
 /// [`crate::residency::vram_keep`].
 static LAST_RAW_LOCAL: Mutex<(u64, u64)> = Mutex::new((0, 0));
-/// Latched raw-VRAM pressure state (`>= 86 %` sets true, `<= 82 %` clears).
+/// 统一的原始物理显存高压回差锁存态（供 `resource` 准入与 `host`/`residency` 驱逐共享，消除口径分裂与死锁带）。
 static RAW_LOCAL_PRESSURE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// 为独立卡上缓冲预留的原始物理安全余量：`budget / 32` 钳位在 `[256 MiB, 512 MiB]` 且不超过 `budget / 8`。
+pub(crate) fn raw_vram_safety_margin(budget: u64) -> u64 {
+    const MIN_MARGIN: u64 = 256 << 20;
+    const MAX_MARGIN: u64 = 512 << 20;
+    if budget == 0 {
+        return 0;
+    }
+    (budget / 32).clamp(MIN_MARGIN, MAX_MARGIN).min(budget / 8)
+}
+
+/// 统一计算原始物理显存高压的 `(进入字节线, 退出字节线)`：
+/// - 进入：`min(86% budget, 88% budget - margin)`；
+/// - 退出：`min(82% budget, 85% budget - margin)`。
+/// 准入侧（`resource::raw_vram_high_for`）与驱逐侧（`apply_raw_local_guardrail`）共用同一对阈值，
+/// 彻底消灭 82%–86% 间“准入已锁死但驱逐不启动/提前停手”的死锁带。
+pub(crate) fn raw_vram_bounds(budget: u64) -> (u64, u64) {
+    if budget == 0 {
+        return (0, 0);
+    }
+    let share = |percent: u64| budget / 100 * percent;
+    let margin = raw_vram_safety_margin(budget);
+    let enter = share(VRAM_RAW_SOFT_ENTER_PCT)
+        .min(share(VRAM_RAW_BUFFER_REDLINE_PCT).saturating_sub(margin));
+    let exit = share(VRAM_RAW_SOFT_EXIT_PCT)
+        .min(share(VRAM_RAW_BUFFER_EXIT_PCT).saturating_sub(margin));
+    (enter, exit)
+}
+
+/// 纯逻辑评估下一帧的原始物理显存高压回差态（`resource` 与 `host` 共享唯一真值源）。
+pub(crate) fn raw_vram_high_for(budget: u64, raw_used: u64, was_high: bool) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let (enter, exit) = raw_vram_bounds(budget);
+    if raw_used >= enter {
+        true
+    } else if raw_used <= exit {
+        false
+    } else {
+        was_high
+    }
+}
+
+/// 以原子回差更新共享的原始物理显存高压锁存态，并返回更新后的状态。
+pub(crate) fn update_raw_vram_pressure(budget: u64, raw_used: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let mut prev = RAW_LOCAL_PRESSURE.load(Ordering::Relaxed);
+    loop {
+        let next = raw_vram_high_for(budget, raw_used, prev);
+        if next == prev {
+            return next;
+        }
+        match RAW_LOCAL_PRESSURE.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
 
 pub(crate) fn note_raw_local_vram(memory: Option<[u64; 4]>) {
     if let Some([budget, raw_used, ..]) = memory
@@ -398,11 +463,11 @@ fn raw_local_used_for(budget: u64) -> Option<u64> {
     (cached_budget == budget).then_some(cached_used)
 }
 
-/// Applies the `86 % -> 82 %` raw physical `LOCAL.used` hysteresis guardrail
-/// on top of an effective-VRAM eviction decision `(idle_ms, max_evict_bytes)`:
-/// - Wakes soft eviction targeting `82 %` when fragmented texture-pool holes
-///   mask physical VRAM exhaustion.
-/// - Never weakens an already-stricter effective eviction tier.
+/// 在有效显存驱逐决策 `(idle_ms, max_evict_bytes)` 之上叠加与 `resource::raw_vram_high_for`
+/// 严格一致的原始物理显存回差护栏：
+/// - 只要 `raw_vram_high_for(budget, raw, prev_raw_pressure)` 为 `true`，必然唤醒软压驱逐（`<= 5_000 ms`），
+///   目标直指 `raw_vram_bounds(budget).1`（含 margin 退出线），确保驱逐能把物理占用压回解锁线以下；
+/// - 绝不削弱更激进的有效显存或提交压硬驱逐档位。
 pub(crate) fn apply_raw_local_guardrail(
     budget: u64,
     eff_decision: (u64, u64),
@@ -417,13 +482,11 @@ pub(crate) fn apply_raw_local_guardrail(
     let Some(raw) = raw_used else {
         return (eff_decision, false);
     };
-    let share = |percent: u64| budget / 100 * percent;
-    let enter_line = share(VRAM_RAW_SOFT_ENTER_PCT);
-    let exit_line = share(VRAM_RAW_SOFT_EXIT_PCT);
-    let next_raw_pressure = raw >= enter_line || (prev_raw_pressure && raw > exit_line);
+    let next_raw_pressure = raw_vram_high_for(budget, raw, prev_raw_pressure);
     if !next_raw_pressure {
         return (eff_decision, false);
     }
+    let (_, exit_line) = raw_vram_bounds(budget);
     let raw_evict = raw.saturating_sub(exit_line);
     let (eff_idle, eff_evict) = eff_decision;
     let (idle, evict) = if eff_idle == KEPT_MS {
@@ -434,15 +497,18 @@ pub(crate) fn apply_raw_local_guardrail(
     ((idle, evict), true)
 }
 
-/// Applies [`apply_raw_local_guardrail`] using the latest DXGI sample and the
-/// shared latched raw-VRAM pressure state.
-pub(crate) fn apply_latched_raw_local_guardrail(budget: u64, eff_decision: (u64, u64)) -> (u64, u64) {
-    let raw_used = raw_local_used_for(budget);
-    let prev = RAW_LOCAL_PRESSURE.load(Ordering::Relaxed);
-    let (decision, next) = apply_raw_local_guardrail(budget, eff_decision, raw_used, prev);
-    if raw_used.is_some() && next != prev {
-        RAW_LOCAL_PRESSURE.store(next, Ordering::Relaxed);
-    }
+/// 使用显式 `raw_override`（或最近一次 DXGI 采样）与共享锁存态执行原始显存护栏判定。
+pub(crate) fn apply_latched_raw_local_guardrail_with_raw(
+    budget: u64,
+    eff_decision: (u64, u64),
+    raw_override: Option<u64>,
+) -> (u64, u64) {
+    let raw_used = raw_override.or_else(|| raw_local_used_for(budget));
+    let Some(raw) = raw_used else {
+        return eff_decision;
+    };
+    let active = update_raw_vram_pressure(budget, raw);
+    let (decision, _) = apply_raw_local_guardrail(budget, eff_decision, Some(raw), active);
     decision
 }
 
@@ -496,14 +562,15 @@ pub(crate) fn vram_keep_with_raw(
 /// (By those times everything idle for 2.5 s went from 75 % of the budget
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
-pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
-    let raw_used = raw_local_used_for(budget);
-    let prev = RAW_LOCAL_PRESSURE.load(Ordering::Relaxed);
-    let (decision, next) = vram_keep_with_raw(budget, used, raw_used, prev);
-    if raw_used.is_some() && next != prev {
-        RAW_LOCAL_PRESSURE.store(next, Ordering::Relaxed);
-    }
+pub(crate) fn vram_keep_with_raw_sample(budget: u64, used: u64, raw_override: Option<u64>) -> (u64, u64) {
+    let raw_used = raw_override.or_else(|| raw_local_used_for(budget));
+    let active = raw_used.map(|raw| update_raw_vram_pressure(budget, raw)).unwrap_or(false);
+    let (decision, _) = vram_keep_with_raw(budget, used, raw_used, active);
     decision
+}
+
+pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    vram_keep_with_raw_sample(budget, used, None)
 }
 
 /// The texture cache's "keep for minutes" line in percent of the card's budget.
@@ -13917,24 +13984,58 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn vram_keep_raw_local_guardrail_and_hysteresis() {
-        use super::{VRAM_RAW_SOFT_ENTER_PCT, VRAM_RAW_SOFT_EXIT_PCT, vram_keep_with_raw};
+        use super::{
+            VRAM_RAW_SOFT_ENTER_PCT, VRAM_RAW_SOFT_EXIT_PCT, raw_vram_bounds, raw_vram_high_for,
+            vram_keep_with_raw,
+        };
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         const { assert!(VRAM_RAW_SOFT_EXIT_PCT < VRAM_RAW_SOFT_ENTER_PCT) };
 
         // Fragmented-pool scenario: effective usage stays under 85%, while raw
-        // physical LOCAL.used reaches 12,322 / 13,579 MiB (90.7% >= 86%).
-        // Raw guardrail must activate soft eviction targeting the 82% exit line.
+        // physical LOCAL.used reaches 12,322 / 13,579 MiB (90.7% >= enter).
+        // Raw guardrail must activate soft eviction targeting the unified margin-aware exit line.
         let budget = 13_579 * MIB;
+        let (enter_13g, exit_13g) = raw_vram_bounds(budget);
+        assert!(exit_13g < enter_13g);
         let effective = 10_925 * MIB;
         let raw_high = 12_322 * MIB;
         let ((idle_ms, evict), raw_active) =
             vram_keep_with_raw(budget, effective, Some(raw_high), false);
         assert!(raw_active);
         assert_eq!(idle_ms, 5_000);
-        assert_eq!(evict, raw_high - (budget / 100 * VRAM_RAW_SOFT_EXIT_PCT));
+        assert_eq!(evict, raw_high - exit_13g);
 
-        // 86% -> 82% hysteresis verification with effective usage in the keep tier.
+        // 12.7 GiB 实机 WDDM 缩水预算：验证 82%–86% 间零死锁带（含 margin 进入与退出线完全一致）。
+        let b127 = 12_700 * MIB;
+        let (enter_127, exit_127) = raw_vram_bounds(b127);
+        assert!(enter_127 < b127 / 100 * 86);
+        assert!(exit_127 < b127 / 100 * 82);
+        // 刚过 margin 进入线（~84.9%，低于裸 86%）：准入阻断与驱逐唤醒必须同步为 true。
+        let eff_low = b127 / 100 * 75;
+        assert!(raw_vram_high_for(b127, enter_127, false));
+        let ((idle_127, evict_127), active_127) =
+            vram_keep_with_raw(b127, eff_low, Some(enter_127), false);
+        assert!(active_127);
+        assert_eq!(idle_127, 5_000);
+        assert_eq!(evict_127, enter_127 - exit_127);
+        // 回落至裸 82%（仍高于含 margin 退出线 ~81.875%）：两者同步保持高压并继续驱逐。
+        let raw_82_127 = b127 / 100 * 82;
+        assert!(raw_82_127 > exit_127);
+        assert!(raw_vram_high_for(b127, raw_82_127, true));
+        let ((idle_82, evict_82), active_82) =
+            vram_keep_with_raw(b127, eff_low, Some(raw_82_127), true);
+        assert!(active_82);
+        assert_eq!(idle_82, 5_000);
+        assert_eq!(evict_82, raw_82_127 - exit_127);
+        // 压至 <= exit_127 后，两者同步解锁退出。
+        assert!(!raw_vram_high_for(b127, exit_127, true));
+        let ((idle_clear, _), active_clear) =
+            vram_keep_with_raw(b127, eff_low, Some(exit_127), true);
+        assert!(!active_clear);
+        assert_eq!(idle_clear, 600_000);
+
+        // 86% -> 82% hysteresis verification with effective usage in the keep tier (100 GiB: margin < 2%).
         let b100 = 100 * GIB;
         let eff_ok = 75 * GIB;
         // 85% stays below the 86% entry threshold.

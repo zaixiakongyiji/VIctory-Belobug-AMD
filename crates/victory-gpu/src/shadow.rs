@@ -195,17 +195,17 @@ pub(crate) fn cards() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
 }
 
-/// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
+/// Default `(min_mb, max_mb)` for [`card_limits_for`] chosen from the adapter's
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
 /// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8–12 GB cards, whose WDDM
 ///   budget is below 12 GiB): `(16, 512)` MiB, matching the 12 GB baseline.
-/// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
-///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
+/// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose live WDDM budget fluctuates
+///   around ~12.7–15.5 GiB under DWM/compositor): `(4, (budget_mb / 8).clamp(1024, 2048))` MiB,
+///   shrinking dynamically when WDDM trims local budget mid-session.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
 ///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
 ///   still leave headroom for textures and render targets.
-#[cfg(test)]
 fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     let Some(budget_bytes) = local_vram_budget else {
         return (16, 512);
@@ -216,7 +216,7 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     if budget_mb <= TWELVE_GIB_MB {
         (16, 512)
     } else if budget_mb < TWENTY_GIB_MB {
-        (4, 2048)
+        (4, (budget_mb / 8).clamp(1024, 2048))
     } else {
         (1, (budget_mb / 4).min(8192))
     }
@@ -225,7 +225,6 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
 /// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
 /// optional explicit MiB overrides from `VICTORY_CARD_BUFFERS_MIN_MB` /
 /// `VICTORY_CARD_BUFFERS_MB`.
-#[cfg(test)]
 fn resolve_card_limits(
     local_vram_budget: Option<u64>,
     min_mb_override: Option<u64>,
@@ -238,40 +237,82 @@ fn resolve_card_limits(
     (min_bytes, max_bytes)
 }
 
-/// The smallest title buffer whose copy goes to the card's memory, and the
-/// most bytes of such copies (their "before" twins not counted: a copy
-/// shaders write takes its size twice), both in bytes:
-/// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
-/// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
-/// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
-/// on `>= 20 GiB` budgets), and explicit env vars always override.
-fn card_limits() -> (u64, u64) {
-    static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-    *LIMITS.get_or_init(|| {
-        let policy = crate::residency::vram_policy();
-        let min_mb_override = crate::residency::env_override_u64("VICTORY_CARD_BUFFERS_MIN_MB");
-        let max_mb_override = crate::residency::env_override_u64("VICTORY_CARD_BUFFERS_MB");
-        let min_kb_override = crate::residency::env_override_u64("VICTORY_CARD_BUFFERS_MIN_KB").filter(|&k| k > 0);
-        let mut min_bytes = if let Some(kib) = min_kb_override {
-            kib << 10
-        } else if let Some(mib) = min_mb_override {
-            mib.saturating_mul(1 << 20).max(1 << 20)
-        } else {
-            policy.card_buffers_min_kb << 10
-        };
-        let max_bytes = max_mb_override.unwrap_or(policy.card_buffers_max_mb).saturating_mul(1 << 20);
-        if card_all() {
-            min_bytes = 0;
-        }
+#[derive(Clone, Copy)]
+struct CardLimitEnv {
+    min_mb: Option<u64>,
+    max_mb: Option<u64>,
+    min_kb: Option<u64>,
+}
+
+fn card_limit_env() -> CardLimitEnv {
+    static ENV: std::sync::OnceLock<CardLimitEnv> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| CardLimitEnv {
+        min_mb: crate::residency::env_override_u64("VICTORY_CARD_BUFFERS_MIN_MB"),
+        max_mb: crate::residency::env_override_u64("VICTORY_CARD_BUFFERS_MB"),
+        min_kb: crate::residency::env_override_u64("VICTORY_CARD_BUFFERS_MIN_KB").filter(|&kib| kib > 0),
+    })
+}
+
+/// 判断动态 `card_limits_for` 是否需要打印 `info!` 日志：
+/// 首次必打；后续仅当 `min_bytes` 切档、`max_bytes` 变化 >= 128 MiB 或距上次打印 >= 30 s 时才打印，
+/// 避免 WDDM 预算微幅抖动时刷屏。
+fn should_log_card_limits(
+    prev: Option<(u64, u64, u64)>,
+    min_bytes: u64,
+    max_bytes: u64,
+    now_ms: u64,
+) -> bool {
+    const DELTA_BYTES: u64 = 128 << 20;
+    const INTERVAL_MS: u64 = 30_000;
+    let Some((prev_min, prev_max, prev_ms)) = prev else {
+        return true;
+    };
+    if min_bytes == prev_min && max_bytes == prev_max {
+        return false;
+    }
+    min_bytes != prev_min
+        || max_bytes.abs_diff(prev_max) >= DELTA_BYTES
+        || now_ms.saturating_sub(prev_ms) >= INTERVAL_MS
+}
+
+/// 按实时 DXGI 本地预算动态解析 `(min_bytes, max_bytes)`，消除启动时 `OnceLock` 固化上限
+/// 导致运行期 WDDM 缩水至 ~12.7 GB 后缓冲副本仍按启动预算扩张挤爆纹理池的问题。
+fn card_limits_for(vram_budget: Option<u64>) -> (u64, u64) {
+    let env = card_limit_env();
+    let (mut min_bytes, max_bytes) = resolve_card_limits(vram_budget, env.min_mb, env.max_mb);
+    if let Some(kib) = env.min_kb {
+        min_bytes = kib << 10;
+    }
+    if card_all() {
+        min_bytes = 0;
+    }
+    static LOGGED_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LOGGED_MAX: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LOGGED_AT_MS: AtomicU64 = AtomicU64::new(0);
+    let prev_min = LOGGED_MIN.load(Ordering::Relaxed);
+    let prev = (prev_min != u64::MAX).then(|| {
+        (prev_min, LOGGED_MAX.load(Ordering::Relaxed), LOGGED_AT_MS.load(Ordering::Relaxed))
+    });
+    let now = crate::host::now_ms();
+    if should_log_card_limits(prev, min_bytes, max_bytes, now) {
+        LOGGED_MIN.store(min_bytes, Ordering::Relaxed);
+        LOGGED_MAX.store(max_bytes, Ordering::Relaxed);
+        LOGGED_AT_MS.store(now, Ordering::Relaxed);
         tracing::info!(
-            vram_tier = policy.tier.label(),
-            vram_budget_mb = policy.local_budget_bytes >> 20,
+            vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
             card_buffers_max_mb = max_bytes >> 20,
             "card buffer limits"
         );
-        (min_bytes, max_bytes)
-    })
+    }
+    (min_bytes, max_bytes)
+}
+
+/// The smallest title buffer whose copy goes to the card's memory, and the
+/// most bytes of such copies (their "before" twins not counted), both in bytes.
+fn card_limits() -> (u64, u64) {
+    let vram_budget = host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+    card_limits_for(vram_budget)
 }
 
 /// Whether `VICTORY_SEND_OWN` is active (default on): submissions copy dirty
@@ -359,25 +400,34 @@ fn card_room_kept_on() -> bool {
 }
 
 /// Title buffers big enough for a copy in the card's memory that were
-/// turned down for want of room, since the start, and their bytes: their
-/// copies stay in the PC's memory for as long as the title keeps the
-/// buffers, so no room is kept for them any more.
+/// turned down for want of room, since the start, and their bytes (diagnostics only).
+/// 注意：绝不可从 `card_room_kept_for` 中扣减 `CARD_REFUSED`，否则瞬时峰值拒绝会自砍保护伞引发正反馈螺旋。
 static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// 按实时预算收敛 buffer 预留上限：`budget / 16`（收敛于 `[512 MiB, 1 GiB]`）与 `card_max_bytes` 取较小值。
+fn card_room_kept_cap(vram_budget: Option<u64>, card_max_bytes: u64) -> u64 {
+    const MIN_SEEN: u64 = 512 << 20;
+    const MAX_SEEN: u64 = 1 << 30;
+    let seen = vram_budget
+        .filter(|&b| b > 0)
+        .map_or(MAX_SEEN, |b| (b / 16).clamp(MIN_SEEN, MAX_SEEN));
+    card_max_bytes.min(seen)
+}
+
+/// 计算为尚未分配的卡上缓冲保留的剩余安全显存额度（仅扣除当前实际占用的 `card_held`）。
+fn card_room_kept_remaining(cap: u64, card_held: u64) -> u64 {
+    cap.saturating_sub(card_held)
+}
 
 /// The bytes of the card's memory the texture queue leaves free for card
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
-/// the switch off or without card copies.
-pub(crate) fn card_room_kept() -> u64 {
+/// the switch off or without card copies; dynamically scaled from live budget.
+pub(crate) fn card_room_kept_for(vram_budget: Option<u64>) -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
-    // Not more than such copies came to in any session, whatever they may
-    // come to: on a card of 24 GB a quarter of its budget was kept for them,
-    // 5 GB that never came (941 MB in 97 copies after fifteen minutes), and
-    // no texture was made any more with 5 GB of the card free (session
-    // play-1125-0127: 1,453 passes refused, the ground and people black).
-    const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    let cap = card_room_kept_cap(vram_budget, card_limits_for(vram_budget).1);
+    card_room_kept_remaining(cap, CARD_BYTES[0].load(Ordering::Relaxed))
 }
 
 /// The copies in the card's memory.
@@ -539,24 +589,22 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
-    let (least, most) = card_limits();
-    if size < least || size >= 1 << 30 {
-        return None;
-    }
     let host = host()?;
     if !host.card_ready() {
         return None;
     }
-    // Only while the card has room: with this copy on it, a fifth of the
-    // budget the system gives us must still be free. Copies are made when
-    // the world loads, before the textures fill the card; the texture
-    // queue's own rule (`resource::room`: nine tenths of the budget) counts
-    // them, so the card's use stays where it was and the textures' share
-    // shrinks by the copies' bytes, at most `card_limits`' second number.
-    // (With `card_room_kept_on` the texture queue kept this copy's room
-    // free, and the copy may go up to the queue's own line.)
-    let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
+    let memory = host.video_memory();
+    let (least, most) = card_limits_for(memory.map(|[budget, ..]| budget));
+    if size < least || size >= 1 << 30 {
+        return None;
+    }
+    // 准入上限与 `VRAM_RAW_BUFFER_REDLINE_PCT`（88%）对齐，防止缓冲副本持续扩张到 97% 挤爆纹理池。
+    let hundredths = if card_room_kept_on() {
+        crate::host::VRAM_RAW_BUFFER_REDLINE_PCT
+    } else {
+        80
+    };
+    if let Some([budget, used, ..]) = memory
         && used + size > budget / 100 * hundredths
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
@@ -3635,6 +3683,7 @@ pub(crate) fn let_go_idle() {
         v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * u128::from(line)
     });
     let vram_emergency = vram_critical
+        || crate::resource::raw_vram_pressure(vmem).is_some_and(|(_, _, high)| high)
         || vmem.is_some_and(|[v_budget, v_used, ..]| {
             let line = (crate::residency::vram_policy().texture_keep_percent + 4).min(96);
             v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * u128::from(line)
@@ -6694,6 +6743,11 @@ mod window_tests {
 
     #[test]
     fn card_limits_scale_with_local_vram_budget() {
+        use super::{
+            CARD_BYTES, CARD_REFUSED, card_room_kept_cap, card_room_kept_for, card_room_kept_remaining,
+            should_log_card_limits,
+        };
+        use std::sync::atomic::Ordering;
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
@@ -6703,10 +6757,11 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(11 * GIB)), (16, 512));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
 
-        // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
-        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 2048));
+        // 16 GB tier (> 12 GiB, < 20 GiB): 按实时 WDDM 预算 `budget_mb / 8`（钳位 1024..=2048 MiB）动态缩容。
+        assert_eq!(default_card_limits_mb(Some(12_700 * MIB)), (4, 1587));
+        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 1664));
+        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 1792));
+        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 1920));
         assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 2048));
 
         // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
@@ -6720,6 +6775,30 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+
+        // 日志节流判定：首次打印、同值不打、微幅抖动不打、>=128 MiB 变动或满 30 s 打印。
+        assert!(should_log_card_limits(None, 4 * MIB, 1920 * MIB, 1_000));
+        assert!(!should_log_card_limits(Some((4 * MIB, 1920 * MIB, 1_000)), 4 * MIB, 1920 * MIB, 50_000));
+        assert!(!should_log_card_limits(Some((4 * MIB, 1920 * MIB, 1_000)), 4 * MIB, 1900 * MIB, 10_000));
+        assert!(should_log_card_limits(Some((4 * MIB, 1920 * MIB, 1_000)), 4 * MIB, 1792 * MIB, 10_000));
+        assert!(should_log_card_limits(Some((4 * MIB, 1920 * MIB, 1_000)), 4 * MIB, 1900 * MIB, 31_000));
+        assert!(should_log_card_limits(Some((4 * MIB, 1920 * MIB, 1_000)), 16 * MIB, 1920 * MIB, 2_000));
+
+        // `CARD_REFUSED` 绝不扣减 `card_room_kept_for` 安全预留额度（消除正反馈螺旋）。
+        let budget = 12_700 * MIB;
+        let cap = card_room_kept_cap(Some(budget), resolve_card_limits(Some(budget), None, None).1);
+        assert_eq!(cap, budget / 16);
+        assert_eq!(card_room_kept_remaining(cap, 0), cap);
+        assert_eq!(card_room_kept_remaining(cap, 512 * MIB), cap - 512 * MIB);
+        assert_eq!(card_room_kept_remaining(cap, cap + 64 * MIB), 0);
+        let prev_refused = CARD_REFUSED[1].load(Ordering::Relaxed);
+        let held_before = CARD_BYTES[0].load(Ordering::Relaxed);
+        let kept_before = card_room_kept_for(Some(budget));
+        assert_eq!(kept_before, cap.saturating_sub(held_before));
+        CARD_REFUSED[1].fetch_add(1024 * MIB, Ordering::Relaxed);
+        let kept_after = card_room_kept_for(Some(budget));
+        CARD_REFUSED[1].store(prev_refused, Ordering::Relaxed);
+        assert_eq!(kept_after, kept_before);
     }
 
     /// An ask that may take any window takes the longest that holds all of

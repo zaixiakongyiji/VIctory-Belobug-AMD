@@ -1979,25 +1979,15 @@ const DEFAULT_TEXTURE_ROOM_PCT: u64 = crate::host::VRAM_EVICT_SOFT_PCT;
 /// aligned with [`crate::host::VRAM_RAW_SOFT_ENTER_PCT`]).
 #[cfg(windows)]
 const RAW_VRAM_HIGH_ENTER_PCT: u64 = crate::host::VRAM_RAW_SOFT_ENTER_PCT;
-/// Raw physical local-VRAM high-pressure exit watermark (percent of budget,
-/// aligned with [`crate::host::VRAM_RAW_SOFT_EXIT_PCT`]).
-#[cfg(windows)]
-const RAW_VRAM_HIGH_EXIT_PCT: u64 = crate::host::VRAM_RAW_SOFT_EXIT_PCT;
 /// Raw physical VRAM redline (percent of budget) above which even zero-WDDM
 /// reuse of existing pool holes pauses to protect standalone buffer allocations.
 #[cfg(windows)]
-const RAW_BUFFER_REDLINE_PCT: u64 = 88;
+const RAW_BUFFER_REDLINE_PCT: u64 = crate::host::VRAM_RAW_BUFFER_REDLINE_PCT;
 /// Hard cap on how much fragmented free space inside non-empty texture-pool
 /// blocks (plus free tile-pool bytes) may be credited against local VRAM usage
 /// under normal pressure.
 #[cfg(windows)]
 const MAX_FRAGMENTED_CREDIT_BYTES: u64 = 256 << 20;
-
-/// Latched raw physical VRAM high-pressure state (`>= 86 %` or
-/// `used + margin >= 88 %` sets true; `<= 82 %` and `used + margin <= 85 %`
-/// clears false).
-#[cfg(windows)]
-static RAW_VRAM_HIGH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Snapshot of raw physical VRAM usage, bounded-fragmentation effective usage,
 /// and texture-pool admission gates.
@@ -2011,38 +2001,12 @@ struct VramPressureSnapshot {
     allow_new_texture_heap: bool,
 }
 
-/// Raw physical headroom reserved for standalone card-buffer allocations:
-/// `budget / 32` clamped to `[256 MiB, 512 MiB]` and bounded by `budget / 8`.
-#[cfg(windows)]
-fn buffer_safety_margin(budget: u64) -> u64 {
-    const MIN_MARGIN: u64 = 256 << 20;
-    const MAX_MARGIN: u64 = 512 << 20;
-    if budget == 0 {
-        return 0;
-    }
-    (budget / 32).clamp(MIN_MARGIN, MAX_MARGIN).min(budget / 8)
-}
-
 /// Evaluates the next raw physical VRAM high-pressure flag from `(budget, raw_used)`
-/// and the prior latched flag `was_high` using an `86 % -> 82 %` hysteresis band.
+/// and the prior latched flag `was_high`, sharing the exact threshold pair with
+/// `host::apply_raw_local_guardrail`.
 #[cfg(windows)]
 pub(crate) fn raw_vram_high_for(budget: u64, raw_used: u64, was_high: bool) -> bool {
-    if budget == 0 {
-        return false;
-    }
-    let margin = buffer_safety_margin(budget);
-    let enter_raw = budget / 100 * RAW_VRAM_HIGH_ENTER_PCT;
-    let enter_with_margin = budget / 100 * RAW_BUFFER_REDLINE_PCT;
-    let exit_raw = budget / 100 * RAW_VRAM_HIGH_EXIT_PCT;
-    let exit_with_margin = budget / 100 * (RAW_BUFFER_REDLINE_PCT - 3);
-    let used_with_margin = raw_used.saturating_add(margin);
-    if raw_used >= enter_raw || used_with_margin >= enter_with_margin {
-        true
-    } else if raw_used <= exit_raw && used_with_margin <= exit_with_margin {
-        false
-    } else {
-        was_high
-    }
+    crate::host::raw_vram_high_for(budget, raw_used, was_high)
 }
 
 /// Computes how much non-empty fragmented pool room (including free tile-pool
@@ -2104,7 +2068,7 @@ fn compute_vram_pressure(
 }
 
 /// Samples local VRAM pressure and texture-pool fragmentation, updating the
-/// latched `RAW_VRAM_HIGH` hysteresis state.
+/// shared latched raw physical VRAM hysteresis state in `host`.
 #[cfg(windows)]
 fn vram_pressure_snapshot(memory: Option<[u64; 4]>) -> VramPressureSnapshot {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2118,10 +2082,11 @@ fn vram_pressure_snapshot(memory: Option<[u64; 4]>) -> VramPressureSnapshot {
     let tile_free_bytes = crate::tiles::STATS[3]
         .load(Relaxed)
         .saturating_sub(crate::tiles::given_total());
-    let buffer_reserve = crate::shadow::card_room_kept();
+    let buffer_reserve = crate::shadow::card_room_kept_for(Some(budget));
     let target_reserve = targets_room_kept();
-    let was_high = RAW_VRAM_HIGH.load(Relaxed);
-    let snap = compute_vram_pressure(
+    // 与 `host::apply_latched_raw_local_guardrail` 共用唯一锁存态，消除跨周期采样漂移。
+    let raw_high = crate::host::update_raw_vram_pressure(budget, raw_used);
+    compute_vram_pressure(
         budget,
         raw_used,
         whole_free_bytes,
@@ -2129,12 +2094,8 @@ fn vram_pressure_snapshot(memory: Option<[u64; 4]>) -> VramPressureSnapshot {
         tile_free_bytes,
         buffer_reserve,
         target_reserve,
-        was_high,
-    );
-    if snap.raw_high_pressure != was_high {
-        RAW_VRAM_HIGH.store(snap.raw_high_pressure, Relaxed);
-    }
-    snap
+        raw_high,
+    )
 }
 
 /// Returns `(budget, raw_used, raw_high_pressure)` for cross-module coordination
@@ -2631,9 +2592,11 @@ pub(crate) fn idle_census() -> [u64; 3] {
 
 /// How long a placed texture whose title memory is gone is kept unused.
 const STALE_MS: u64 = 5_000;
-/// The most such textures whose memory is asked about per sweep (one
-/// `VirtualQuery` each).
-const STALE_CHECKS: usize = 1024;
+/// 单次 `let_go_idle` 持 `TEXTURES` 锁期间最多执行的失活页查询次数（收敛 `VirtualQuery`/`K32QueryWorkingSetEx` 尖峰）。
+const STALE_CHECKS: usize = 128;
+/// 单次 `let_go_idle` 持有全局 `TEXTURES` 锁的软时间预算（微秒），避免低优扫描线程长时间持锁引发优先级反转尖峰。
+#[cfg(windows)]
+const SWEEP_LOCK_BUDGET_US: u64 = 4_000;
 /// Since the start: placed textures let go because their title memory went,
 /// and their bytes.
 pub(crate) static STALE_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2746,9 +2709,9 @@ pub(crate) fn let_go_idle() {
         (250, 1 << 30)
     } else {
         match memory {
-            Some([budget, ..]) if keep => {
+            Some([budget, raw_used, ..]) if keep => {
                 let used = effective_vram_usage(memory);
-                crate::residency::vram_keep(budget, used)
+                crate::residency::vram_keep_with_raw_sample(budget, used, Some(raw_used))
             }
             _ => (crate::host::vram_idle_ms(memory), u64::MAX),
         }
@@ -2823,8 +2786,16 @@ pub(crate) fn let_go_idle() {
     let mut looked = 0;
     let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
+    // 先收集待淘汰宿主纹理，待释放全局 `TEXTURES` 锁后再统一 `retire`，避免持锁同步 Drop 争抢 D3D12/池锁。
+    let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
+            break;
+        }
+        if looked > 0 && (looked & 63) == 0 && began.elapsed().as_micros() as u64 >= SWEEP_LOCK_BUDGET_US {
+            if part == PART {
+                FROM.store(at, Relaxed);
+            }
             break;
         }
         looked += 1;
@@ -2859,7 +2830,11 @@ pub(crate) fn let_go_idle() {
         }
         lock_checks += 1;
         let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            // 非阻塞 `try_lock`：若其他线程正持有 `r.host.made` 创建/访问该纹理，则必然处于活跃态不可淘汰，
+            // 直接跳过避免在全局 `TEXTURES` 锁内阻塞引发长尾尖峰。
+            let Ok(mut made) = r.host.made.try_lock() else {
+                continue;
+            };
             if made.is_none() {
                 // Clear stale `used` timestamps on resources without a host copy
                 // so later sweeps do not re-sort and re-lock them.
@@ -2901,10 +2876,13 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
+            to_retire.push(host);
         }
     }
     drop(all);
+    for host in to_retire {
+        crate::host::retire(host);
+    }
     if most != u64::MAX {
         let (next_streak, enter_cooldown) = advance_pressure_sweep_streak(
             full_len,
@@ -6202,5 +6180,63 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
         drop(backing_noise);
         drop(backing_main);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_vram_high_and_eviction_guardrail_have_zero_deadlock_band() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        for budget in [
+            7_400 * MIB,
+            11_200 * MIB,
+            12_700 * MIB,
+            13_579 * MIB,
+            15_450 * MIB,
+            23_200 * MIB,
+        ] {
+            let (enter, exit) = crate::host::raw_vram_bounds(budget);
+            assert!(exit < enter, "budget={budget}: exit={exit} must be < enter={enter}");
+            let eff_low = budget / 100 * 75;
+            // 遍历 75%..=92% 每 0.25% 步长及精确边界点，验证准入与驱逐在两种前态下完全同频无死锁带。
+            let mut samples = vec![
+                exit.saturating_sub(1),
+                exit,
+                exit.saturating_add(1),
+                enter.saturating_sub(1),
+                enter,
+                enter.saturating_add(1),
+            ];
+            for step in 300..=368 {
+                samples.push(budget * step / 400);
+            }
+            for &raw in &samples {
+                for was_high in [false, true] {
+                    let res_high = raw_vram_high_for(budget, raw, was_high);
+                    let ((idle_ms, evict), evict_active) = crate::residency::vram_keep_for_with_raw(
+                        budget,
+                        eff_low,
+                        91,
+                        Some(8 * GIB),
+                        Some(raw),
+                        was_high,
+                    );
+                    assert_eq!(
+                        res_high, evict_active,
+                        "deadlock mismatch at budget={} MiB raw={} MiB was_high={was_high}",
+                        budget >> 20,
+                        raw >> 20
+                    );
+                    if res_high {
+                        assert!(idle_ms <= 5_000, "idle_ms={idle_ms} must wake eviction");
+                        let after = raw.saturating_sub(evict);
+                        assert!(
+                            !raw_vram_high_for(budget, after, true),
+                            "evicting {evict} from {raw} leaves {after}, which still fails to unlock RAW_VRAM_HIGH (exit={exit})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

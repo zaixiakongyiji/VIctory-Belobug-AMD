@@ -1285,6 +1285,8 @@ struct Hosted {
     /// How many largest levels its host copy is made without, for want of
     /// room ([`reduce_levels`]; 0: all of them).
     reduced: std::sync::atomic::AtomicU32,
+    /// 最近一次在 `TARGETS_AT` 锁内确认无兼容别名时对应分桶的世代（`0` 表示尚未缓存）。
+    no_alias_seen: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1553,6 +1555,44 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// `TARGETS_AT_CHANGES` 分桶数。
+#[cfg(windows)]
+const TARGETS_AT_BUCKETS: usize = 1024;
+
+/// 按页地址哈希分桶的目标贴图变更世代计数表（初值为 `1`，`0` 专用于 `no_alias_seen` 未缓存态）。
+/// 所有递增均在持有 `TARGETS_AT` 锁内执行，与 `TARGETS_AT` 的增删覆盖保持严格全序。
+#[cfg(windows)]
+static TARGETS_AT_CHANGES: [std::sync::atomic::AtomicU64; TARGETS_AT_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(1) }; TARGETS_AT_BUCKETS];
+
+/// 将客体内存地址映射到 `TARGETS_AT_CHANGES` 桶索引 `[0, 1024)`。
+/// 先右移 12 位消除 4 KiB / 64 KiB 页对齐低位，再用 64 位斐波那契乘法哈希取高 10 位打散。
+#[cfg(windows)]
+#[inline]
+fn targets_at_bucket(addr: u64) -> usize {
+    ((addr >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize
+}
+
+/// 在持有 `TARGETS_AT` 锁内登记或覆盖目标贴图，并递增对应分桶世代。
+#[cfg(windows)]
+fn register_target(addr: u64, resource_ptr: usize) {
+    let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    targets.insert(addr, resource_ptr);
+    TARGETS_AT_CHANGES[targets_at_bucket(addr)]
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// 在持有 `TARGETS_AT` 锁内移除仍指向 `resource_ptr` 的目标贴图，实际移除时递增对应分桶世代。
+#[cfg(windows)]
+fn unregister_target(addr: u64, resource_ptr: usize) {
+    let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if targets.get(&addr) == Some(&resource_ptr) {
+        targets.remove(&addr);
+        TARGETS_AT_CHANGES[targets_at_bucket(addr)]
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
@@ -1575,7 +1615,7 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// of one level and one layer, as at first.
 #[cfg(windows)]
 pub(crate) fn alias_of(this: This) -> Option<This> {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
         || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
@@ -1597,9 +1637,23 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
+    // `Resource::data()` 在整个生命周期内不可变；命中当前桶世代的负向缓存时直接无锁返回 `None`，
+    // 全程不触碰任何其他 `Resource` 指针。
+    let addr = r.data() as u64;
+    let bucket = &TARGETS_AT_CHANGES[targets_at_bucket(addr)];
+    let seen = r.host.no_alias_seen.load(Acquire);
+    if seen != 0 && seen == bucket.load(Acquire) {
+        return None;
+    }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    // 所有 `TARGETS_AT_CHANGES` 递增均在 `TARGETS_AT` 锁内完成，锁内 `Relaxed` 读即为精确世代。
+    let cur = bucket.load(Relaxed);
+    let Some(&other) = targets.get(&addr) else {
+        r.host.no_alias_seen.store(cur, Release);
+        return None;
+    };
+    let other = other as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
     let same = one(&o.desc)
@@ -1611,31 +1665,37 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         && o.desc.flags & DEPTH == 0
         && target_format(o.desc.format) == o.desc.format
         && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
-    if !same && r.desc.sample_count <= 1 {
-        // What shaders wrote there is on the card in the other texture; this
-        // one is filled from title memory, which they never reached. Each
-        // kind of pair is said once.
-        static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 6]>> =
-            std::sync::Mutex::new(std::collections::BTreeSet::new());
-        let pair = [
-            r.desc.width as u32,
-            r.desc.height,
-            r.desc.format,
-            o.desc.width as u32,
-            o.desc.height,
-            o.desc.format,
-        ];
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if said.len() < 64 && said.insert(pair) {
-            tracing::warn!(
-                view = ?this,
-                texture = ?other,
-                "a placed texture lies where a texture the host writes does, and is not like it (width, height, format of each): {pair:?}, levels {} and {}, layers {} and {}",
-                r.desc.mip_levels, o.desc.mip_levels, r.desc.depth_or_array_size, o.desc.depth_or_array_size
-            );
+    if !same {
+        if r.desc.sample_count <= 1 {
+            // What shaders wrote there is on the card in the other texture; this
+            // one is filled from title memory, which they never reached. Each
+            // kind of pair is said once.
+            static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 6]>> =
+                std::sync::Mutex::new(std::collections::BTreeSet::new());
+            let pair = [
+                r.desc.width as u32,
+                r.desc.height,
+                r.desc.format,
+                o.desc.width as u32,
+                o.desc.height,
+                o.desc.format,
+            ];
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if said.len() < 64 && said.insert(pair) {
+                tracing::warn!(
+                    view = ?this,
+                    texture = ?other,
+                    "a placed texture lies where a texture the host writes does, and is not like it (width, height, format of each): {pair:?}, levels {} and {}, layers {} and {}",
+                    r.desc.mip_levels, o.desc.mip_levels, r.desc.depth_or_array_size, o.desc.depth_or_array_size
+                );
+            }
         }
+        // 在 `TARGETS_AT` 锁内写入当前世代，后续同世代查询走无锁负向快径；
+        // 若该地址目标贴图被替换或移除，对应桶世代递增会立即使其失效重查。
+        r.host.no_alias_seen.store(cur, Release);
+        return None;
     }
-    same.then_some(other)
+    Some(other)
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -3471,6 +3531,7 @@ fn hand_out_resource(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             reduced: std::sync::atomic::AtomicU32::new(0),
+            no_alias_seen: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3480,10 +3541,7 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            register_target(resource.data() as u64, at);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -3508,11 +3566,7 @@ impl Drop for Resource {
             crate::texlate::gone(address);
             textures().remove(&address);
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-                let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
-                }
+                unregister_target(self.data() as u64, address);
             }
         }
         let made = self
@@ -5882,5 +5936,271 @@ float4 lit() : SV_Target { return 1.0; }
             s2,
         );
         assert_eq!((s_prog, c_prog), (0, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias_of_bucket_hash_distributes_page_aligned_addresses() {
+        for &(base, stride, label) in &[
+            (0x0000_0100_0000_0000u64, 4u64 << 10, "4 KiB aligned"),
+            (0x0000_0100_0000_0000u64, 64u64 << 10, "64 KiB aligned"),
+            (0x0000_7FF0_0000_0000u64, 2u64 << 20, "2 MiB aligned"),
+        ] {
+            let mut counts = [0usize; TARGETS_AT_BUCKETS];
+            const SAMPLES: u64 = 4096;
+            for i in 0..SAMPLES {
+                let b = targets_at_bucket(base + i * stride);
+                assert!(b < TARGETS_AT_BUCKETS);
+                counts[b] += 1;
+            }
+            let used = counts.iter().filter(|&&c| c > 0).count();
+            let max_load = counts.iter().copied().max().unwrap_or(0);
+            assert!(
+                used > TARGETS_AT_BUCKETS * 9 / 10,
+                "{label}: expected uniform bucket spread, only {used}/{TARGETS_AT_BUCKETS} buckets hit"
+            );
+            assert!(
+                counts[0] < 32 && max_load < 32,
+                "{label}: bucket 0 ({}) or max load ({max_load}) degraded",
+                counts[0]
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias_of_negative_cache_fast_path_invalidation_and_drop() {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // 申请独立 64 KiB 对齐内存，确保测试地址在并行单测中唯一。
+        let backing = Memory::zeroed(KIB_64, KIB_64).unwrap();
+        let addr = backing.address();
+        let bucket = &TARGETS_AT_CHANGES[targets_at_bucket(addr)];
+
+        let make_at = |desc: &ResourceDesc| -> This {
+            let mut out = std::ptr::null();
+            let hr = create_at_address(
+                std::ptr::null(),
+                addr,
+                desc,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            );
+            assert_eq!(hr, S_OK);
+            out
+        };
+        let release_res = |r: This| {
+            assert_eq!(slot::<Release>(r, 0x10)(r), 0);
+        };
+        // 在持有 `TARGETS_AT` 锁的情况下从另一线程验证 `alias_of` 走无锁负向快径立即返回 `None`。
+        let assert_lock_free_none = |placed: This| {
+            let hold = loop {
+                assert_eq!(alias_of(placed), None);
+                let guard = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let seen = resource(placed).host.no_alias_seen.load(Acquire);
+                let cur = bucket.load(Acquire);
+                if seen != 0 && seen == cur {
+                    break guard;
+                }
+            };
+            let placed_raw = placed as usize;
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let res = alias_of(placed_raw as This).map(|p| p as usize);
+                let _ = tx.send(res);
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            drop(hold);
+            handle.join().unwrap();
+            assert_eq!(
+                result.expect("alias_of blocked on TARGETS_AT lock instead of taking lock-free fast path"),
+                None
+            );
+        };
+
+        // R9G9B9E5 (67) 放置 SRV 贴图（flags=0，由 title 填充）。
+        let placed_desc = texture(64, 64, 67, 1);
+        let placed = make_at(&placed_desc);
+        resource(placed).host.placed.store(true, Relaxed);
+        assert_eq!(resource(placed).host.no_alias_seen.load(Acquire), 0);
+
+        // 首次查询走慢径并写入当前桶世代，后续在持锁状态下仍可命中无锁负向快径返回 `None`。
+        assert_eq!(alias_of(placed), None);
+        let gen_empty = resource(placed).host.no_alias_seen.load(Acquire);
+        assert_ne!(gen_empty, 0);
+        assert_lock_free_none(placed);
+
+        // 同地址注册不兼容目标贴图（尺寸不同）：桶世代推进 -> 慢径校验 `!same` 返回 `None` 并缓存新世代。
+        let incompat_desc = ResourceDesc {
+            flags: 0x4, // ALLOW_UNORDERED_ACCESS
+            ..texture(32, 32, 42, 1)
+        };
+        let gen_before_incompat = bucket.load(Acquire);
+        let incompat = make_at(&incompat_desc);
+        let gen_after_incompat = bucket.load(Acquire);
+        assert!(gen_after_incompat > gen_before_incompat);
+        assert_eq!(alias_of(placed), None);
+        let gen_incompat_seen = resource(placed).host.no_alias_seen.load(Acquire);
+        assert!(gen_incompat_seen >= gen_after_incompat);
+        assert_lock_free_none(placed);
+
+        // 同地址注册兼容目标贴图（64x64 R32_UINT=42 UAV）：世代递增，`alias_of` 立即失效重查并返回 `Some(target)`。
+        let compat_desc = ResourceDesc {
+            flags: 0x4, // ALLOW_UNORDERED_ACCESS
+            ..texture(64, 64, 42, 1)
+        };
+        let gen_before_compat = bucket.load(Acquire);
+        let target = make_at(&compat_desc);
+        let gen_after_compat = bucket.load(Acquire);
+        assert!(gen_after_compat > gen_before_compat);
+        assert_eq!(alias_of(placed), Some(target));
+        // 命中正向时不得写入当前世代到 `no_alias_seen`，避免误缓存为负向。
+        assert_ne!(resource(placed).host.no_alias_seen.load(Acquire), gen_after_compat);
+        assert_eq!(alias_of(placed), Some(target));
+
+        // 释放已被覆盖的旧不兼容贴图：`TARGETS_AT` 当前指向 `target`，不应误移也不应破坏命中。
+        release_res(incompat);
+        assert_eq!(alias_of(placed), Some(target));
+
+        // 销毁兼容目标贴图（Drop 移除）：世代再次递增，`alias_of` 安全返回 `None` 绝不解引用已释放对象，并重建新世代负向缓存。
+        let gen_before_drop = bucket.load(Acquire);
+        release_res(target);
+        let gen_after_drop = bucket.load(Acquire);
+        assert!(gen_after_drop > gen_before_drop);
+        assert_eq!(alias_of(placed), None);
+        let gen_post_drop_seen = resource(placed).host.no_alias_seen.load(Acquire);
+        assert!(gen_post_drop_seen >= gen_after_drop);
+        assert_lock_free_none(placed);
+
+        release_res(placed);
+        drop(backing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias_of_concurrent_stress_register_drop_and_lookup() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let backing_main = Memory::zeroed(KIB_64, KIB_64).unwrap();
+        let backing_noise = Memory::zeroed(KIB_64, KIB_64).unwrap();
+        let addr = backing_main.address();
+        let noise_addr = backing_noise.address();
+
+        let placed_desc = texture(64, 64, 67, 1);
+        let mut placed = std::ptr::null();
+        assert_eq!(
+            create_at_address(
+                std::ptr::null(),
+                addr,
+                &placed_desc,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut placed,
+            ),
+            S_OK
+        );
+        resource(placed).host.placed.store(true, Ordering::Relaxed);
+        let placed_raw = placed as usize;
+
+        let compat_desc = ResourceDesc {
+            flags: 0x4,
+            ..texture(64, 64, 42, 1)
+        };
+        let incompat_desc = ResourceDesc {
+            flags: 0x4,
+            ..texture(16, 16, 42, 1)
+        };
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // 4 个并发高频查询线程持续调用 `alias_of`。
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let mut iters = 0u64;
+                    while !done.load(Ordering::Acquire) || iters < 2_000 {
+                        if let Some(found) = alias_of(placed_raw as This) {
+                            assert!(!found.is_null());
+                            assert_ne!(found as usize, placed_raw);
+                        }
+                        iters += 1;
+                    }
+                });
+            }
+
+            // 并发噪声线程：在无关地址频繁增删目标贴图，制造 `TARGETS_AT` 并发写压力。
+            s.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    let mut noise = std::ptr::null();
+                    assert_eq!(
+                        create_at_address(
+                            std::ptr::null(),
+                            noise_addr,
+                            &compat_desc,
+                            0,
+                            std::ptr::null(),
+                            &RESOURCE_IIDS[0],
+                            &mut noise,
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(slot::<Release>(noise, 0x10)(noise), 0);
+                }
+            });
+
+            // 主写线程：在目标地址交替创建兼容/不兼容目标贴图、覆盖替换并销毁。
+            for round in 0..600u32 {
+                let desc = if round.is_multiple_of(3) {
+                    &incompat_desc
+                } else {
+                    &compat_desc
+                };
+                let mut target = std::ptr::null();
+                assert_eq!(
+                    create_at_address(
+                        std::ptr::null(),
+                        addr,
+                        desc,
+                        0,
+                        std::ptr::null(),
+                        &RESOURCE_IIDS[0],
+                        &mut target,
+                    ),
+                    S_OK
+                );
+                if round.is_multiple_of(5) {
+                    // 覆盖同一地址后再依次释放，覆盖 `unregister_target` 命中与跳过两条分支。
+                    let mut replacement = std::ptr::null();
+                    assert_eq!(
+                        create_at_address(
+                            std::ptr::null(),
+                            addr,
+                            &compat_desc,
+                            0,
+                            std::ptr::null(),
+                            &RESOURCE_IIDS[0],
+                            &mut replacement,
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(slot::<Release>(target, 0x10)(target), 0);
+                    assert_eq!(slot::<Release>(replacement, 0x10)(replacement), 0);
+                } else {
+                    assert_eq!(slot::<Release>(target, 0x10)(target), 0);
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        // 全部目标贴图销毁后，`alias_of` 必须稳定返回 `None` 且重新缓存新世代。
+        assert_eq!(alias_of(placed), None);
+        assert_ne!(resource(placed).host.no_alias_seen.load(Ordering::Acquire), 0);
+        assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+        drop(backing_noise);
+        drop(backing_main);
     }
 }

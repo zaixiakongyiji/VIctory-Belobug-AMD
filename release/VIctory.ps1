@@ -8,7 +8,11 @@ Add-Type -Namespace VIctoryLauncher -Name Con -MemberDefinition '[DllImport("ker
 if (-not $NoGui -and -not $Warm) { [void][VIctoryLauncher.Con]::ShowWindow([VIctoryLauncher.Con]::GetConsoleWindow(), 0) }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $Root = $PSScriptRoot
-$Exe = Join-Path $Root 'victory.exe'
+$ExeCandidates = @((Join-Path $Root 'victory.exe'))
+if ($env:CARGO_TARGET_DIR) { $ExeCandidates += (Join-Path $env:CARGO_TARGET_DIR 'release\victory.exe') }
+$ExeCandidates += (Join-Path (Split-Path $Root) 'target\release\victory.exe')
+$Exe = $ExeCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $Exe) { $Exe = $ExeCandidates[0] }
 $Ini = Join-Path $Root 'victory.ini'
 $Repo = 'eikkapine/victory-amd'
 $GameExeName = 'game_scarlett_master.exe'
@@ -97,6 +101,8 @@ $Base = [ordered]@{
     MIMALLOC_PURGE_DELAY = 0; MIMALLOC_ARENA_EAGER_COMMIT = 0
     # Windows in CPU-mapped card memory: the default policy lets them grow until the GPU slows down; capped.
     VICTORY_WINDOWS_BAR_MB = 1024; VICTORY_CARD_WINDOWS_MB = 2560
+    # Keep kernel section pool commit off by default (Win11 + RX 9070 XT leaks SharedCommittedPages on OpenExistingHeapFromFileMapping).
+    VICTORY_POOL_COMMIT = 0
 }
 
 # Tier: what this PC gets. Returns env overrides and a one-line summary.
@@ -246,7 +252,7 @@ function Set-GameEnv($s, $tier) {
 
 # Checks shared by Play and Warm Shaders; says why when something is missing.
 function Test-Ready($s) {
-    if (-not (Test-Path -LiteralPath $Exe)) { Show-Msg "victory.exe is missing from $Root.`nExtract the release zip again (some antivirus tools quarantine it)." 'OK' 'Error' | Out-Null; return $false }
+    if (-not (Test-Path -LiteralPath $Exe)) { Show-Msg "victory.exe is missing (checked: $($ExeCandidates -join ', ')).`nExtract the release zip again (some antivirus tools quarantine it), or build release." 'OK' 'Error' | Out-Null; return $false }
     if (-not $s.GameDir -or -not (Test-Path -LiteralPath (Join-Path $s.GameDir $GameExeName))) { Show-Msg "Pick the game folder first (the one with $GameExeName)." 'OK' 'Warning' | Out-Null; return $false }
     $running = @(Get-Process victory -ErrorAction SilentlyContinue)
     if ($running) {
@@ -352,12 +358,13 @@ function Start-Game($s, $hw) {
 function New-PrepCmd($hw, $pause) {
     $jobs = [math]::Max(2, [int]($hw.Threads * 2 / 3))
     $cmd = Join-Path $env:TEMP "victory-prep-$(Get-Random).cmd"
+    $exeCmd = $Exe -replace '%', '%%'
     $end = if ($pause) { @('echo.', 'echo Done. You can close this window.', 'pause') } else { @() }
     @('@echo off', 'title Preparing shaders (first time after an update: several minutes)',
       'echo Step 1/2: translating shaders (skips what is done)...',
-      ".\victory.exe shaders `"%VICTORY_GAME_DIR%\shaders.rpf`" `"%VICTORY_GAME_DIR%\$GameExeName`"",
+      "`"$exeCmd`" shaders `"%VICTORY_GAME_DIR%\shaders.rpf`" `"%VICTORY_GAME_DIR%\$GameExeName`"",
       'echo Step 2/2: compiling pipelines (skips what is done)...',
-      ".\victory.exe warm --jobs $jobs") + $end + @('(goto) 2>nul & del "%~f0"') | Set-Content -LiteralPath $cmd -Encoding ASCII
+      "`"$exeCmd`" warm --jobs $jobs") + $end + @('(goto) 2>nul & del "%~f0"') | Set-Content -LiteralPath $cmd -Encoding ASCII
     $cmd
 }
 

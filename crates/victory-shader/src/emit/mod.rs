@@ -151,6 +151,31 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// The light above which small particles of the dust in rooms are softened
+/// (`VICTORY_PARTICLE_KNEE`, 0.0001 to 1; unset: none is). Off by default:
+/// the picture then differs from the console's. VIctory-NVIDIA 2156.
+pub fn particle_knee() -> Option<f32> {
+    #[cfg(test)]
+    if let Some(knee) = TEST_PARTICLE_KNEE.get() {
+        return Some(knee);
+    }
+    static KNEE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *KNEE.get_or_init(|| {
+        std::env::var("VICTORY_PARTICLE_KNEE")
+            .ok()?
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|value| (0.0001..=1.0).contains(value))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`particle_knee`], for its thread only.
+    static TEST_PARTICLE_KNEE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
@@ -990,20 +1015,18 @@ fn emit_program_pruned(
         }
         _ => 0,
     };
-    let l = lower::lower_pruned(
-        &lower::Parts {
-            native,
-            p,
-            st,
-            io,
-            res,
-            inputs,
-            outputs,
-            prims,
-            mesh_stride,
-        },
-        keep,
-    )?;
+    let parts = lower::Parts {
+        native,
+        p,
+        st,
+        io,
+        res,
+        inputs,
+        outputs,
+        prims,
+        mesh_stride,
+    };
+    let l = lower::lower_container_pruned(&parts, c.digest, keep)?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -2977,6 +3000,15 @@ mod barycentric_tests {
     }
 
     fn pixel_with_inputs(words: &[u32], input_addr: u32, inputs: &[container::SigElement]) -> Result<HostShader, ShaderError> {
+        pixel_of([0; 16], words, input_addr, inputs)
+    }
+
+    fn pixel_of(
+        digest: [u8; 16],
+        words: &[u32],
+        input_addr: u32,
+        inputs: &[container::SigElement],
+    ) -> Result<HostShader, ShaderError> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64: false,
@@ -3004,13 +3036,37 @@ mod barycentric_tests {
         target.usage = 15;
         let isg1 = container::signature(inputs, true);
         let osg1 = container::signature(&[target], false);
-        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let mut bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        bytes[4..20].copy_from_slice(&digest);
         let c = Container::parse(&bytes).unwrap();
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
         let res = resource::track(&p, &native.layout, native.stage, None)?;
         let io = io::raise(&p, &native)?;
         let st = structure::structure(&p)?;
         emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    /// The dust's pixel program, and no other, is made softer with
+    /// `VICTORY_PARTICLE_KNEE`, whatever inputs it has; what is made is valid.
+    #[test]
+    fn the_dust_is_softened_when_asked_for() {
+        let [e0, e1] = exp_mrt0(3);
+        let words = [0xC80E_0202, e0, e1, 0xBF81_0000];
+        let inputs = [element("TEXCOORD", 0, 0)];
+        let dust = [0x5a, 0xff, 0x83, 0x7f, 0x99, 0xef, 0xce, 0x46, 0xe9, 0xb8, 0xbd, 0x74, 0xd1, 0x18, 0x3b, 0xbe];
+        let made = |digest, knee: Option<f32>| {
+            let was = super::TEST_PARTICLE_KNEE.replace(knee);
+            let shader = pixel_of(digest, &words, PERSP_CENTER, &inputs);
+            super::TEST_PARTICLE_KNEE.set(was);
+            shader.unwrap()
+        };
+        let plain = made(dust, None);
+        let soft = made(dust, Some(0.012));
+        assert_ne!(plain.dxil, soft.dxil, "softened");
+        validate(&soft);
+        let other = made([7; 16], Some(0.012));
+        assert_eq!(made([7; 16], None).dxil, other.dxil, "another program as it was");
+        assert_ne!(soft.dxil, made(dust, Some(0.5)).dxil, "by the knee");
     }
 
     #[test]

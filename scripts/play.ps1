@@ -2,16 +2,19 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
+# -Console      console profile: series-x (4K quality, default) or series-s (1080p, nearly 2x FPS on 8-core CPUs)
 # -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance): FSR 4.1.2 where AMD's SDK offers it for the card, FSR 3.1 otherwise
 # -FrameGen     FidelityFX frame generation (0=off, 1/3=FSR 3 analytical FG, 4=FSR 4 ML FG; requires PC FidelityFX)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
+# Run `.\scripts\warm.ps1` once before playing so shaders & pipelines match `VICTORY_PORT_CBV=1`.
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
+    [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('0', '1', '3', '4')][string]$FrameGen,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
@@ -22,29 +25,37 @@ $settings = @{
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
+    VICTORY_FILE_PHYSICAL = '0'; VICTORY_RESIDENCY = '1'; VICTORY_SEGMENT_TIGHT = '92'
+    VICTORY_SWEEP_ASYNC = '1'; VICTORY_LIBRARY = '1'; VICTORY_LIBRARY_STORE_LATER = '1'; VICTORY_LIBRARY_SAVE_S = '60'
+    VICTORY_SKIP_PIPELINES = '240cb516c1af0bc3'
+    # Never freeze a frame for 10s waiting on uncompiled screen/compute pipelines; cap workers at 4 on 8C/16T CPUs.
+    VICTORY_PIPELINE_WORKERS = '4'; VICTORY_SCREEN_WAIT_MS = '500'; VICTORY_COMPUTE_WAIT_MS = '500'; VICTORY_COMPUTE_LATE_WAIT_MS = '200'
     # Keep kernel section pool commit off by default (Win11 + RX 9070 XT leaks SharedCommittedPages on OpenExistingHeapFromFileMapping).
     VICTORY_POOL_COMMIT = '0'
 }
 if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'light' }
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
-    $settings.VICTORY_PORT_CONSTANTS = '0'; $settings.VICTORY_PORT_DESCRIPTORS = '0'
+    $settings.VICTORY_PORT_CONSTANTS = '0'; $settings.VICTORY_PORT_ALL = '0'; $settings.VICTORY_PORT_DESCRIPTORS = '0'
     $settings.VICTORY_PORT_CBV = '0'; $settings.VICTORY_PORT_GUARD = '0'; $settings.VICTORY_PORT_JOURNAL = '0'
+    $settings.VICTORY_WC_NO_BACK = '0'; $settings.VICTORY_WC_KEEP_STORES = '0'
     $settings.VICTORY_CLOSED_PLAN = '0'
     $settings.VICTORY_THIN = '0'; $settings.VICTORY_UPLOAD_AHEAD = '0'; $settings.VICTORY_HELPER_PRIORITY = '0'
     $settings.VICTORY_PICKED_WRITES = '0'; $settings.VICTORY_PLACED_ORDER = '0'
 } else {
-    # High-perf AMD ports + RX 9070 XT & 8C/16T (Ryzen 7 5800X) defaults
-    $settings.VICTORY_PORT_CONSTANTS = '1'; $settings.VICTORY_PORT_DESCRIPTORS = '1'
+    # High-perf AMD RDNA4 ports + RX 9070 XT & 8C/16T (Ryzen 7 5700X/5800X) tuned defaults
+    $settings.VICTORY_PORT_CONSTANTS = '1'; $settings.VICTORY_PORT_ALL = '1'; $settings.VICTORY_PORT_DESCRIPTORS = '1'
     $settings.VICTORY_PORT_CBV = '1'; $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
+    $settings.VICTORY_WC_NO_BACK = '1'; $settings.VICTORY_WC_KEEP_STORES = '1'
     $settings.VICTORY_CLOSED_PLAN = '1'
-    $settings.VICTORY_THIN = '1'; $settings.VICTORY_UPLOAD_AHEAD = '1'
-    $settings.VICTORY_JOIN_PARTS = '4'; $settings.VICTORY_HELPER_PRIORITY = '0'
-    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'
+    $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_UP_QUEUE = '1'; $settings.VICTORY_LAND_SKIP = '1'
+    $settings.VICTORY_THIN = '1'; $settings.VICTORY_THIN_THREADS = '6'; $settings.VICTORY_LAND_THREADS = '4'
+    $settings.VICTORY_UPLOAD_AHEAD = '1'; $settings.VICTORY_JOIN_PARTS = '4'; $settings.VICTORY_HELPER_PRIORITY = '0'
+    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'; $settings.VICTORY_WINDOWS_BAR_MB = '1024'; $settings.VICTORY_CARD_WINDOWS_MB = '2560'
     $settings.VICTORY_PICKED_WRITES = '1'; $settings.VICTORY_PLACED_ORDER = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
-if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($Fsr4K -and $Console -eq 'series-x') { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 if ($PSBoundParameters.ContainsKey('FrameGen')) {
     # fidelityfx.rs accepts '1' (FSR 3 analytical FG) and '4' (FSR 4 ML FG); map '3' alias to '1'.
     $fgMode = if ($FrameGen -eq '3') { '1' } else { $FrameGen }
@@ -79,4 +90,4 @@ if ($discarded) {
 }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+try { & $victory run $Exe --execute --console $Console } finally { Pop-Location }

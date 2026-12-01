@@ -461,6 +461,7 @@ fn land_pool() -> &'static Pool {
 }
 
 /// [`Pool::each`] on the threads kept for landing.
+#[cfg(test)]
 pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     land_pool().each(count, f);
 }

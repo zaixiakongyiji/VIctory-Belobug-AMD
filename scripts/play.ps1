@@ -28,8 +28,8 @@ $settings = @{
     VICTORY_FILE_PHYSICAL = '0'; VICTORY_RESIDENCY = '1'; VICTORY_SEGMENT_TIGHT = '92'
     VICTORY_SWEEP_ASYNC = '1'; VICTORY_LIBRARY = '1'; VICTORY_LIBRARY_STORE_LATER = '1'; VICTORY_LIBRARY_SAVE_S = '60'
     VICTORY_SKIP_PIPELINES = '240cb516c1af0bc3'
-    # Never freeze a frame for 10s waiting on uncompiled screen/compute pipelines; cap workers at 4 on 8C/16T CPUs.
-    VICTORY_PIPELINE_WORKERS = '4'; VICTORY_SCREEN_WAIT_MS = '500'; VICTORY_COMPUTE_WAIT_MS = '500'; VICTORY_COMPUTE_LATE_WAIT_MS = '200'
+    # Keep compute wait at 5000ms (400ms late) so character/skinning compute pipelines never time out; cap workers at 3 on 8C/16T CPUs.
+    VICTORY_PIPELINE_WORKERS = '3'; VICTORY_SCREEN_WAIT_MS = '500'; VICTORY_COMPUTE_WAIT_MS = '5000'; VICTORY_COMPUTE_LATE_WAIT_MS = '400'
     # Keep kernel section pool commit off by default (Win11 + RX 9070 XT leaks SharedCommittedPages on OpenExistingHeapFromFileMapping).
     VICTORY_POOL_COMMIT = '0'
 }
@@ -49,9 +49,11 @@ if ($Safe) {
     $settings.VICTORY_WC_NO_BACK = '1'; $settings.VICTORY_WC_KEEP_STORES = '1'
     $settings.VICTORY_CLOSED_PLAN = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_UP_QUEUE = '1'; $settings.VICTORY_LAND_SKIP = '1'
-    $settings.VICTORY_THIN = '1'; $settings.VICTORY_THIN_THREADS = '6'; $settings.VICTORY_LAND_THREADS = '4'
+    $settings.VICTORY_THIN = '1'; $settings.VICTORY_THIN_THREADS = '4'; $settings.VICTORY_LAND_THREADS = '2'
     $settings.VICTORY_UPLOAD_AHEAD = '1'; $settings.VICTORY_JOIN_PARTS = '4'; $settings.VICTORY_HELPER_PRIORITY = '0'
-    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'; $settings.VICTORY_WINDOWS_BAR_MB = '1024'; $settings.VICTORY_CARD_WINDOWS_MB = '2560'
+    # Cap card buffers & loose windows so WDDM ~12.7 GB live budgets still leave ample headroom for the texture pool.
+    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'; $settings.VICTORY_CARD_BUFFERS_MB = '1536'
+    $settings.VICTORY_WINDOWS_BAR_MB = '512'; $settings.VICTORY_CARD_WINDOWS_MB = '1024'
     $settings.VICTORY_PICKED_WRITES = '1'; $settings.VICTORY_PLACED_ORDER = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }

@@ -3202,6 +3202,109 @@ struct CardPlan {
     /// With [`relay_copy`]: the copies the submission writes on the card,
     /// counted until it is done with ([`fetchguard`]).
     writes: Option<fetchguard::Writes>,
+    /// 本计划是否实际占用了 `CardWork::differs` 槽位（仅占用时计入 `CardWork::out`）。
+    counted_out: bool,
+}
+
+/// 单次提交中对 `card` 缓冲在 `sync` 阶段的哈希动作判定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardSyncAction {
+    /// 纯上传且从未创建 `before` 哈希缓冲，完全跳过哈希。
+    Skip,
+    /// 已有 `before` 但本提交无着色器写/探测声明且未开 `upcheck`，延迟记账待后续写提交前再合并补算。
+    Defer,
+    /// 首次分配 `before`，整缓冲一次性建立基线哈希。
+    HashWhole,
+    /// 本提交存在着色器写/探测声明或启用 `upcheck`，合并延迟区间与本次脏区间执行哈希。
+    HashRanges,
+}
+
+/// 纯逻辑判定某 `card` 缓冲在当前 `sync` 中应执行的哈希动作。
+#[inline]
+fn card_sync_action(has_before: bool, active_compare: bool, upcheck: bool, is_whole: bool) -> CardSyncAction {
+    if is_whole {
+        CardSyncAction::HashWhole
+    } else if !has_before {
+        CardSyncAction::Skip
+    } else if active_compare || upcheck {
+        CardSyncAction::HashRanges
+    } else {
+        CardSyncAction::Defer
+    }
+}
+
+/// 将字节上传区间排序并合并重叠/相邻段；超过上限时收敛为整体包络区间以保持 O(1) 内存。
+fn merge_byte_ranges(mut ranges: Vec<(usize, usize)>, cap: usize) -> Vec<(usize, usize)> {
+    ranges.retain(|&(a, b)| a < b);
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len().min(cap));
+    for (a, b) in ranges {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    if merged.len() > cap {
+        let lo = merged[0].0;
+        let hi = merged[merged.len() - 1].1;
+        merged.clear();
+        merged.push((lo, hi));
+    }
+    merged
+}
+
+/// 延迟 `card` 哈希账本：当已有 `before` 的显存副本处于只读上传阶段（无 `declared_writes`
+/// 且无 `picked` 写/探测声明）时暂存其上传字节区间，待下一次真正参与写/探测提交时合并补算，
+/// 跳过只读期的无效 GPU `CARD_COMPARE` 哈希调度且保证后续比对基线精确。
+#[derive(Default)]
+struct DeferredCardHashes {
+    entries: std::collections::HashMap<
+        u64,
+        (Option<std::sync::Weak<crate::shadow::Shadow>>, Vec<(usize, usize)>),
+    >,
+}
+
+impl DeferredCardHashes {
+    const MAX_RANGES_PER_COPY: usize = 64;
+
+    fn record(
+        &mut self,
+        id: u64,
+        owner: Option<std::sync::Weak<crate::shadow::Shadow>>,
+        ranges: &[(usize, usize)],
+    ) {
+        if ranges.is_empty() {
+            return;
+        }
+        if self.entries.len() > 256 {
+            self.entries
+                .retain(|_, (weak, _)| weak.as_ref().is_none_or(|w| w.strong_count() > 0));
+        }
+        let entry = self.entries.entry(id).or_insert_with(|| (owner.clone(), Vec::new()));
+        if entry.0.is_none() && owner.is_some() {
+            entry.0 = owner;
+        }
+        entry.1.extend_from_slice(ranges);
+        entry.1 = merge_byte_ranges(std::mem::take(&mut entry.1), Self::MAX_RANGES_PER_COPY);
+    }
+
+    fn take(&mut self, id: u64) -> Vec<(usize, usize)> {
+        self.entries.remove(&id).map_or_else(Vec::new, |(_, ranges)| ranges)
+    }
+
+    fn clear_id(&mut self, id: u64) {
+        self.entries.remove(&id);
+    }
+}
+
+static CARD_DEFERRED_HASHES: Mutex<Option<DeferredCardHashes>> = Mutex::new(None);
+
+fn card_deferred_hashes<R>(f: impl FnOnce(&mut DeferredCardHashes) -> R) -> R {
+    let mut guard = CARD_DEFERRED_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(DeferredCardHashes::default))
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5742,20 +5845,82 @@ impl Host {
         }
         let mut work = crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_CARD_WORK, &CARD_WORK);
         let work = work.as_mut()?;
+        let upcheck_active = upcheck::on();
+        let active_ids: std::collections::HashSet<u64> = declared
+            .iter()
+            .map(|(s, _)| s.id())
+            .chain(looked.iter().map(|l| l.0.id()))
+            .collect();
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
-        let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+        let mut whole: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
-                whole.push(shadow.clone());
+                whole.insert(shadow.id());
+                card_deferred_hashes(|d| d.clear_id(shadow.id()));
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
                     dirty.push((shadow.clone(), Vec::new()));
                 }
             }
+        }
+        // 拉取本次参与写/探测的副本此前在只读上传期延迟积攒的待补算区间。
+        let mut deferred_map: std::collections::HashMap<u64, Vec<(usize, usize)>> =
+            std::collections::HashMap::new();
+        if !active_ids.is_empty() {
+            card_deferred_hashes(|deferred| {
+                for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
+                    let id = shadow.id();
+                    if whole.contains(&id) || deferred_map.contains_key(&id) {
+                        continue;
+                    }
+                    let pending = deferred.take(id);
+                    if !pending.is_empty() {
+                        deferred_map.insert(id, pending);
+                        if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                            dirty.push((shadow.clone(), Vec::new()));
+                        }
+                    }
+                }
+            });
+        }
+        // 为 `dirty` 中每个副本计算本次 `sync` 的哈希动作：
+        // 纯上传跳过、只读期已有 `before` 延迟记账、写/探测或 `upcheck` 提交再合并补算。
+        let mut actions: Vec<CardSyncAction> = Vec::with_capacity(dirty.len());
+        let mut any_hash = false;
+        let mut deferred_to_record: Vec<(u64, std::sync::Weak<crate::shadow::Shadow>, Vec<(usize, usize)>)> =
+            Vec::new();
+        for (shadow, ranges) in &dirty {
+            let id = shadow.id();
+            let has_before = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let action = card_sync_action(has_before, active_ids.contains(&id), upcheck_active, whole.contains(&id));
+            match action {
+                CardSyncAction::Defer => {
+                    if !ranges.is_empty() {
+                        deferred_to_record.push((id, Arc::downgrade(shadow), ranges.clone()));
+                    }
+                }
+                CardSyncAction::HashWhole => {
+                    any_hash = true;
+                }
+                CardSyncAction::HashRanges => {
+                    if !ranges.is_empty() || deferred_map.get(&id).is_some_and(|v| !v.is_empty()) {
+                        any_hash = true;
+                    }
+                }
+                CardSyncAction::Skip => {}
+            }
+            actions.push(action);
+        }
+        if !deferred_to_record.is_empty() {
+            card_deferred_hashes(|deferred| {
+                for (id, weak, ranges) in deferred_to_record {
+                    deferred.record(id, Some(weak), &ranges);
+                }
+            });
         }
         // With the fetch on the copy queue: counted before anything of this
         // submission goes to the drawing queue, which waits here for a fetch
@@ -5792,7 +5957,7 @@ impl Host {
                         allocator.Reset()?;
                         list.Reset(allocator, None)?;
                     }
-                    if upcheck::on() {
+                    if upcheck_active {
                         looks = upcheck::record(self, list, &dirty);
                     }
                     // Every copy first, then one barrier call, then every
@@ -5830,7 +5995,7 @@ impl Host {
                             list.CopyBufferRegion(card, offset, bounce, at, bytes);
                         });
                     }
-                    for (shadow, ranges) in &dirty {
+                    for ((shadow, ranges), &action) in dirty.iter().zip(&actions) {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
@@ -5847,7 +6012,8 @@ impl Host {
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         // (Once for each buffer, however many copies lie in
                         // it: codec-d/cool_fox 641835a4.)
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        let will_hash = matches!(action, CardSyncAction::HashWhole | CardSyncAction::HashRanges);
+                        if own.is_none() && will_hash && before.is_some() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
@@ -5863,25 +6029,35 @@ impl Host {
                         crate::phase2_prof::inc(crate::phase2_prof::c::COM_BARRIER);
                         list.ResourceBarrier(&sent);
                     }
-                    {
+                    if any_hash {
                         let _p2_hash = crate::phase2_prof::span(crate::phase2_prof::t::CB_HASH);
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        for (shadow, ranges) in &dirty {
+                        for ((shadow, ranges), &action) in dirty.iter().zip(&actions) {
+                            if !matches!(action, CardSyncAction::HashWhole | CardSyncAction::HashRanges) {
+                                continue;
+                            }
                             let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                                 continue;
                             };
+                            let extra = deferred_map.remove(&shadow.id()).unwrap_or_default();
+                            if action == CardSyncAction::HashRanges && ranges.is_empty() && extra.is_empty() {
+                                continue;
+                            }
                             list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                             list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                            let joins = rehash_runs() || own.is_some();
-                            let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            let joins = rehash_runs() || own.is_some() || !extra.is_empty();
+                            let runs: Vec<crate::shadow::CardSpan> = if action == CardSyncAction::HashWhole {
                                 vec![shadow.card_run(0, usize::MAX)]
                             } else {
                                 let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                                for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
+                                for &(a, b) in extra.iter().chain(ranges.iter()) {
+                                    let run = shadow.card_run(a, b);
                                     match runs.last_mut() {
-                                        Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                                        Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => {
+                                            last.to = last.to.max(run.to)
+                                        }
                                         _ => runs.push(run),
                                     }
                                 }
@@ -5924,6 +6100,7 @@ impl Host {
             sends: own.map(send::Own::memory),
             up,
             writes,
+            counted_out: false,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -6025,8 +6202,9 @@ impl Host {
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
             plan.lists.push((true, check));
+            plan.counted_out = true;
+            work.out += 1;
         }
-        work.out += 1;
         Some(plan)
     }
 
@@ -6062,7 +6240,9 @@ impl Host {
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
-        work.out = work.out.saturating_sub(1);
+        if plan.counted_out {
+            work.out = work.out.saturating_sub(1);
+        }
         // With the relay other plans may be on the card, their results
         // not read yet: the area starts again only when none is out.
         if !relay() || work.out == 0 {
@@ -6128,15 +6308,29 @@ impl Host {
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
         let gathering = std::time::Instant::now();
+        if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
+            fetch.had.landing(first);
+        }
+        // 纯上传/只读提交不含任何比对区间：免锁 `CARD_WORK` 直接推进 `relay_fetched` 水位。
+        if plans.iter().all(|(p, _)| p.ranges.is_empty()) {
+            let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
+            let uses_copy_queue =
+                fetch.as_ref().is_some_and(|f| f.queue.is_some()) || (fetch.is_none() && relay_copy());
+            let after = if uses_copy_queue {
+                behind
+            } else {
+                *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+            };
+            land::spent(land::stat::GATHER, gathering);
+            crate::shadow::relay_fetched(after);
+            return;
+        }
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
         };
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
-        if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
-            fetch.had.landing(first);
-        }
         // SAFETY: the mapping of the results. The compares of these plans
         // have run, and their dwords are given to no other plan before these
         // are done with (`card_done`).
@@ -6341,6 +6535,9 @@ impl Host {
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         let mut written = 0;
         if land::on() {
+            thread_local! {
+                static LAND_ADDRESSED: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
             let titles: Vec<(usize, usize)> =
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
@@ -6354,16 +6551,19 @@ impl Host {
                     }
                 }
                 let mut notes = land::Notes::default();
-                for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
-                    let addressed: Vec<(usize, usize, usize)> =
-                        run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
-                    // SAFETY: the mapping of the fetched bytes, `total` of
-                    // them; the copy into it has run, and the next waits
-                    // for this call.
-                    let landed = unsafe { run[0].0.land_card(&addressed, after, &mut notes) };
-                    crate::wc::back(run[0].0.span().0 as usize + run[0].1, landed);
-                    put.fetch_add(landed, Ordering::Relaxed);
-                }
+                LAND_ADDRESSED.with(|cell| {
+                    let mut addressed = cell.borrow_mut();
+                    for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                        addressed.clear();
+                        addressed.extend(run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)));
+                        // SAFETY: the mapping of the fetched bytes, `total` of
+                        // them; the copy into it has run, and the next waits
+                        // for this call.
+                        let landed = unsafe { run[0].0.land_card(&addressed, after, &mut notes) };
+                        crate::wc::back(run[0].0.span().0 as usize + run[0].1, landed);
+                        put.fetch_add(landed, Ordering::Relaxed);
+                    }
+                });
                 notes.flush();
                 land::spent(land::stat::CARD_ALL, working);
             });
@@ -9412,7 +9612,7 @@ impl HostList {
                     if !batch.due.is_empty() {
                         batch.refresh_textures();
                     }
-                    batch.title_written();
+                    batch.title_written_range(dst, len, None);
                     crate::port::copied(dst, src, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
@@ -9457,7 +9657,7 @@ impl HostList {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
-                        batch.title_written();
+                        batch.title_written_range(p.dst, p.len, Some(std::sync::Arc::as_ptr(&p.shadow) as usize));
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -9518,7 +9718,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(upload) => {
-                    if batch.texture_due(&upload.staging) {
+                    if batch.texture_due_at(&upload.staging) {
                         batch.due.push(upload.staging.clone());
                     }
                     textures.push(upload.clone());
@@ -9764,6 +9964,76 @@ mod wide_refresh_tests {
     }
 }
 
+/// 提交批次内已验干净的副本区间集合：
+/// - 仅缓存本提交中已刷新/验证无脏且无挂起着色器写的副本子区间；
+/// - 遇 `Step::GpuWrite(shadow)` 立即移除该副本，遇 `Step::Copy`/`Step::Placed` 精准失效
+///   重叠区间及物理页别名，遇 `Step::Run` 全清空；
+/// - 命中时 O(1) 短路，免去重复进入 `Shadow` 锁与分页位图扫描。
+#[derive(Default)]
+struct CleanSet {
+    by_copy: ByCopy<Vec<(usize, usize)>>,
+}
+
+impl CleanSet {
+    fn insert(&mut self, key: usize, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let list = self.by_copy.entry(key).or_default();
+        if list.len() == 1 {
+            let only = &mut list[0];
+            if from <= only.1 && to >= only.0 {
+                only.0 = only.0.min(from);
+                only.1 = only.1.max(to);
+                return;
+            }
+        }
+        list.push((from, to));
+        list.sort_unstable();
+        let mut out = 0usize;
+        for i in 0..list.len() {
+            let (a, b) = list[i];
+            if out > 0 && a <= list[out - 1].1 {
+                list[out - 1].1 = list[out - 1].1.max(b);
+            } else {
+                list[out] = (a, b);
+                out += 1;
+            }
+        }
+        list.truncate(out);
+    }
+
+    #[inline]
+    fn contains(&self, key: usize, from: usize, to: usize) -> bool {
+        if from >= to {
+            return true;
+        }
+        let Some(list) = self.by_copy.get(&key) else {
+            return false;
+        };
+        list.iter().any(|&(a, b)| a <= from && to <= b)
+    }
+
+    #[inline]
+    fn remove_copy(&mut self, key: usize) {
+        self.by_copy.remove(&key);
+    }
+
+    fn invalidate_range(&mut self, write_from: usize, write_to: usize) {
+        if write_from >= write_to {
+            return;
+        }
+        self.by_copy.retain(|_, list| {
+            list.retain(|&(a, b)| !(a < write_to && write_from < b));
+            !list.is_empty()
+        });
+    }
+
+    fn clear(&mut self) {
+        self.by_copy.clear();
+    }
+}
+
 /// A submission's refreshes not done yet, merged per buffer copy into the
 /// range that covers them: done before a step that writes title memory or
 /// gives a range to shaders, and before the lists run.
@@ -9778,9 +10048,9 @@ struct Batch {
     /// Where each copy's disjoint sub-intervals (by address) live in
     /// `refreshes`, split at gaps wider than [`REFRESH_GAP_BYTES`].
     index: ByCopy<Vec<usize>>,
-    /// Staging buffers (by address) refreshed since the last title write,
-    /// or due to be.
-    textures: std::collections::HashSet<usize>,
+    /// Staging buffers (by address) refreshed since the last overlapping title
+    /// write, or due to be, with their title memory range when known.
+    textures: ByCopy<Option<(usize, usize)>>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -9796,6 +10066,8 @@ struct Batch {
     /// `(copy_key, from, to)` in `ahead`, avoiding repeated HashMap lookups
     /// without ever bridging unrefreshed holes.
     last_ahead: (usize, usize, usize),
+    /// 本提交批次内已验干净的副本区间集合（跨非重叠 `Copy`/`Placed` 保留，遇重叠写或 `GpuWrite`/`Run` 失效）。
+    clean: CleanSet,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -9916,6 +10188,9 @@ fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut refreshed: ByCopy<()> = ByCopy::default();
     let touches = steps.iter().filter_map(|step| match step {
         Step::Refresh(shadow, from, len) => {
+            if shadow.in_place() || *len == 0 {
+                return None;
+            }
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if refreshed.insert(key, ()).is_none() {
                 shadows.push((key, shadow.clone()));
@@ -10294,7 +10569,7 @@ fn group_spans_by_shadow(
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         crate::phase2_prof::inc(crate::phase2_prof::c::BADD_CALLS);
-        if len == 0 {
+        if len == 0 || shadow.in_place() {
             return;
         }
         let end = address + len;
@@ -10310,6 +10585,9 @@ impl Batch {
         {
             crate::phase2_prof::inc(crate::phase2_prof::c::BADD_HIT_AHEAD);
             self.last_ahead = (key, from, to);
+            return;
+        }
+        if self.clean.contains(key, address, end) {
             return;
         }
         crate::phase2_prof::inc(crate::phase2_prof::c::BADD_PUSHED);
@@ -10389,6 +10667,7 @@ impl Batch {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        self.clean.remove_copy(key);
         if !self.front {
             self.ahead.remove(&key);
             if self.last_ahead.0 == key {
@@ -10449,17 +10728,78 @@ impl Batch {
 
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+        let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
+        self.textures.insert(key, None).is_none()
     }
 
-    /// Before a step that writes title memory: pending refreshes are done
-    /// first, and textures are checked again after it.
+    /// 记录纹理对应的客体内存范围，便于局部写仅失效重叠纹理。
+    fn texture_due_at(&mut self, staging: &std::sync::Arc<crate::texture::Staging>) -> bool {
+        let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
+        let (at, len) = staging.memory();
+        let range = (len > 0).then(|| (at, at.saturating_add(len)));
+        self.textures.insert(key, range).is_none()
+    }
+
+    /// Before a step that writes unknown title memory: pending refreshes are
+    /// done first, and all cached clean/ahead/texture state is cleared.
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
         self.last_ahead = (0, 0, 0);
+        self.clean.clear();
         self.textures.clear();
+    }
+
+    /// 在 `Step::Copy` / `Step::Placed` 写已知客体区间 `[dst, dst + len)` 之前：
+    /// 先刷清当前挂起刷新（严守不跨写合并契约），随后仅精准失效与写入区间及其物理页别名
+    /// 重叠的 `ahead`/`clean`/`textures` 缓存条目，避免每次小拷贝导致全批次上百副本空刷。
+    fn title_written_range(&mut self, dst: usize, len: usize, extra_shadow: Option<usize>) {
+        self.flush();
+        if let Some(key) = extra_shadow {
+            self.ahead.remove(&key);
+            if self.last_ahead.0 == key {
+                self.last_ahead = (0, 0, 0);
+            }
+            self.clean.remove_copy(key);
+        }
+        if len == 0 {
+            return;
+        }
+        let Some(end) = dst.checked_add(len) else {
+            self.ahead.clear();
+            self.last_ahead = (0, 0, 0);
+            self.clean.clear();
+            self.textures.clear();
+            return;
+        };
+        self.invalidate_span(dst, end);
+        const BLOCK: usize = crate::land::BLOCK;
+        let lo = dst / BLOCK * BLOCK;
+        for (_, others) in crate::inplace::shown_elsewhere(lo, end) {
+            for at in others {
+                self.invalidate_span(at, at.saturating_add(BLOCK));
+            }
+        }
+    }
+
+    fn invalidate_span(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        if self.last_ahead.0 != 0 && self.last_ahead.1 < to && from < self.last_ahead.2 {
+            self.last_ahead = (0, 0, 0);
+        }
+        self.ahead.retain(|_, list| {
+            list.retain(|&(a, b)| !(a < to && from < b));
+            !list.is_empty()
+        });
+        self.clean.invalidate_range(from, to);
+        self.textures.retain(|_, range| match *range {
+            Some((a, b)) => !(a < to && from < b),
+            None => false,
+        });
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -10479,7 +10819,7 @@ impl Batch {
                 }).collect();
                 for front in &fronts {
                     for staging in &front.textures {
-                        if self.texture_due(staging) {
+                        if self.texture_due_at(staging) {
                             due.push(staging.clone());
                         }
                     }
@@ -10519,7 +10859,7 @@ impl Batch {
             let fronts: Vec<ListFront> = fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect();
             for front in &fronts {
                 for staging in &front.textures {
-                    if self.texture_due(staging) {
+                    if self.texture_due_at(staging) {
                         due.push(staging.clone());
                     }
                 }
@@ -10538,6 +10878,9 @@ impl Batch {
             for step in &list.deferred().copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
+                        if shadow.in_place() || *len == 0 {
+                            continue;
+                        }
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         if key != last {
                             copies.entry(key).or_insert_with(|| shadow.clone());
@@ -10547,7 +10890,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(upload) if wide_textures() => {
-                        if self.texture_due(&upload.staging) {
+                        if self.texture_due_at(&upload.staging) {
                             due.push(upload.staging.clone());
                         }
                     }
@@ -10573,14 +10916,16 @@ impl Batch {
     ) {
         planning.end();
         self.front = true;
+        if spans.is_empty() && due.is_empty() {
+            return;
+        }
+        let mut clean_marks: Vec<(usize, usize, usize)> = Vec::with_capacity(spans.len());
         for (shadow, from, to) in &spans {
-            insert_exact_span(
-                self.ahead
-                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                    .or_default(),
-                *from,
-                *to,
-            );
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            insert_exact_span(self.ahead.entry(key).or_default(), *from, *to);
+            if *from < *to && !shadow.in_place() && !shadow.unwatched() && !shadow.writes_pending() {
+                clean_marks.push((key, *from, *to));
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10590,17 +10935,18 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // 先快筛掉无变化的区间（> FEW 并行快筛），全干净时直接跳过 `ask_ahead` 与线程池唤醒。
         const FEW: usize = 256;
         let mut spans = spans;
-        // (Renderer port #6: on the threads beside, whatever their number.)
-        let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
-        if !many {
+        {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if spans.len() <= FEW || !wide_refresh() {
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            } else {
+                Self::filter_changed_wide(&mut spans);
+            }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -10621,11 +10967,6 @@ impl Batch {
             } else if let Some(&(lo, hi)) = groups.first() {
                 let shadow = &spans[lo].0;
                 for &(_, from, to) in &spans[lo..hi] {
-                    if many && shadow.nothing_new(from, to - from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
                     let _p2_rfb = crate::phase2_prof::span(crate::phase2_prof::t::RF_BUF_UPD);
                     Self::update(shadow, from, to);
                 }
@@ -10641,11 +10982,6 @@ impl Batch {
                 let (lo, hi) = groups[g];
                 let shadow = &spans[lo].0;
                 for &(_, from, to) in &spans[lo..hi] {
-                    if many && shadow.nothing_new(from, to - from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
                     let _p2_rfb = crate::phase2_prof::span(crate::phase2_prof::t::RF_BUF_UPD);
                     Self::update(shadow, from, to);
                 }
@@ -10653,6 +10989,9 @@ impl Batch {
         }
         if ahead {
             crate::watch::ask_ahead_done();
+        }
+        for (key, from, to) in clean_marks {
+            self.clean.insert(key, from, to);
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
@@ -10664,6 +11003,43 @@ impl Batch {
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// 并行快筛 `spans` 中真正需要刷新的脏区间（按 64 条/块分片，无锁写位图）。
+    fn filter_changed_wide(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
+        const CHUNK: usize = 64;
+        let chunks = spans.len().div_ceil(CHUNK);
+        let keep: Vec<std::sync::atomic::AtomicBool> =
+            (0..spans.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        let spans_ptr = spans.as_ptr() as usize;
+        let spans_len = spans.len();
+        let keep_ptr = keep.as_ptr() as usize;
+        crate::shadow::wide_each(chunks, move |c| {
+            let lo = c * CHUNK;
+            let hi = (lo + CHUNK).min(spans_len);
+            // SAFETY: `spans` 与 `keep` 在 `wide_each` 返回前均有效，且各 chunk 区间严格互斥。
+            let spans_slice = unsafe {
+                std::slice::from_raw_parts(
+                    spans_ptr as *const (std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+                    spans_len,
+                )
+            };
+            let keep_slice = unsafe {
+                std::slice::from_raw_parts(keep_ptr as *const std::sync::atomic::AtomicBool, spans_len)
+            };
+            for i in lo..hi {
+                let (shadow, from, to) = &spans_slice[i];
+                if !shadow.nothing_new(*from, *to - *from) {
+                    keep_slice[i].store(true, Ordering::Relaxed);
+                }
+            }
+        });
+        let mut idx = 0usize;
+        spans.retain(|_| {
+            let k = keep[idx].load(Ordering::Relaxed);
+            idx += 1;
+            k
+        });
+    }
+
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
@@ -10673,9 +11049,13 @@ impl Batch {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
                     Step::Refresh(shadow, at, len) => {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        copies.entry(key).or_insert_with(|| shadow.clone());
-                        Touch::Refresh(key, *at, *at + *len)
+                        if shadow.in_place() || *len == 0 {
+                            Touch::Nothing
+                        } else {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            copies.entry(key).or_insert_with(|| shadow.clone());
+                            Touch::Refresh(key, *at, *at + *len)
+                        }
                     }
                     Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
                     Step::Copy(..) if taken(list, i) => Touch::Nothing,
@@ -10688,14 +11068,16 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
+        if due.is_empty() {
+            return;
+        }
+        let mut clean_marks: Vec<(usize, usize, usize)> = Vec::with_capacity(due.len());
         for (shadow, from, to) in &due {
-            insert_exact_span(
-                self.ahead
-                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                    .or_default(),
-                *from,
-                *to,
-            );
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            insert_exact_span(self.ahead.entry(key).or_default(), *from, *to);
+            if *from < *to && !shadow.in_place() && !shadow.unwatched() && !shadow.writes_pending() {
+                clean_marks.push((key, *from, *to));
+            }
         }
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
@@ -10720,6 +11102,9 @@ impl Batch {
                     }
                 }
             });
+        }
+        for (key, from, to) in clean_marks {
+            self.clean.insert(key, from, to);
         }
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
@@ -10798,22 +11183,34 @@ impl Batch {
     }
 
     fn flush_all(&mut self) {
-        // Most of a flush's copies are as they were: they are told so here,
-        // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
+        // 先记录所有候选干净区间，待本次刷新/验证完成后写入 `self.clean`。
+        let mut clean_marks: Vec<(usize, usize, usize)> = Vec::with_capacity(self.refreshes.len());
+        for (shadow, from, to) in &self.refreshes {
+            if *from < *to && !shadow.in_place() && !shadow.unwatched() && !shadow.writes_pending() {
+                clean_marks.push((std::sync::Arc::as_ptr(shadow) as usize, *from, *to));
+            }
+        }
+        // 先过滤无脏副本（> FEW 并行快筛），全干净时跳过 `ask_ahead` 与工作线程唤醒。
         const FEW: usize = 256;
         let light = crate::watch::light();
-        // Renderer port #6: looked at on the threads beside, below.
-        let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
-        if light && self.refreshes.len() <= FEW && !beside {
+        if light {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if self.refreshes.len() <= FEW || !wide_refresh() {
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            } else {
+                Self::filter_changed_wide(&mut self.refreshes);
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+        }
+        if self.refreshes.is_empty() {
+            for (key, from, to) in clean_marks {
+                self.clean.insert(key, from, to);
+            }
+            return;
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
@@ -10831,7 +11228,6 @@ impl Batch {
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
             let mut refreshes = std::mem::take(&mut self.refreshes);
-            let check_nothing_new = light && (refreshes.len() > FEW || beside);
             let groups = group_spans_by_shadow(&mut refreshes);
             if groups.len() >= 2 {
                 // Each copy on its own, several at a time: a copy's refresh
@@ -10847,11 +11243,6 @@ impl Batch {
                         let (lo, hi) = groups[g];
                         let shadow = &refreshes[lo].0;
                         for &(_, from, to) in &refreshes[lo..hi] {
-                            if check_nothing_new && shadow.nothing_new(from, to - from) {
-                                #[cfg(feature = "diagnostics")]
-                                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
                             Self::update(shadow, from, to);
                         }
                     });
@@ -10878,11 +11269,6 @@ impl Batch {
                 );
             } else {
                 for (shadow, from, to) in refreshes {
-                    if check_nothing_new && shadow.nothing_new(from, to - from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
                     Self::update(&shadow, from, to);
                 }
             }
@@ -10893,6 +11279,9 @@ impl Batch {
         }
         if ahead {
             crate::watch::ask_ahead_done();
+        }
+        for (key, from, to) in clean_marks {
+            self.clean.insert(key, from, to);
         }
     }
 }
@@ -14429,6 +14818,135 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             picked_changed_piece(&differs_mixed, &range, true),
             Some(2 * PIECE)
         );
+    }
+
+    #[test]
+    fn card_hash_gate_skips_pure_uploads_and_defers_read_only_until_write() {
+        use super::{CardSyncAction, DeferredCardHashes, card_sync_action, merge_byte_ranges};
+        // 纯上传缓冲（无 before、无写声明、无 upcheck）直接跳过。
+        assert_eq!(card_sync_action(false, false, false, false), CardSyncAction::Skip);
+        // 只读阶段已有 before 但无写声明且未开 upcheck -> 延迟记账跳过 GPU 哈希。
+        assert_eq!(card_sync_action(true, false, false, false), CardSyncAction::Defer);
+        // 存在 declared_writes 或 picked 探测 -> 执行哈希。
+        assert_eq!(card_sync_action(true, true, false, false), CardSyncAction::HashRanges);
+        // 开启 upcheck 诊断时始终保持完整哈希校验，不跳过。
+        assert_eq!(card_sync_action(true, false, true, false), CardSyncAction::HashRanges);
+        // 首次分配 before 时全缓冲建立基线哈希。
+        assert_eq!(card_sync_action(true, true, false, true), CardSyncAction::HashWhole);
+        assert_eq!(card_sync_action(false, true, false, true), CardSyncAction::HashWhole);
+
+        // 延迟账本合并重叠/相邻上传区间并在写声明提交时一次性提取清空。
+        let mut deferred = DeferredCardHashes::default();
+        deferred.record(7, None, &[(100, 200), (50, 120), (300, 300)]);
+        deferred.record(7, None, &[(200, 260), (400, 500)]);
+        assert_eq!(deferred.take(7), vec![(50, 260), (400, 500)]);
+        assert!(deferred.take(7).is_empty());
+
+        // 首次全缓冲哈希触发 clear_id 后丢弃旧延迟记录。
+        deferred.record(9, None, &[(0, 4096)]);
+        deferred.clear_id(9);
+        assert!(deferred.take(9).is_empty());
+
+        // 超出单副本区间上限时安全收敛为包络区间。
+        let many: Vec<(usize, usize)> = (0..100).map(|i| (i * 1000, i * 1000 + 64)).collect();
+        assert_eq!(merge_byte_ranges(many, 64), vec![(0, 99 * 1000 + 64)]);
+    }
+
+    #[test]
+    fn clean_set_merges_and_invalidates_only_overlapping_ranges() {
+        use super::CleanSet;
+        let mut clean = CleanSet::default();
+        clean.insert(1, 100, 200);
+        clean.insert(1, 200, 350);
+        clean.insert(1, 500, 600);
+        clean.insert(2, 1000, 2000);
+        assert!(clean.contains(1, 120, 340));
+        assert!(clean.contains(1, 500, 600));
+        assert!(!clean.contains(1, 300, 550));
+        assert!(clean.contains(2, 1100, 1900));
+
+        // 局部写仅失效重叠区间 [100, 350)，不误伤同副本非重叠段 [500, 600) 及其他副本 2。
+        clean.invalidate_range(250, 260);
+        assert!(!clean.contains(1, 100, 200));
+        assert!(clean.contains(1, 500, 600));
+        assert!(clean.contains(2, 1000, 2000));
+
+        // 写声明（GpuWrite）精确移除目标副本全部干净区间，不影响其他副本。
+        clean.remove_copy(1);
+        assert!(!clean.contains(1, 500, 600));
+        assert!(clean.contains(2, 1000, 2000));
+
+        clean.clear();
+        assert!(!clean.contains(2, 1000, 2000));
+    }
+
+    #[test]
+    fn batch_clean_cache_short_circuits_and_invalidates_range_and_aliases() {
+        use crate::shadow::Shadow;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE, VirtualAlloc,
+        };
+
+        const BLOCK: usize = 64 << 10;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: 测试用两块独立写监视区 + 一对共享同一 section 的别名视图。
+        let (reg_a, reg_b, view1, view2, buf_a, buf_b, buf_v2) = unsafe {
+            let reg_a = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
+            let reg_b = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+            let view1 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
+            let view2 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
+            crate::title_memory_section(section as usize, BLOCK as u64, true);
+            crate::title_memory_remapped(view1, BLOCK);
+            crate::title_memory_view(view1, BLOCK, section as usize, 0);
+            crate::title_memory_remapped(view2, BLOCK);
+            crate::title_memory_view(view2, BLOCK, section as usize, 0);
+            let buf_a = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            let buf_b = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            let buf_v2 = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            (reg_a, reg_b, view1, view2, buf_a, buf_b, buf_v2)
+        };
+        let sa = Shadow::unbacked(reg_a as u64, buf_a, BLOCK as u64, false);
+        let sb = Shadow::unbacked(reg_b as u64, buf_b, BLOCK as u64, false);
+        let sv2 = Shadow::unbacked(view2 as u64, buf_v2, BLOCK as u64, false);
+
+        // 先刷新并建立 clean 缓存。
+        let mut batch = Batch::default();
+        batch.add(&sa, reg_a, 4096);
+        batch.add(&sb, reg_b, 4096);
+        batch.add(&sv2, view2, 4096);
+        assert_eq!(batch.refreshes.len(), 3);
+        batch.flush();
+        assert!(batch.refreshes.is_empty());
+
+        // 同批次重复请求已验干净子区间：O(1) 短路，不再入队 `refreshes`。
+        batch.add(&sa, reg_a + 64, 512);
+        batch.add(&sb, reg_b, 4096);
+        batch.add(&sv2, view2, 2048);
+        assert!(batch.refreshes.is_empty());
+
+        // 局部写 `reg_a` 前 128 字节：仅失效 `sa`，`sb` 与 `sv2` 仍保持干净短路。
+        batch.title_written_range(reg_a, 128, None);
+        batch.add(&sa, reg_a, 512);
+        batch.add(&sb, reg_b, 4096);
+        batch.add(&sv2, view2, 2048);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert!(Arc::ptr_eq(&batch.refreshes[0].0, &sa));
+        batch.flush();
+
+        // 局部写 `view1`（与 `view2` 共享同一物理页）：必须通过 `shown_elsewhere` 联动失效 `sv2`，同时保留 `sb`。
+        batch.title_written_range(view1, 64, None);
+        batch.add(&sv2, view2, 2048);
+        batch.add(&sb, reg_b, 4096);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert!(Arc::ptr_eq(&batch.refreshes[0].0, &sv2));
+        batch.flush();
+
+        // `flush_one(&sb)`（对应 `Step::GpuWrite`）立即失效 `sb` 的干净缓存，后续 refresh 重新入队。
+        batch.flush_one(&sb);
+        batch.add(&sb, reg_b, 4096);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert!(Arc::ptr_eq(&batch.refreshes[0].0, &sb));
     }
 }
 

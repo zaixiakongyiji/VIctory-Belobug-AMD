@@ -466,7 +466,6 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// [`Pool::each_with_notes`] on the threads kept for landing.
-#[allow(dead_code)]
 pub(crate) fn each_with_notes(count: usize, f: &(dyn Fn(usize, &mut Notes) + Sync)) {
     land_pool().each_with_notes(count, f);
 }

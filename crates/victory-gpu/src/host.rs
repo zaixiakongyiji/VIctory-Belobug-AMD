@@ -4733,14 +4733,12 @@ impl RelayBack {
             let cut: Vec<(usize, usize)> = order.iter().map(|&p| (start(pieces[p].0) + pieces[p].1, pieces[p].2)).collect();
             let jobs = land::jobs(&cut);
             let put: Vec<std::sync::atomic::AtomicU64> = self.work.iter().map(|_| Default::default()).collect();
-            land::each(jobs.len(), &|j| {
+            land::each_with_notes(jobs.len(), &|j, notes| {
                 let working = std::time::Instant::now();
-                let mut notes = land::Notes::default();
                 for &p in &order[jobs[j].clone()] {
                     let (i, at, n) = pieces[p];
-                    put[i].fetch_add(self.work[i].0.land_back(at, n, &mut notes), Ordering::Relaxed);
+                    put[i].fetch_add(self.work[i].0.land_back(at, n, notes), Ordering::Relaxed);
                 }
-                notes.flush();
                 land::spent(land::stat::BACK_ALL, working);
             });
             land::count(land::stat::JOBS, jobs.len() as u64);
@@ -6353,7 +6351,7 @@ impl Host {
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
             let put = std::sync::atomic::AtomicU64::new(0);
-            land::each(jobs.len(), &|j| {
+            land::each_with_notes(jobs.len(), &|j, notes| {
                 let working = std::time::Instant::now();
                 if let Some(check) = &check {
                     for i in jobs[j].clone() {
@@ -6361,7 +6359,6 @@ impl Host {
                         unsafe { check.look(i, data) };
                     }
                 }
-                let mut notes = land::Notes::default();
                 LAND_ADDRESSED.with(|cell| {
                     let mut addressed = cell.borrow_mut();
                     for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
@@ -6370,12 +6367,11 @@ impl Host {
                         // SAFETY: the mapping of the fetched bytes, `total` of
                         // them; the copy into it has run, and the next waits
                         // for this call.
-                        let landed = unsafe { run[0].0.land_card(&addressed, after, &mut notes) };
+                        let landed = unsafe { run[0].0.land_card(&addressed, after, notes) };
                         crate::wc::back(run[0].0.span().0 as usize + run[0].1, landed);
                         put.fetch_add(landed, Ordering::Relaxed);
                     }
                 });
-                notes.flush();
                 land::spent(land::stat::CARD_ALL, working);
             });
             land::count(land::stat::JOBS, jobs.len() as u64);

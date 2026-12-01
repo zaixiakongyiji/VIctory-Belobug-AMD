@@ -1976,13 +1976,13 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 #[cfg(windows)]
 const DEFAULT_TEXTURE_ROOM_PCT: u64 = crate::host::VRAM_EVICT_SOFT_PCT;
 /// Raw physical local-VRAM high-pressure entry watermark (percent of budget,
-/// aligned with [`crate::host::VRAM_RAW_SOFT_ENTER_PCT`]).
+/// aligned with [`crate::residency::VRAM_RAW_SOFT_ENTER_PCT`]).
 #[cfg(windows)]
-const RAW_VRAM_HIGH_ENTER_PCT: u64 = crate::host::VRAM_RAW_SOFT_ENTER_PCT;
+const RAW_VRAM_HIGH_ENTER_PCT: u64 = crate::residency::VRAM_RAW_SOFT_ENTER_PCT;
 /// Raw physical VRAM redline (percent of budget) above which even zero-WDDM
 /// reuse of existing pool holes pauses to protect standalone buffer allocations.
 #[cfg(windows)]
-const RAW_BUFFER_REDLINE_PCT: u64 = crate::host::VRAM_RAW_BUFFER_REDLINE_PCT;
+const RAW_BUFFER_REDLINE_PCT: u64 = crate::residency::VRAM_RAW_BUFFER_REDLINE_PCT;
 /// Hard cap on how much fragmented free space inside non-empty texture-pool
 /// blocks (plus free tile-pool bytes) may be credited against local VRAM usage
 /// under normal pressure.
@@ -2003,10 +2003,10 @@ struct VramPressureSnapshot {
 
 /// Evaluates the next raw physical VRAM high-pressure flag from `(budget, raw_used)`
 /// and the prior latched flag `was_high`, sharing the exact threshold pair with
-/// `host::apply_raw_local_guardrail`.
+/// `residency::apply_raw_local_guardrail`.
 #[cfg(windows)]
 pub(crate) fn raw_vram_high_for(budget: u64, raw_used: u64, was_high: bool) -> bool {
-    crate::host::raw_vram_high_for(budget, raw_used, was_high)
+    crate::residency::raw_vram_high_for(budget, raw_used, was_high)
 }
 
 /// Computes how much non-empty fragmented pool room (including free tile-pool
@@ -2084,8 +2084,8 @@ fn vram_pressure_snapshot(memory: Option<[u64; 4]>) -> VramPressureSnapshot {
         .saturating_sub(crate::tiles::given_total());
     let buffer_reserve = crate::shadow::card_room_kept_for(Some(budget));
     let target_reserve = targets_room_kept();
-    // 与 `host::apply_latched_raw_local_guardrail` 共用唯一锁存态，消除跨周期采样漂移。
-    let raw_high = crate::host::update_raw_vram_pressure(budget, raw_used);
+    // 与 `residency::apply_latched_raw_local_guardrail_with_raw` 共用唯一锁存态，消除跨周期采样漂移。
+    let raw_high = crate::residency::update_raw_vram_pressure(budget, raw_used);
     compute_vram_pressure(
         budget,
         raw_used,
@@ -6195,7 +6195,7 @@ float4 lit() : SV_Target { return 1.0; }
             15_450 * MIB,
             23_200 * MIB,
         ] {
-            let (enter, exit) = crate::host::raw_vram_bounds(budget);
+            let (enter, exit) = crate::residency::raw_vram_bounds(budget);
             assert!(exit < enter, "budget={budget}: exit={exit} must be < enter={enter}");
             let eff_low = budget / 100 * 75;
             // 遍历 75%..=92% 每 0.25% 步长及精确边界点，验证准入与驱逐在两种前态下完全同频无死锁带。

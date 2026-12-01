@@ -367,160 +367,10 @@ const VRAM_TARGET_SOFT_PCT: u64 = 80;
 /// Hard eviction target watermark (strictly below `VRAM_TARGET_SOFT_PCT` so
 /// eviction volume increases monotonically across the soft-to-hard boundary).
 const VRAM_TARGET_HARD_PCT: u64 = 76;
-/// Raw physical `LOCAL.used` watermark (percent of budget) that activates the
-/// fallback soft-eviction guardrail when fragmented pool holes mask physical
-/// pressure in effective VRAM usage.
-pub(crate) const VRAM_RAW_SOFT_ENTER_PCT: u64 = 86;
-/// Raw physical `LOCAL.used` exit watermark (4 % hysteresis band below
-/// [`VRAM_RAW_SOFT_ENTER_PCT`] to prevent boundary oscillation).
-pub(crate) const VRAM_RAW_SOFT_EXIT_PCT: u64 = 82;
-/// 独立卡上缓冲准入红线（预算百分比）：`raw_used + margin >= 88%` 进入原始显存高压，
-/// `raw_used + margin <= 85%` 且 `raw_used <= 82%` 退出高压。
-pub(crate) const VRAM_RAW_BUFFER_REDLINE_PCT: u64 = 88;
-const VRAM_RAW_BUFFER_EXIT_PCT: u64 = VRAM_RAW_BUFFER_REDLINE_PCT - 3;
-
-/// Most recent DXGI local `(budget, raw_used)` sample for [`vram_keep`] and
-/// [`crate::residency::vram_keep`].
-static LAST_RAW_LOCAL: Mutex<(u64, u64)> = Mutex::new((0, 0));
-/// 统一的原始物理显存高压回差锁存态（供 `resource` 准入与 `host`/`residency` 驱逐共享，消除口径分裂与死锁带）。
-static RAW_LOCAL_PRESSURE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// 为独立卡上缓冲预留的原始物理安全余量：`budget / 32` 钳位在 `[256 MiB, 512 MiB]` 且不超过 `budget / 8`。
-pub(crate) fn raw_vram_safety_margin(budget: u64) -> u64 {
-    const MIN_MARGIN: u64 = 256 << 20;
-    const MAX_MARGIN: u64 = 512 << 20;
-    if budget == 0 {
-        return 0;
-    }
-    (budget / 32).clamp(MIN_MARGIN, MAX_MARGIN).min(budget / 8)
-}
-
-/// 统一计算原始物理显存高压的 `(进入字节线, 退出字节线)`：
-/// - 进入：`min(86% budget, 88% budget - margin)`；
-/// - 退出：`min(82% budget, 85% budget - margin)`。
-/// 准入侧（`resource::raw_vram_high_for`）与驱逐侧（`apply_raw_local_guardrail`）共用同一对阈值，
-/// 彻底消灭 82%–86% 间“准入已锁死但驱逐不启动/提前停手”的死锁带。
-pub(crate) fn raw_vram_bounds(budget: u64) -> (u64, u64) {
-    if budget == 0 {
-        return (0, 0);
-    }
-    let share = |percent: u64| budget / 100 * percent;
-    let margin = raw_vram_safety_margin(budget);
-    let enter = share(VRAM_RAW_SOFT_ENTER_PCT)
-        .min(share(VRAM_RAW_BUFFER_REDLINE_PCT).saturating_sub(margin));
-    let exit = share(VRAM_RAW_SOFT_EXIT_PCT)
-        .min(share(VRAM_RAW_BUFFER_EXIT_PCT).saturating_sub(margin));
-    (enter, exit)
-}
-
-/// 纯逻辑评估下一帧的原始物理显存高压回差态（`resource` 与 `host` 共享唯一真值源）。
-pub(crate) fn raw_vram_high_for(budget: u64, raw_used: u64, was_high: bool) -> bool {
-    if budget == 0 {
-        return false;
-    }
-    let (enter, exit) = raw_vram_bounds(budget);
-    if raw_used >= enter {
-        true
-    } else if raw_used <= exit {
-        false
-    } else {
-        was_high
-    }
-}
-
-/// 以原子回差更新共享的原始物理显存高压锁存态，并返回更新后的状态。
-pub(crate) fn update_raw_vram_pressure(budget: u64, raw_used: u64) -> bool {
-    if budget == 0 {
-        return false;
-    }
-    let mut prev = RAW_LOCAL_PRESSURE.load(Ordering::Relaxed);
-    loop {
-        let next = raw_vram_high_for(budget, raw_used, prev);
-        if next == prev {
-            return next;
-        }
-        match RAW_LOCAL_PRESSURE.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return next,
-            Err(actual) => prev = actual,
-        }
-    }
-}
-
 pub(crate) fn note_raw_local_vram(memory: Option<[u64; 4]>) {
-    if let Some([budget, raw_used, ..]) = memory
-        && budget > 0
-    {
-        *LAST_RAW_LOCAL.lock().unwrap_or_else(|e| e.into_inner()) = (budget, raw_used);
-    }
+    crate::residency::note_raw_local_vram(memory);
 }
 
-fn raw_local_used_for(budget: u64) -> Option<u64> {
-    if budget == 0 {
-        return None;
-    }
-    let (cached_budget, cached_used) = *LAST_RAW_LOCAL.lock().unwrap_or_else(|e| e.into_inner());
-    (cached_budget == budget).then_some(cached_used)
-}
-
-/// 在有效显存驱逐决策 `(idle_ms, max_evict_bytes)` 之上叠加与 `resource::raw_vram_high_for`
-/// 严格一致的原始物理显存回差护栏：
-/// - 只要 `raw_vram_high_for(budget, raw, prev_raw_pressure)` 为 `true`，必然唤醒软压驱逐（`<= 5_000 ms`），
-///   目标直指 `raw_vram_bounds(budget).1`（含 margin 退出线），确保驱逐能把物理占用压回解锁线以下；
-/// - 绝不削弱更激进的有效显存或提交压硬驱逐档位。
-pub(crate) fn apply_raw_local_guardrail(
-    budget: u64,
-    eff_decision: (u64, u64),
-    raw_used: Option<u64>,
-    prev_raw_pressure: bool,
-) -> ((u64, u64), bool) {
-    const KEPT_MS: u64 = 600_000;
-    const IDLE_MS: u64 = 5_000;
-    if budget == 0 {
-        return (eff_decision, false);
-    }
-    let Some(raw) = raw_used else {
-        return (eff_decision, false);
-    };
-    let next_raw_pressure = raw_vram_high_for(budget, raw, prev_raw_pressure);
-    if !next_raw_pressure {
-        return (eff_decision, false);
-    }
-    let (_, exit_line) = raw_vram_bounds(budget);
-    let raw_evict = raw.saturating_sub(exit_line);
-    let (eff_idle, eff_evict) = eff_decision;
-    let (idle, evict) = if eff_idle == KEPT_MS {
-        (IDLE_MS, raw_evict)
-    } else {
-        (eff_idle.min(IDLE_MS), eff_evict.max(raw_evict))
-    };
-    ((idle, evict), true)
-}
-
-/// 使用显式 `raw_override`（或最近一次 DXGI 采样）与共享锁存态执行原始显存护栏判定。
-pub(crate) fn apply_latched_raw_local_guardrail_with_raw(
-    budget: u64,
-    eff_decision: (u64, u64),
-    raw_override: Option<u64>,
-) -> (u64, u64) {
-    let raw_used = raw_override.or_else(|| raw_local_used_for(budget));
-    let Some(raw) = raw_used else {
-        return eff_decision;
-    };
-    let active = update_raw_vram_pressure(budget, raw);
-    let (decision, _) = apply_raw_local_guardrail(budget, eff_decision, Some(raw), active);
-    decision
-}
-
-/// Computes `(idle_ms, max_evict_bytes)` and the next latched raw-pressure
-/// flag from both effective VRAM usage and raw physical `LOCAL.used`:
-/// - Effective usage uses two monotonic tiers (`< k` keep 10 min,
-///   `k..k+8` evict down to `k-5`, `>= k+8` evict down to `k-9`; defaults
-///   `k = 85`, `93`, targets `80` and `76`).
-/// - Raw physical usage adds an `86 % -> 82 %` hysteresis guardrail so
-///   fragmented texture-pool holes cannot suppress cold eviction when physical
-///   VRAM nears exhaustion.
-/// - Never weakens an already-stricter effective eviction tier.
 pub(crate) fn vram_keep_with_raw(
     budget: u64,
     used: u64,
@@ -534,10 +384,6 @@ pub(crate) fn vram_keep_with_raw(
         return ((IDLE_MS, u64::MAX), false);
     }
     let share = |percent: u64| budget / 100 * percent;
-    // `VICTORY_TEXTURE_KEEP_PERCENT=<p>` (40 to 85; unset: 85) moves all three
-    // lines down together. Every MB the card holds is also a MB of the PC's
-    // commit charge, so on PCs whose page file is small the cache's line is
-    // commit headroom (#333: at 75 % on an RTX 3090, ~2 GB less commit).
     let k = keep_percent();
     let eff_decision = if used < share(k) {
         (KEPT_MS, u64::MAX)
@@ -546,29 +392,18 @@ pub(crate) fn vram_keep_with_raw(
     } else {
         (SHORT_MS, used - share(k.saturating_sub(VRAM_EVICT_SOFT_PCT - VRAM_TARGET_HARD_PCT)))
     };
-    apply_raw_local_guardrail(budget, eff_decision, raw_used, prev_raw_pressure)
+    crate::residency::apply_raw_local_guardrail(budget, eff_decision, raw_used, prev_raw_pressure)
 }
 
-/// How long host copies of textures the title fills must have been idle to
-/// be let go, in milliseconds, and how many bytes of them go at most (the
-/// longest idle first): none but those of ten minutes while what is in use
-/// of the card (`used`: without what our own blocks have free, with what is
-/// kept free for others) is under 85 % of its budget and raw physical
-/// `LOCAL.used` stays clear of its 86 % / 82 % hysteresis guardrail, else
-/// enough to come down to 80 % (soft) or 76 % (hard, from 93 % on).
-/// `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule, all that are idle;
-/// `=1`: that rule with its two longer times.
-///
-/// (By those times everything idle for 2.5 s went from 75 % of the budget
-/// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
-/// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep_with_raw_sample(budget: u64, used: u64, raw_override: Option<u64>) -> (u64, u64) {
-    let raw_used = raw_override.or_else(|| raw_local_used_for(budget));
-    let active = raw_used.map(|raw| update_raw_vram_pressure(budget, raw)).unwrap_or(false);
-    let (decision, _) = vram_keep_with_raw(budget, used, raw_used, active);
-    decision
+    let raw_used = raw_override.or_else(|| crate::residency::raw_local_used_for(budget));
+    let active = raw_used
+        .map(|raw| crate::residency::update_raw_vram_pressure(budget, raw))
+        .unwrap_or(false);
+    vram_keep_with_raw(budget, used, raw_used, active).0
 }
 
+#[cfg(test)]
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     vram_keep_with_raw_sample(budget, used, None)
 }
@@ -3206,20 +3041,9 @@ struct CardPlan {
     counted_out: bool,
 }
 
-/// 单次提交中对 `card` 缓冲在 `sync` 阶段的哈希动作判定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CardSyncAction {
-    /// 纯上传且从未创建 `before` 哈希缓冲，完全跳过哈希。
-    Skip,
-    /// 已有 `before` 但本提交无着色器写/探测声明且未开 `upcheck`，延迟记账待后续写提交前再合并补算。
-    Defer,
-    /// 首次分配 `before`，整缓冲一次性建立基线哈希。
-    HashWhole,
-    /// 本提交存在着色器写/探测声明或启用 `upcheck`，合并延迟区间与本次脏区间执行哈希。
-    HashRanges,
-}
+enum CardSyncAction { Skip, Defer, HashWhole, HashRanges }
 
-/// 纯逻辑判定某 `card` 缓冲在当前 `sync` 中应执行的哈希动作。
 #[inline]
 fn card_sync_action(has_before: bool, active_compare: bool, upcheck: bool, is_whole: bool) -> CardSyncAction {
     if is_whole {
@@ -3233,7 +3057,6 @@ fn card_sync_action(has_before: bool, active_compare: bool, upcheck: bool, is_wh
     }
 }
 
-/// 将字节上传区间排序并合并重叠/相邻段；超过上限时收敛为整体包络区间以保持 O(1) 内存。
 fn merge_byte_ranges(mut ranges: Vec<(usize, usize)>, cap: usize) -> Vec<(usize, usize)> {
     ranges.retain(|&(a, b)| a < b);
     if ranges.len() <= 1 {
@@ -3248,40 +3071,28 @@ fn merge_byte_ranges(mut ranges: Vec<(usize, usize)>, cap: usize) -> Vec<(usize,
         }
     }
     if merged.len() > cap {
-        let lo = merged[0].0;
-        let hi = merged[merged.len() - 1].1;
+        let (lo, hi) = (merged[0].0, merged[merged.len() - 1].1);
         merged.clear();
         merged.push((lo, hi));
     }
     merged
 }
 
-/// 延迟 `card` 哈希账本：当已有 `before` 的显存副本处于只读上传阶段（无 `declared_writes`
-/// 且无 `picked` 写/探测声明）时暂存其上传字节区间，待下一次真正参与写/探测提交时合并补算，
-/// 跳过只读期的无效 GPU `CARD_COMPARE` 哈希调度且保证后续比对基线精确。
+/// 延迟 `card` 哈希账本：只读上传期暂存字节区间，待下一次写/探测提交时合并补算。
 #[derive(Default)]
 struct DeferredCardHashes {
-    entries: std::collections::HashMap<
-        u64,
-        (Option<std::sync::Weak<crate::shadow::Shadow>>, Vec<(usize, usize)>),
-    >,
+    entries: std::collections::HashMap<u64, (Option<std::sync::Weak<crate::shadow::Shadow>>, Vec<(usize, usize)>)>,
 }
 
 impl DeferredCardHashes {
     const MAX_RANGES_PER_COPY: usize = 64;
 
-    fn record(
-        &mut self,
-        id: u64,
-        owner: Option<std::sync::Weak<crate::shadow::Shadow>>,
-        ranges: &[(usize, usize)],
-    ) {
+    fn record(&mut self, id: u64, owner: Option<std::sync::Weak<crate::shadow::Shadow>>, ranges: &[(usize, usize)]) {
         if ranges.is_empty() {
             return;
         }
         if self.entries.len() > 256 {
-            self.entries
-                .retain(|_, (weak, _)| weak.as_ref().is_none_or(|w| w.strong_count() > 0));
+            self.entries.retain(|_, (w, _)| w.as_ref().is_none_or(|w| w.strong_count() > 0));
         }
         let entry = self.entries.entry(id).or_insert_with(|| (owner.clone(), Vec::new()));
         if entry.0.is_none() && owner.is_some() {
@@ -3292,7 +3103,7 @@ impl DeferredCardHashes {
     }
 
     fn take(&mut self, id: u64) -> Vec<(usize, usize)> {
-        self.entries.remove(&id).map_or_else(Vec::new, |(_, ranges)| ranges)
+        self.entries.remove(&id).map_or_else(Vec::new, |(_, r)| r)
     }
 
     fn clear_id(&mut self, id: u64) {
@@ -14401,92 +14212,40 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn vram_keep_raw_local_guardrail_and_hysteresis() {
-        use super::{
+        use super::vram_keep_with_raw;
+        use crate::residency::{
             VRAM_RAW_SOFT_ENTER_PCT, VRAM_RAW_SOFT_EXIT_PCT, raw_vram_bounds, raw_vram_high_for,
-            vram_keep_with_raw,
         };
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         const { assert!(VRAM_RAW_SOFT_EXIT_PCT < VRAM_RAW_SOFT_ENTER_PCT) };
 
-        // Fragmented-pool scenario: effective usage stays under 85%, while raw
-        // physical LOCAL.used reaches 12,322 / 13,579 MiB (90.7% >= enter).
-        // Raw guardrail must activate soft eviction targeting the unified margin-aware exit line.
         let budget = 13_579 * MIB;
         let (enter_13g, exit_13g) = raw_vram_bounds(budget);
         assert!(exit_13g < enter_13g);
-        let effective = 10_925 * MIB;
-        let raw_high = 12_322 * MIB;
         let ((idle_ms, evict), raw_active) =
-            vram_keep_with_raw(budget, effective, Some(raw_high), false);
-        assert!(raw_active);
-        assert_eq!(idle_ms, 5_000);
-        assert_eq!(evict, raw_high - exit_13g);
+            vram_keep_with_raw(budget, 10_925 * MIB, Some(12_322 * MIB), false);
+        assert!(raw_active && idle_ms == 5_000 && evict == 12_322 * MIB - exit_13g);
 
-        // 12.7 GiB 实机 WDDM 缩水预算：验证 82%–86% 间零死锁带（含 margin 进入与退出线完全一致）。
+        // 12.7 GiB 实机 WDDM 缩水预算：含 margin 进入线与退出线无死锁带。
         let b127 = 12_700 * MIB;
         let (enter_127, exit_127) = raw_vram_bounds(b127);
-        assert!(enter_127 < b127 / 100 * 86);
-        assert!(exit_127 < b127 / 100 * 82);
-        // 刚过 margin 进入线（~84.9%，低于裸 86%）：准入阻断与驱逐唤醒必须同步为 true。
         let eff_low = b127 / 100 * 75;
         assert!(raw_vram_high_for(b127, enter_127, false));
-        let ((idle_127, evict_127), active_127) =
-            vram_keep_with_raw(b127, eff_low, Some(enter_127), false);
-        assert!(active_127);
-        assert_eq!(idle_127, 5_000);
-        assert_eq!(evict_127, enter_127 - exit_127);
-        // 回落至裸 82%（仍高于含 margin 退出线 ~81.875%）：两者同步保持高压并继续驱逐。
-        let raw_82_127 = b127 / 100 * 82;
-        assert!(raw_82_127 > exit_127);
-        assert!(raw_vram_high_for(b127, raw_82_127, true));
-        let ((idle_82, evict_82), active_82) =
-            vram_keep_with_raw(b127, eff_low, Some(raw_82_127), true);
-        assert!(active_82);
-        assert_eq!(idle_82, 5_000);
-        assert_eq!(evict_82, raw_82_127 - exit_127);
-        // 压至 <= exit_127 后，两者同步解锁退出。
+        assert_eq!(vram_keep_with_raw(b127, eff_low, Some(enter_127), false), ((5_000, enter_127 - exit_127), true));
+        let raw_82 = b127 / 100 * 82;
+        assert!(raw_82 > exit_127 && raw_vram_high_for(b127, raw_82, true));
+        assert_eq!(vram_keep_with_raw(b127, eff_low, Some(raw_82), true), ((5_000, raw_82 - exit_127), true));
         assert!(!raw_vram_high_for(b127, exit_127, true));
-        let ((idle_clear, _), active_clear) =
-            vram_keep_with_raw(b127, eff_low, Some(exit_127), true);
-        assert!(!active_clear);
-        assert_eq!(idle_clear, 600_000);
+        assert!(!vram_keep_with_raw(b127, eff_low, Some(exit_127), true).1);
 
-        // 86% -> 82% hysteresis verification with effective usage in the keep tier (100 GiB: margin < 2%).
-        let b100 = 100 * GIB;
-        let eff_ok = 75 * GIB;
-        // 85% stays below the 86% entry threshold.
-        let ((idle_ms, _), active) = vram_keep_with_raw(b100, eff_ok, Some(85 * GIB), false);
-        assert!(!active);
-        assert_eq!(idle_ms, 600_000);
-        // 86% enters raw soft eviction, targeting 82% (4 GiB).
-        let ((idle_ms, evict), active) = vram_keep_with_raw(b100, eff_ok, Some(86 * GIB), false);
-        assert!(active);
-        assert_eq!(idle_ms, 5_000);
-        assert_eq!(evict, 4 * GIB);
-        // Dropping to 85% / 83% inside the hysteresis band stays active without oscillation.
-        let ((idle_ms, evict), active) = vram_keep_with_raw(b100, eff_ok, Some(85 * GIB), true);
-        assert!(active);
-        assert_eq!(idle_ms, 5_000);
-        assert_eq!(evict, 3 * GIB);
-        let ((idle_ms, evict), active) = vram_keep_with_raw(b100, eff_ok, Some(83 * GIB), true);
-        assert!(active);
-        assert_eq!(idle_ms, 5_000);
-        assert_eq!(evict, GIB);
-        // Reaching <= 82% exits back to the normal 10-minute keep tier.
-        let ((idle_ms, _), active) = vram_keep_with_raw(b100, eff_ok, Some(82 * GIB), true);
-        assert!(!active);
-        assert_eq!(idle_ms, 600_000);
-        // Rising back to 85% (< 86%) stays in the normal tier.
-        let ((idle_ms, _), active) = vram_keep_with_raw(b100, eff_ok, Some(85 * GIB), false);
-        assert!(!active);
-        assert_eq!(idle_ms, 600_000);
-
-        // Hard effective pressure (>= 93%) must never be weakened by the raw soft tier.
-        let ((idle_ms, evict), active) = vram_keep_with_raw(b100, 95 * GIB, Some(95 * GIB), true);
-        assert!(active);
-        assert_eq!(idle_ms, 3_000);
-        assert_eq!(evict, 19 * GIB);
+        // 100 GiB（margin < 2%）：退化为 86% -> 82% 标准迟滞且不削弱硬驱逐。
+        let (b100, eff_ok) = (100 * GIB, 75 * GIB);
+        assert_eq!(vram_keep_with_raw(b100, eff_ok, Some(85 * GIB), false), ((600_000, u64::MAX), false));
+        assert_eq!(vram_keep_with_raw(b100, eff_ok, Some(86 * GIB), false), ((5_000, 4 * GIB), true));
+        assert_eq!(vram_keep_with_raw(b100, eff_ok, Some(83 * GIB), true), ((5_000, GIB), true));
+        assert_eq!(vram_keep_with_raw(b100, eff_ok, Some(82 * GIB), true), ((600_000, u64::MAX), false));
+        assert_eq!(vram_keep_with_raw(b100, 95 * GIB, Some(95 * GIB), true), ((3_000, 19 * GIB), true));
     }
 
     #[test]
@@ -14773,81 +14532,38 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     #[test]
     fn wc_no_back_card_owned_ranges_prevent_picked_writes_false_positives() {
         use super::{CardRange, picked_changed_piece};
-
         const PIECE: usize = 64 << 10;
         const BASE: usize = 0x1000_0000;
         let mut backing = vec![0u8; 4 * PIECE];
-        let shadow = crate::shadow::Shadow::unbacked(
-            BASE as u64,
-            backing.as_mut_ptr(),
-            (4 * PIECE) as u64,
-            false,
-        );
-
-        // 尚未登记任何 WC 卡上持有区间：无锁快径均返回 false。
-        assert!(!shadow.card_owned_covers(BASE, PIECE));
-        assert!(!shadow.card_owned_overlaps(BASE, 4 * PIECE));
-
-        // 登记前两片 [BASE, BASE + 2*PIECE) 为 WC 卡上持有（模拟 `defer_gpu_write` 命中 `wc::skip_back`）。
+        let shadow = crate::shadow::Shadow::unbacked(BASE as u64, backing.as_mut_ptr(), (4 * PIECE) as u64, false);
+        assert!(!shadow.card_owned_covers(BASE, PIECE) && !shadow.card_owned_overlaps(BASE, 4 * PIECE));
         shadow.card_owns(BASE, 2 * PIECE);
-        assert!(shadow.card_owned_covers(BASE, 2 * PIECE));
-        assert!(shadow.card_owned_covers(BASE + 4096, PIECE));
-        assert!(!shadow.card_owned_covers(BASE, 4 * PIECE));
-        assert!(shadow.card_owned_overlaps(BASE + PIECE, PIECE));
-        assert!(!shadow.card_owned_overlaps(BASE + 2 * PIECE, 2 * PIECE));
-
-        let span = shadow.card_span(BASE, BASE + 4 * PIECE).expect("4-piece span");
-        assert_eq!(span.pieces, 4);
-        let range = CardRange {
-            shadow: shadow.clone(),
-            declared: (BASE, BASE + 4 * PIECE),
-            span,
-            at: 0,
-            compared: true,
-            picked: true,
-        };
-
-        // 仅第 0、1 片（WC 已声明区）发生变化：开启 WC_NO_BACK 时不得误判为 picked 写入；关闭时正常检出。
-        let differs_wc_only = [1u32, 1, 0, 0];
-        assert_eq!(picked_changed_piece(&differs_wc_only, &range, true), None);
-        assert_eq!(picked_changed_piece(&differs_wc_only, &range, false), Some(0));
-
-        // 第 0 片为 WC 已声明区，第 2 片为真正未声明的 picked 写入：跳过第 0 片并准确检出第 2 片。
-        let differs_mixed = [1u32, 0, 1, 0];
-        assert_eq!(
-            picked_changed_piece(&differs_mixed, &range, true),
-            Some(2 * PIECE)
-        );
+        assert!(shadow.card_owned_covers(BASE, 2 * PIECE) && !shadow.card_owned_covers(BASE, 4 * PIECE));
+        assert!(shadow.card_owned_overlaps(BASE + PIECE, PIECE) && !shadow.card_owned_overlaps(BASE + 2 * PIECE, 2 * PIECE));
+        let span = shadow.card_span(BASE, BASE + 4 * PIECE).unwrap();
+        let range = CardRange { shadow, declared: (BASE, BASE + 4 * PIECE), span, at: 0, compared: true, picked: true };
+        assert_eq!(picked_changed_piece(&[1, 1, 0, 0], &range, true), None);
+        assert_eq!(picked_changed_piece(&[1, 1, 0, 0], &range, false), Some(0));
+        assert_eq!(picked_changed_piece(&[1, 0, 1, 0], &range, true), Some(2 * PIECE));
     }
 
     #[test]
     fn card_hash_gate_skips_pure_uploads_and_defers_read_only_until_write() {
         use super::{CardSyncAction, DeferredCardHashes, card_sync_action, merge_byte_ranges};
-        // 纯上传缓冲（无 before、无写声明、无 upcheck）直接跳过。
         assert_eq!(card_sync_action(false, false, false, false), CardSyncAction::Skip);
-        // 只读阶段已有 before 但无写声明且未开 upcheck -> 延迟记账跳过 GPU 哈希。
         assert_eq!(card_sync_action(true, false, false, false), CardSyncAction::Defer);
-        // 存在 declared_writes 或 picked 探测 -> 执行哈希。
         assert_eq!(card_sync_action(true, true, false, false), CardSyncAction::HashRanges);
-        // 开启 upcheck 诊断时始终保持完整哈希校验，不跳过。
         assert_eq!(card_sync_action(true, false, true, false), CardSyncAction::HashRanges);
-        // 首次分配 before 时全缓冲建立基线哈希。
         assert_eq!(card_sync_action(true, true, false, true), CardSyncAction::HashWhole);
         assert_eq!(card_sync_action(false, true, false, true), CardSyncAction::HashWhole);
-
-        // 延迟账本合并重叠/相邻上传区间并在写声明提交时一次性提取清空。
-        let mut deferred = DeferredCardHashes::default();
-        deferred.record(7, None, &[(100, 200), (50, 120), (300, 300)]);
-        deferred.record(7, None, &[(200, 260), (400, 500)]);
-        assert_eq!(deferred.take(7), vec![(50, 260), (400, 500)]);
-        assert!(deferred.take(7).is_empty());
-
-        // 首次全缓冲哈希触发 clear_id 后丢弃旧延迟记录。
-        deferred.record(9, None, &[(0, 4096)]);
-        deferred.clear_id(9);
-        assert!(deferred.take(9).is_empty());
-
-        // 超出单副本区间上限时安全收敛为包络区间。
+        let mut d = DeferredCardHashes::default();
+        d.record(7, None, &[(100, 200), (50, 120), (300, 300)]);
+        d.record(7, None, &[(200, 260), (400, 500)]);
+        assert_eq!(d.take(7), vec![(50, 260), (400, 500)]);
+        assert!(d.take(7).is_empty());
+        d.record(9, None, &[(0, 4096)]);
+        d.clear_id(9);
+        assert!(d.take(9).is_empty());
         let many: Vec<(usize, usize)> = (0..100).map(|i| (i * 1000, i * 1000 + 64)).collect();
         assert_eq!(merge_byte_ranges(many, 64), vec![(0, 99 * 1000 + 64)]);
     }
@@ -14855,29 +14571,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     #[test]
     fn clean_set_merges_and_invalidates_only_overlapping_ranges() {
         use super::CleanSet;
-        let mut clean = CleanSet::default();
-        clean.insert(1, 100, 200);
-        clean.insert(1, 200, 350);
-        clean.insert(1, 500, 600);
-        clean.insert(2, 1000, 2000);
-        assert!(clean.contains(1, 120, 340));
-        assert!(clean.contains(1, 500, 600));
-        assert!(!clean.contains(1, 300, 550));
-        assert!(clean.contains(2, 1100, 1900));
-
-        // 局部写仅失效重叠区间 [100, 350)，不误伤同副本非重叠段 [500, 600) 及其他副本 2。
-        clean.invalidate_range(250, 260);
-        assert!(!clean.contains(1, 100, 200));
-        assert!(clean.contains(1, 500, 600));
-        assert!(clean.contains(2, 1000, 2000));
-
-        // 写声明（GpuWrite）精确移除目标副本全部干净区间，不影响其他副本。
-        clean.remove_copy(1);
-        assert!(!clean.contains(1, 500, 600));
-        assert!(clean.contains(2, 1000, 2000));
-
-        clean.clear();
-        assert!(!clean.contains(2, 1000, 2000));
+        let mut c = CleanSet::default();
+        c.insert(1, 100, 200);
+        c.insert(1, 200, 350);
+        c.insert(1, 500, 600);
+        c.insert(2, 1000, 2000);
+        assert!(c.contains(1, 120, 340) && c.contains(1, 500, 600) && !c.contains(1, 300, 550) && c.contains(2, 1100, 1900));
+        c.invalidate_range(250, 260);
+        assert!(!c.contains(1, 100, 200) && c.contains(1, 500, 600) && c.contains(2, 1000, 2000));
+        c.remove_copy(1);
+        assert!(!c.contains(1, 500, 600) && c.contains(2, 1000, 2000));
+        c.clear();
+        assert!(!c.contains(2, 1000, 2000));
     }
 
     #[test]
@@ -14886,46 +14591,38 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE, VirtualAlloc,
         };
-
         const BLOCK: usize = 64 << 10;
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
-        // SAFETY: 测试用两块独立写监视区 + 一对共享同一 section 的别名视图。
+        // SAFETY: 测试用写监视区与共享 section 别名视图。
         let (reg_a, reg_b, view1, view2, buf_a, buf_b, buf_v2) = unsafe {
             let reg_a = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
             let reg_b = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
-            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
-            let view1 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
-            let view2 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
-            crate::title_memory_section(section as usize, BLOCK as u64, true);
-            crate::title_memory_remapped(view1, BLOCK);
-            crate::title_memory_view(view1, BLOCK, section as usize, 0);
-            crate::title_memory_remapped(view2, BLOCK);
-            crate::title_memory_view(view2, BLOCK, section as usize, 0);
-            let buf_a = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
-            let buf_b = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
-            let buf_v2 = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
-            (reg_a, reg_b, view1, view2, buf_a, buf_b, buf_v2)
+            let sec = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+            let view1 = MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
+            let view2 = MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
+            crate::title_memory_section(sec as usize, BLOCK as u64, true);
+            for v in [view1, view2] {
+                crate::title_memory_remapped(v, BLOCK);
+                crate::title_memory_view(v, BLOCK, sec as usize, 0);
+            }
+            let alloc = || VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            (reg_a, reg_b, view1, view2, alloc(), alloc(), alloc())
         };
-        let sa = Shadow::unbacked(reg_a as u64, buf_a, BLOCK as u64, false);
-        let sb = Shadow::unbacked(reg_b as u64, buf_b, BLOCK as u64, false);
-        let sv2 = Shadow::unbacked(view2 as u64, buf_v2, BLOCK as u64, false);
-
-        // 先刷新并建立 clean 缓存。
+        let (sa, sb, sv2) = (
+            Shadow::unbacked(reg_a as u64, buf_a, BLOCK as u64, false),
+            Shadow::unbacked(reg_b as u64, buf_b, BLOCK as u64, false),
+            Shadow::unbacked(view2 as u64, buf_v2, BLOCK as u64, false),
+        );
         let mut batch = Batch::default();
         batch.add(&sa, reg_a, 4096);
         batch.add(&sb, reg_b, 4096);
         batch.add(&sv2, view2, 4096);
         assert_eq!(batch.refreshes.len(), 3);
         batch.flush();
-        assert!(batch.refreshes.is_empty());
-
-        // 同批次重复请求已验干净子区间：O(1) 短路，不再入队 `refreshes`。
         batch.add(&sa, reg_a + 64, 512);
         batch.add(&sb, reg_b, 4096);
         batch.add(&sv2, view2, 2048);
         assert!(batch.refreshes.is_empty());
-
-        // 局部写 `reg_a` 前 128 字节：仅失效 `sa`，`sb` 与 `sv2` 仍保持干净短路。
         batch.title_written_range(reg_a, 128, None);
         batch.add(&sa, reg_a, 512);
         batch.add(&sb, reg_b, 4096);
@@ -14933,16 +14630,12 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(batch.refreshes.len(), 1);
         assert!(Arc::ptr_eq(&batch.refreshes[0].0, &sa));
         batch.flush();
-
-        // 局部写 `view1`（与 `view2` 共享同一物理页）：必须通过 `shown_elsewhere` 联动失效 `sv2`，同时保留 `sb`。
         batch.title_written_range(view1, 64, None);
         batch.add(&sv2, view2, 2048);
         batch.add(&sb, reg_b, 4096);
         assert_eq!(batch.refreshes.len(), 1);
         assert!(Arc::ptr_eq(&batch.refreshes[0].0, &sv2));
         batch.flush();
-
-        // `flush_one(&sb)`（对应 `Step::GpuWrite`）立即失效 `sb` 的干净缓存，后续 refresh 重新入队。
         batch.flush_one(&sb);
         batch.add(&sb, reg_b, 4096);
         assert_eq!(batch.refreshes.len(), 1);

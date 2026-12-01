@@ -11,7 +11,7 @@
 //! textures picked by index stop below 1 GiB. Hosts with up to 32 GiB of RAM
 //! (or `VICTORY_RESIDENCY_LIMITED=1`) use the smaller budgets.
 //! An E_OUTOFMEMORY always pauses the texture pass for 500 ms ([`upload_refused`]).
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -600,9 +600,139 @@ pub(crate) fn legacy_vram_mode() -> bool {
     })
 }
 
-/// Pure texture-eviction helper matching [`vram_keep_for`] plus the `86 % -> 82 %`
-/// raw physical `LOCAL.used` hysteresis guardrail so fragmented texture-pool
-/// holes cannot suppress cold eviction when physical VRAM nears exhaustion.
+/// 原始物理显存软压进入水位（% of budget）。
+pub(crate) const VRAM_RAW_SOFT_ENTER_PCT: u64 = 86;
+/// 原始物理显存软压退出水位（% of budget，与进入线形成 4% 回差）。
+pub(crate) const VRAM_RAW_SOFT_EXIT_PCT: u64 = 82;
+/// 独立卡上缓冲准入红线（% of budget）：`raw_used + margin >= 88%` 进入高压，`<= 85%` 且 `raw_used <= 82%` 退出。
+pub(crate) const VRAM_RAW_BUFFER_REDLINE_PCT: u64 = 88;
+const VRAM_RAW_BUFFER_EXIT_PCT: u64 = VRAM_RAW_BUFFER_REDLINE_PCT - 3;
+
+static LAST_RAW_LOCAL: Mutex<(u64, u64)> = Mutex::new((0, 0));
+/// 统一的原始物理显存高压回差锁存态（供 `resource` 准入与 `residency`/`host` 驱逐共享）。
+static RAW_LOCAL_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// 为独立卡上缓冲预留的原始物理安全余量：`budget / 32` 钳位 `[256 MiB, 512 MiB]` 且不超过 `budget / 8`。
+pub(crate) fn raw_vram_safety_margin(budget: u64) -> u64 {
+    const MIN_MARGIN: u64 = 256 << 20;
+    const MAX_MARGIN: u64 = 512 << 20;
+    if budget == 0 {
+        return 0;
+    }
+    (budget / 32).clamp(MIN_MARGIN, MAX_MARGIN).min(budget / 8)
+}
+
+/// 统一计算原始物理显存高压的 `(进入字节线, 退出字节线)`。
+///
+/// 准入侧（`resource::raw_vram_high_for`）与驱逐侧（`apply_raw_local_guardrail`）共用同一对阈值，
+/// 彻底消灭 82%–86% 间的死锁带。
+pub(crate) fn raw_vram_bounds(budget: u64) -> (u64, u64) {
+    if budget == 0 {
+        return (0, 0);
+    }
+    let share = |percent: u64| budget / 100 * percent;
+    let margin = raw_vram_safety_margin(budget);
+    let enter = share(VRAM_RAW_SOFT_ENTER_PCT)
+        .min(share(VRAM_RAW_BUFFER_REDLINE_PCT).saturating_sub(margin));
+    let exit = share(VRAM_RAW_SOFT_EXIT_PCT)
+        .min(share(VRAM_RAW_BUFFER_EXIT_PCT).saturating_sub(margin));
+    (enter, exit)
+}
+
+/// 纯逻辑评估下一帧的原始物理显存高压回差态（`resource` 与 `residency`/`host` 共享唯一真值源）。
+pub(crate) fn raw_vram_high_for(budget: u64, raw_used: u64, was_high: bool) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let (enter, exit) = raw_vram_bounds(budget);
+    if raw_used >= enter {
+        true
+    } else if raw_used <= exit {
+        false
+    } else {
+        was_high
+    }
+}
+
+/// 以原子回差更新共享的原始物理显存高压锁存态，并返回更新后的状态。
+pub(crate) fn update_raw_vram_pressure(budget: u64, raw_used: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let mut prev = RAW_LOCAL_PRESSURE.load(Ordering::Relaxed);
+    loop {
+        let next = raw_vram_high_for(budget, raw_used, prev);
+        if next == prev {
+            return next;
+        }
+        match RAW_LOCAL_PRESSURE.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+pub(crate) fn note_raw_local_vram(memory: Option<[u64; 4]>) {
+    if let Some([budget, raw_used, ..]) = memory
+        && budget > 0
+    {
+        *LAST_RAW_LOCAL.lock().unwrap_or_else(|e| e.into_inner()) = (budget, raw_used);
+    }
+}
+
+pub(crate) fn raw_local_used_for(budget: u64) -> Option<u64> {
+    if budget == 0 {
+        return None;
+    }
+    let (cached_budget, cached_used) = *LAST_RAW_LOCAL.lock().unwrap_or_else(|e| e.into_inner());
+    (cached_budget == budget).then_some(cached_used)
+}
+
+/// 在有效显存驱逐决策 `(idle_ms, max_evict_bytes)` 之上叠加与 `raw_vram_high_for` 一致的原始显存护栏。
+pub(crate) fn apply_raw_local_guardrail(
+    budget: u64,
+    eff_decision: (u64, u64),
+    raw_used: Option<u64>,
+    prev_raw_pressure: bool,
+) -> ((u64, u64), bool) {
+    const KEPT_MS: u64 = 600_000;
+    const IDLE_MS: u64 = 5_000;
+    if budget == 0 {
+        return (eff_decision, false);
+    }
+    let Some(raw) = raw_used else {
+        return (eff_decision, false);
+    };
+    if !raw_vram_high_for(budget, raw, prev_raw_pressure) {
+        return (eff_decision, false);
+    }
+    let (_, exit_line) = raw_vram_bounds(budget);
+    let raw_evict = raw.saturating_sub(exit_line);
+    let (eff_idle, eff_evict) = eff_decision;
+    let (idle, evict) = if eff_idle == KEPT_MS {
+        (IDLE_MS, raw_evict)
+    } else {
+        (eff_idle.min(IDLE_MS), eff_evict.max(raw_evict))
+    };
+    ((idle, evict), true)
+}
+
+/// 使用显式 `raw_override`（或最近一次 DXGI 采样）与共享锁存态执行原始显存护栏判定。
+pub(crate) fn apply_latched_raw_local_guardrail_with_raw(
+    budget: u64,
+    eff_decision: (u64, u64),
+    raw_override: Option<u64>,
+) -> (u64, u64) {
+    let raw_used = raw_override.or_else(|| raw_local_used_for(budget));
+    let Some(raw) = raw_used else {
+        return eff_decision;
+    };
+    let active = update_raw_vram_pressure(budget, raw);
+    apply_raw_local_guardrail(budget, eff_decision, Some(raw), active).0
+}
+
+/// Pure texture-eviction helper matching [`vram_keep_for`] plus the unified
+/// margin-aware raw physical `LOCAL.used` hysteresis guardrail.
 #[cfg(test)]
 pub(crate) fn vram_keep_for_with_raw(
     budget: u64,
@@ -613,7 +743,7 @@ pub(crate) fn vram_keep_for_with_raw(
     prev_raw_pressure: bool,
 ) -> ((u64, u64), bool) {
     let eff = vram_keep_for(budget, used, base_keep_pct, avail_commit);
-    crate::host::apply_raw_local_guardrail(budget, eff, raw_used, prev_raw_pressure)
+    apply_raw_local_guardrail(budget, eff, raw_used, prev_raw_pressure)
 }
 
 /// Dynamic replacement for `host::vram_keep` called by `resource::let_go_idle`:
@@ -628,7 +758,7 @@ pub(crate) fn vram_keep_with_raw_sample(budget: u64, used: u64, raw_used: Option
     let base = base_texture_keep_percent();
     let commit = on().then(|| sample_commit(crate::host::coarse_ms()));
     let eff = vram_keep_for(budget, used, base, commit);
-    crate::host::apply_latched_raw_local_guardrail_with_raw(budget, eff, raw_used)
+    apply_latched_raw_local_guardrail_with_raw(budget, eff, raw_used)
 }
 
 #[cfg(test)]
@@ -754,7 +884,7 @@ mod tests {
     #[test]
     fn auto_vram_keep_enforces_raw_local_guardrail_without_weakening_effective_tiers() {
         let budget = 13_579 * MIB;
-        let (raw_enter, raw_exit) = crate::host::raw_vram_bounds(budget);
+        let (raw_enter, raw_exit) = raw_vram_bounds(budget);
         let effective = 10_925 * MIB; // ~80.5%, below 88%/91% auto keep line on 16 GB GPU
         let raw_high = 12_322 * MIB; // ~90.7%, above raw entry line
 

@@ -602,7 +602,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     // 准入上限与 `VRAM_RAW_BUFFER_REDLINE_PCT`（88%）对齐，防止缓冲副本持续扩张到 97% 挤爆纹理池。
     let hundredths = if card_room_kept_on() {
-        crate::host::VRAM_RAW_BUFFER_REDLINE_PCT
+        crate::residency::VRAM_RAW_BUFFER_REDLINE_PCT
     } else {
         80
     };

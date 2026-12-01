@@ -419,17 +419,21 @@ pub(crate) fn sync_heaps() {
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         let (pages_a_job, records_a_job) = sync_jobs();
-        let phase = crate::timeline::span("the heaps' records: those that waited");
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
-                } else {
-                    host.mirror(index, start + u64::from(index) * step, false);
+        // 细粒度微批领块（32 槽），避免 port_descriptors 小轮次退化为单线程或 256 槽长尾拖慢提交等待。
+        let make_grain = records_a_job.min(SYNC_MAKE_GRAIN).max(1);
+        if !before.is_empty() {
+            let phase = crate::timeline::span("the heaps' records: those that waited");
+            crate::land::each_view(true, before.len().div_ceil(make_grain), &|n| {
+                for &index in before.chunks(make_grain).nth(n).unwrap_or_default() {
+                    if host.copied_tabled(index, frame) {
+                        of_tables.fetch_add(1, Relaxed);
+                    } else {
+                        host.mirror(index, start + u64::from(index) * step, false);
+                    }
                 }
-            }
-        });
-        phase.end();
+            });
+            phase.end();
+        }
         let of_tables = of_tables.into_inner();
         tabled += of_tables;
         mirrored += before.len() as u64 - of_tables;
@@ -583,16 +587,31 @@ pub(crate) fn sync_heaps() {
                     // No view, in a slot that shows none: nothing to make or
                     // unmake (32,000 of 41,000 a frame on the water, run
                     // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
+                    let w0 = word(0);
+                    let w1 = word(1);
+                    let w2 = word(2);
+                    // 常规表项若已 forget/失活（LIVE != gen），且宿主槽本为空，等价于无视图空操作。
+                    let dead_entry = w0 == VIEW_TAG
+                        && w2 >> KIND_SHIFT == 0
+                        && (w2 == 0
+                            || (u64::from(w1) < VIEWS_GEN_CAP && live_generation(w1) != w2));
+                    if (w0 != VIEW_TAG || dead_entry) && host.shows_none(index) {
                         out.nothing += 1;
+                        continue;
+                    }
+                    // 已由 Create*View 或绘制路径完成宿主镜像且视图仍存活，跳过重复 mirror 克隆。
+                    if w0 == VIEW_TAG
+                        && host.is_quick_made(index, [w0, w1, w2])
+                        && is_view_live(w1, w2)
+                    {
                         continue;
                     }
                     out.make.push(index);
                     out.kinds[if samplers {
                         3
-                    } else if word(0) != VIEW_TAG {
+                    } else if w0 != VIEW_TAG {
                         0
-                    } else if word(2) >> KIND_SHIFT == 0 {
+                    } else if w2 >> KIND_SHIFT == 0 {
                         1
                     } else {
                         2
@@ -630,16 +649,16 @@ pub(crate) fn sync_heaps() {
         spent[1] += since(began);
         crate::phase2_prof::record_time(crate::phase2_prof::t::HS_SCAN, began.elapsed().as_micros() as u64);
         let began = std::time::Instant::now();
-        let phase = crate::timeline::span("the heaps' records: made");
-        {
+        if !make.is_empty() {
+            let phase = crate::timeline::span("the heaps' records: made");
             let _p2_mir = crate::phase2_prof::span(crate::phase2_prof::t::HS_MIRROR);
-            crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-                for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+            crate::land::each_view(true, make.len().div_ceil(make_grain), &|n| {
+                for &index in make.chunks(make_grain).nth(n).unwrap_or_default() {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
             });
+            phase.end();
         }
-        phase.end();
         spent[2] += since(began);
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));
@@ -755,6 +774,10 @@ const SYNC_PAGES: usize = 8;
 /// Records [`sync_heaps`] gives a thread at a time.
 #[cfg(windows)]
 const SYNC_AT_A_TIME: usize = 256;
+
+/// `sync_heaps` 镜像阶段动态微批领块上限，压平 `port_descriptors` 小轮次与长尾不均。
+#[cfg(windows)]
+const SYNC_MAKE_GRAIN: usize = 32;
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was
@@ -1387,9 +1410,9 @@ impl Views {
             return;
         }
         self.index.remove(&view);
-        let next_gen = ((generation + 1) & GENERATIONS).max(1);
-        self.list[i as usize].1 = next_gen;
-        entry_gen_store(i, next_gen);
+        // 立即以 `Release` 清零存活世代，阻断所有线程通过 TLS 命中已回收槽位。
+        clear_live(i);
+        self.list[i as usize].1 = next_generation(generation);
         self.free.push(i);
     }
 
@@ -1397,28 +1420,33 @@ impl Views {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
-                let i = match self.free.pop() {
+                let (i, generation) = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
-                        i
+                        let slot = &mut self.list[i as usize];
+                        slot.0 = view.clone();
+                        // `forget`/`free_ownerless` 已推进世代至 `1..=GENERATIONS`；兜底保证存活世代绝不为 `0`。
+                        if slot.1 == 0 || slot.1 > GENERATIONS {
+                            slot.1 = 1;
+                        }
+                        (i, slot.1)
                     }
                     None => {
                         self.list.push((view.clone(), 1));
                         let len = self.list.len();
                         VIEWS_LEN.store(len as u64, std::sync::atomic::Ordering::Relaxed);
-                        len as u32 - 1
+                        (len as u32 - 1, 1)
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
-                i
+                // 先完成 `self.list[i]` 写入，再在写锁内以 `Release` 发布存活世代。
+                publish_live(i, generation);
+                return [i, generation];
             }
         };
-        let gen_val = self.list[i as usize].1;
-        entry_gen_store(i, gen_val);
-        [i, gen_val]
+        [i, self.list[i as usize].1]
     }
 }
 
@@ -1429,40 +1457,89 @@ pub(crate) fn views_len() -> u64 {
     VIEWS_LEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Lock-free segmented per-slot generation table for [`Views::list`].
-/// `forget()` updates ONLY the freed slot's atomic generation so unrelated
-/// entries in every thread's TLS cache remain valid indefinitely.
+/// 常规视图表项（`kind == 0`）的分块惰性分配无锁存活世代表：
+/// - 仅在持有 `VIEWS` 写锁时惰性分配分块并更新对应槽位（新登记或复用写入 `1..=GENERATIONS`，
+///   `forget`/`free_ownerless` 立即清 `0`），块指针与槽位世代均以 `Ordering::Release` 发布且分块永不释放；
+/// - 读路径以 `Ordering::Acquire` 零锁核验存活世代，匹配时优先命中当前线程 `TLS_VIEWS` 缓存；
+/// - 覆盖 `VIEWS_GEN_CAP = 16_777_216` 个表项槽位，超出上限时安全回退 `views_read()`。
 const GEN_CHUNK_SHIFT: usize = 12;
 const GEN_CHUNK_SIZE: usize = 1 << GEN_CHUNK_SHIFT;
 const GEN_CHUNKS: usize = 4096; // up to 16,777,216 table slots (lazily allocated)
 pub(crate) const VIEWS_GEN_CAP: u64 = (GEN_CHUNKS * GEN_CHUNK_SIZE) as u64;
 
-static ENTRY_GENS: [std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32; GEN_CHUNK_SIZE]>>; GEN_CHUNKS] =
-    [const { std::sync::OnceLock::new() }; GEN_CHUNKS];
+static ENTRY_GENS: [std::sync::atomic::AtomicPtr<
+    [std::sync::atomic::AtomicU32; GEN_CHUNK_SIZE],
+>; GEN_CHUNKS] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; GEN_CHUNKS];
 
+/// 推进常规视图表项世代：始终保持在 `1..=GENERATIONS`，回绕时跳过 `0` 落回 `1`。
 #[inline]
-fn entry_gen_store(i: u32, gen_val: u32) {
-    let chunk = (i as usize) >> GEN_CHUNK_SHIFT;
-    if let Some(slot) = ENTRY_GENS.get(chunk) {
-        let table = slot.get_or_init(|| {
-            (0..GEN_CHUNK_SIZE)
-                .map(|_| std::sync::atomic::AtomicU32::new(0))
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-                .try_into()
-                .ok()
-                .unwrap()
-        });
-        table[(i as usize) & (GEN_CHUNK_SIZE - 1)].store(gen_val, std::sync::atomic::Ordering::Release);
+fn next_generation(generation: u32) -> u32 {
+    (generation.wrapping_add(1) & GENERATIONS).max(1)
+}
+
+/// 在持有 `VIEWS` 写锁时发布槽位 `i` 的存活世代 `generation`（`1..=GENERATIONS`）。
+#[inline]
+fn publish_live(i: u32, generation: u32) {
+    use std::sync::atomic::{
+        AtomicU32,
+        Ordering::{Acquire, Release},
+    };
+    debug_assert!(generation != 0 && generation <= GENERATIONS);
+    let idx = i as usize;
+    if (idx as u64) >= VIEWS_GEN_CAP {
+        return;
+    }
+    let chunk_idx = idx >> GEN_CHUNK_SHIFT;
+    let slot_idx = idx & (GEN_CHUNK_SIZE - 1);
+    let mut ptr = ENTRY_GENS[chunk_idx].load(Acquire);
+    if ptr.is_null() {
+        // 在堆上直接构造零初始化分块，避免在调用栈上构造 16 KiB 临时数组。
+        let Ok(chunk): Result<Box<[AtomicU32; GEN_CHUNK_SIZE]>, _> = (0..GEN_CHUNK_SIZE)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+        else {
+            unreachable!()
+        };
+        ptr = Box::into_raw(chunk);
+        ENTRY_GENS[chunk_idx].store(ptr, Release);
+    }
+    // SAFETY: 调用方持有 `VIEWS` 写锁，无并发写者竞争分块分配；
+    // `ptr` 指向永不释放且已全 0 初始化的 `[AtomicU32; GEN_CHUNK_SIZE]`，`slot_idx < GEN_CHUNK_SIZE`。
+    unsafe { (*ptr)[slot_idx].store(generation, Release) };
+}
+
+/// 在持有 `VIEWS` 写锁时立即将已释放槽位 `i` 的存活世代清 `0`，阻断所有线程命中旧 TLS 缓存。
+#[inline]
+fn clear_live(i: u32) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let idx = i as usize;
+    if (idx as u64) >= VIEWS_GEN_CAP {
+        return;
+    }
+    let ptr = ENTRY_GENS[idx >> GEN_CHUNK_SHIFT].load(Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `ENTRY_GENS` 中非空分块指针由 `publish_live` 发布且永不释放，`slot_idx < GEN_CHUNK_SIZE`。
+        unsafe { (*ptr)[idx & (GEN_CHUNK_SIZE - 1)].store(0, Release) };
     }
 }
 
+/// 无锁读取槽位 `i` 当前存活世代；未分配、越界或已释放返回 `0`。
 #[inline]
-fn entry_gen_load(i: u32) -> u32 {
-    let chunk = (i as usize) >> GEN_CHUNK_SHIFT;
-    let Some(slot) = ENTRY_GENS.get(chunk) else { return 0 };
-    let Some(table) = slot.get() else { return 0 };
-    table[(i as usize) & (GEN_CHUNK_SIZE - 1)].load(std::sync::atomic::Ordering::Acquire)
+fn live_generation(i: u32) -> u32 {
+    use std::sync::atomic::Ordering::Acquire;
+    let idx = i as usize;
+    if (idx as u64) >= VIEWS_GEN_CAP {
+        return 0;
+    }
+    let ptr = ENTRY_GENS[idx >> GEN_CHUNK_SHIFT].load(Acquire);
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `ENTRY_GENS[chunk].load(Acquire)` 与 `publish_live` 的 `Release` 配对，
+    // 保证分块全 0 初始化可见且永不释放，`slot_idx < GEN_CHUNK_SIZE`。
+    unsafe { (*ptr)[idx & (GEN_CHUNK_SIZE - 1)].load(Acquire) }
 }
 
 const TLS_SHAPE_SLOTS: usize = 4096;
@@ -1516,11 +1593,7 @@ pub(crate) fn inline_constant(words: [u32; 3]) -> Option<(u64, u32)> {
 /// Lock-free check whether record words `(i, generation)` still name a live view.
 #[inline]
 pub(crate) fn is_record_live(i: u32, generation: u32) -> bool {
-    match generation >> KIND_SHIFT {
-        0 => entry_gen_load(i) == generation,
-        CONSTANT | PLACED => true,
-        _ => false,
-    }
+    is_view_live(i, generation)
 }
 
 /// Reads the packed `(generation << 32 | i)` record key at `handle`, or `0` if not a view record.
@@ -1598,6 +1671,12 @@ thread_local! {
     static TLS_VIEWS: std::cell::RefCell<TlsViewsCache> = std::cell::RefCell::new(TlsViewsCache::new());
 }
 
+#[cfg(test)]
+thread_local! {
+    static SEEN_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SEEN_MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 fn build_placed_view(shape: &Shape, address: u64) -> View {
     let (unordered, resource, rest) = *shape;
@@ -1632,14 +1711,17 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 let align_mask = (1u64 << PLACED_ADDR_SHIFT) - 1;
                 if address & align_mask == 0 && address >> (PLACED_ADDRESS_BITS + PLACED_ADDR_SHIFT) == 0 {
-                    let cached = TLS_VIEWS.with(|c| c.borrow().shape_ids.get(&shape).copied());
+                    let cached = TLS_VIEWS
+                        .try_with(|c| c.borrow().shape_ids.get(&shape).copied())
+                        .ok()
+                        .flatten();
                     let shape_id = match cached {
                         Some(id) => Some(id),
                         None => {
                             let known = views_read().shape_index.get(&shape).copied();
                             let resolved = known.or_else(|| views_write().shape(shape));
                             if let Some(id) = resolved {
-                                TLS_VIEWS.with(|c| {
+                                let _ = TLS_VIEWS.try_with(|c| {
                                     let mut c = c.borrow_mut();
                                     c.shape_ids.insert(shape, id);
                                     c.shapes[(id as usize) & (TLS_SHAPE_SLOTS - 1)] = Some((id, shape));
@@ -1675,18 +1757,22 @@ fn words_for(view: View) -> [u32; 2] {
     }
     // A view written before keeps its entry and generation: check lock-free 2-way TLS first.
     let vh = hash_view(&view) & (TLS_VIEW_WORDS_BUCKETS - 1);
-    let cached_words = TLS_VIEWS.with(|c| {
-        let c = c.borrow();
-        for way in &c.view_words[vh] {
-            if let Some((v, i, g)) = way.as_ref()
-                && *v == view
-                && entry_gen_load(*i) == *g
-            {
-                return Some([*i, *g]);
+    let cached_words = TLS_VIEWS
+        .try_with(|c| {
+            let c = c.borrow();
+            for way in &c.view_words[vh] {
+                if let Some((v, i, g)) = way.as_ref()
+                    && *v == view
+                    && *g != 0
+                    && live_generation(*i) == *g
+                {
+                    return Some([*i, *g]);
+                }
             }
-        }
-        None
-    });
+            None
+        })
+        .ok()
+        .flatten();
     if let Some(words) = cached_words {
         return words;
     }
@@ -1696,8 +1782,8 @@ fn words_for(view: View) -> [u32; 2] {
         views_write().entry(view.clone())
     };
     let [i, g] = words;
-    if entry_gen_load(i) == g {
-        TLS_VIEWS.with(|c| {
+    if g != 0 && live_generation(i) == g {
+        let _ = TLS_VIEWS.try_with(|c| {
             let mut c = c.borrow_mut();
             let bucket = &mut c.view_words[vh];
             bucket[1] = bucket[0].take();
@@ -1919,10 +2005,10 @@ pub(crate) fn forget(resource: usize) {
             continue;
         }
         views.index.remove(&view);
+        // 立即以 `Release` 清零 `ENTRY_GENS[i]`，阻断所有线程通过 TLS 返回已释放资源的旧视图。
+        clear_live(i);
         // (Below the bits that say a record is no table entry.)
-        let next_gen = ((generation + 1) & GENERATIONS).max(1);
-        views.list[i as usize].1 = next_gen;
-        entry_gen_store(i, next_gen);
+        views.list[i as usize].1 = next_generation(generation);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1931,76 +2017,100 @@ pub(crate) fn forget(resource: usize) {
 
 /// Lock-free liveness check for a descriptor record `(i, generation)`.
 /// Inline views (`CONSTANT` / `PLACED`) never die on `forget`; table entries
-/// remain live iff `ENTRY_GENS[i] == generation`.
+/// remain live iff `generation != 0 && ENTRY_GENS[i] == generation`.
 #[inline]
 pub(crate) fn is_view_live(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
-        0 => {
-            let live_gen = entry_gen_load(i);
-            live_gen != 0 && live_gen == generation
-        }
+        0 => generation != 0 && u64::from(i) < VIEWS_GEN_CAP && live_generation(i) == generation,
         CONSTANT | PLACED => true,
         _ => false,
     }
+}
+
+/// 无锁优先查询常规视图表项（`kind == 0`）。
+///
+/// 内存序与因果链依据：
+/// 1. 任何有效记录 `(i, generation)` 仅能由 `Views::entry_made` 在持有 `VIEWS` 写锁期间先更新
+///    `views.list[i]`、再经 `publish_live(i, generation)`（分块指针与槽位均以 `Release` 写入）
+///    发布后返回，之后才写入客体描述符堆或经同步原语传递给其他线程；
+/// 2. 任意读者获取 `(i, generation)` 后对 `ENTRY_GENS` 执行 `Acquire` 读取，必然可见已发布分块及
+///    不早于本次发布的世代——若读到空块、`0`（已 `forget`/`free_ownerless`）或不同世代（槽位已复用），
+///    说明记录已失效或不存在，直接零锁返回 `None`，绝不信任本线程 TLS 中的旧副本；
+/// 3. 若 `live_generation(i) == generation` 且本线程 `TLS_VIEWS` 命中 `(i, generation)`，直接零锁返回；
+/// 4. 若 TLS 未命中，回退获取 `views_read()` 并二次校验 `*current == generation && live_generation(i) == generation`，
+///    防御并发 `forget`/槽位复用竞态窗口，确认匹配后再回填 TLS 并返回。
+fn view_entry_at(i: u32, generation: u32) -> Option<View> {
+    if generation == 0 {
+        return None;
+    }
+    if u64::from(i) >= VIEWS_GEN_CAP {
+        let views = views_read();
+        let (view, current) = views.list.get(i as usize)?;
+        return (*current == generation).then(|| view.clone());
+    }
+    if live_generation(i) != generation {
+        // 槽位未分配、已释放（0）或已被新一代复用：零锁直接判定失效。
+        crate::phase2_prof::inc(crate::phase2_prof::c::VIEWS_STALE_FAST);
+        return None;
+    }
+    let slot_idx = (i as usize ^ (generation as usize).wrapping_mul(0x9E37_79B9)) & (TLS_ENTRY_SLOTS - 1);
+    let hit = TLS_VIEWS
+        .try_with(|c| {
+            let c = c.borrow();
+            let entry = &c.entries[slot_idx];
+            if entry.i == i && entry.generation == generation {
+                entry.view.clone()
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten();
+    if hit.is_some() {
+        crate::phase2_prof::inc(crate::phase2_prof::c::VIEWS_TLS_HIT);
+        #[cfg(test)]
+        let _ = SEEN_HITS.try_with(|c| c.set(c.get() + 1));
+        return hit;
+    }
+    crate::phase2_prof::inc(crate::phase2_prof::c::VIEWS_TLS_MISS);
+    #[cfg(test)]
+    let _ = SEEN_MISSES.try_with(|c| c.set(c.get() + 1));
+    let view = {
+        let views = views_read();
+        let (view, current) = views.list.get(i as usize)?;
+        (*current == generation && live_generation(i) == generation).then(|| view.clone())?
+    };
+    let _ = TLS_VIEWS.try_with(|c| {
+        let mut c = c.borrow_mut();
+        c.entries[slot_idx] = TlsViewEntry {
+            i,
+            generation,
+            view: Some(view.clone()),
+        };
+    });
+    Some(view)
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
-        0 => {
-            let live_gen = entry_gen_load(i);
-            if live_gen != 0 && live_gen != generation {
-                // Slot was forgotten or reused under a newer generation: stale, zero locks!
-                crate::phase2_prof::inc(crate::phase2_prof::c::VIEWS_STALE_FAST);
-                return None;
-            }
-            let slot_idx = (i as usize ^ (generation as usize).wrapping_mul(0x9E37_79B9)) & (TLS_ENTRY_SLOTS - 1);
-            if live_gen == generation {
-                let hit = TLS_VIEWS.with(|c| {
-                    let c = c.borrow();
-                    let entry = &c.entries[slot_idx];
-                    if entry.i == i && entry.generation == generation {
-                        entry.view.clone()
-                    } else {
-                        None
-                    }
-                });
-                if hit.is_some() {
-                    crate::phase2_prof::inc(crate::phase2_prof::c::VIEWS_TLS_HIT);
-                    return hit;
-                }
-            }
-            crate::phase2_prof::inc(crate::phase2_prof::c::VIEWS_TLS_MISS);
-            let found = {
-                let views = views_read();
-                let (view, current) = views.list.get(i as usize)?;
-                (*current == generation).then(|| view.clone())
-            };
-            if let Some(ref view) = found
-                && live_gen == generation
-            {
-                TLS_VIEWS.with(|c| {
-                    let mut c = c.borrow_mut();
-                    c.entries[slot_idx] = TlsViewEntry {
-                        i,
-                        generation,
-                        view: Some(view.clone()),
-                    };
-                });
-            }
-            found
-        }
+        0 => view_entry_at(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
         PLACED => {
             let p = payload(i, generation);
             let address = (p & ((1 << PLACED_ADDRESS_BITS) - 1)) << PLACED_ADDR_SHIFT;
             let shape_id = (p >> PLACED_ADDRESS_BITS) as u32;
             let slot_idx = (shape_id as usize) & (TLS_SHAPE_SLOTS - 1);
-            let cached = TLS_VIEWS.with(|c| {
-                let c = c.borrow();
-                c.shapes[slot_idx].as_ref().and_then(|(id, s)| (*id == shape_id).then(|| build_placed_view(s, address)))
-            });
+            let cached = TLS_VIEWS
+                .try_with(|c| {
+                    let c = c.borrow();
+                    c.shapes[slot_idx]
+                        .as_ref()
+                        .and_then(|(id, s)| (*id == shape_id).then(|| build_placed_view(s, address)))
+                })
+                .ok()
+                .flatten();
             if cached.is_some() {
                 return cached;
             }
@@ -2008,7 +2118,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
                 let views = views_read();
                 *views.shapes.get(shape_id as usize)?
             };
-            TLS_VIEWS.with(|c| {
+            let _ = TLS_VIEWS.try_with(|c| {
                 c.borrow_mut().shapes[slot_idx] = Some((shape_id, shape));
             });
             Some(build_placed_view(&shape, address))
@@ -2740,10 +2850,19 @@ mod tests {
         desc[10] = addr as u32;
         desc[11] = (addr >> 32) as u32;
         let view = View::Placed(false, resource, desc);
-        let before = views_len();
+        let spilled = || {
+            VIEWS
+                .read()
+                .unwrap()
+                .list
+                .iter()
+                .filter(|(v, _)| matches!(v, View::Placed(_, r, _) if *r == resource))
+                .count()
+        };
+        let before = spilled();
         let [i, g] = words_for(view.clone());
         assert_eq!(g >> KIND_SHIFT, PLACED, "placed view above 1 TiB must stay inline");
-        assert_eq!(views_len(), before, "inline placed view must not spill into Views::list");
+        assert_eq!(spilled(), before, "inline placed view must not spill into Views::list");
         assert_eq!(view_at(i, g), Some(view));
     }
 
@@ -2765,7 +2884,16 @@ mod tests {
         desc[5] = 9;
         let (canon_res, _) = canonical_placed(false, resource, desc);
         let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == canon_res).count();
-        let before_entries = views_len();
+        let spilled = || {
+            VIEWS
+                .read()
+                .unwrap()
+                .list
+                .iter()
+                .filter(|(v, _)| matches!(v, View::Placed(_, r, _) if *r == canon_res))
+                .count()
+        };
+        let before_entries = spilled();
         for n in 0..1_000u32 {
             // Varying padding (resource[1], resource[13], SRV desc[3], Tex2D union tail desc[8..10])
             // + ImageFormat + MemoryType + float TextureWarnLevelOfDetail + TexturePerfModulation
@@ -2784,6 +2912,434 @@ mod tests {
             create_placed_srv(null, &resource, &desc, at);
         }
         assert_eq!(shapes(), 1, "varying LOD hints, SRV padding, and union tail must collapse to 1 shape");
-        assert_eq!(views_len(), before_entries, "no entries leaked to Views::list");
+        assert_eq!(spilled(), before_entries, "no entries leaked to Views::list");
+    }
+
+    /// 隔离本组 `ENTRY_GENS`/`TLS_VIEWS` 单测对全局 `VIEWS.free` 与 `views_write()` 的并发干扰，保证零偶发抖动。
+    static LIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn seen_counts() -> (u64, u64) {
+        (SEEN_HITS.with(|c| c.get()), SEEN_MISSES.with(|c| c.get()))
+    }
+
+    #[test]
+    fn live_and_seen_cache_hit_lockfree_same_and_cross_thread() {
+        let _serial = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let res = 0x7780_0001usize;
+        let desc = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let expected = View::Shader(res, Some(desc));
+        let [i, generation] = words_for(expected.clone());
+        assert_eq!(generation >> KIND_SHIFT, 0);
+        assert!((1..=GENERATIONS).contains(&generation));
+        assert_eq!(live_generation(i), generation);
+        assert!(is_view_live(i, generation));
+        assert!(is_record_live(i, generation));
+
+        // 同线程由 `words_for` 已预热 `TLS_VIEWS`，即使当前线程独占持有 `VIEWS` 写锁亦零锁命中并返回准确视图。
+        let (h0, m0) = seen_counts();
+        {
+            let _write_guard = views_write();
+            for _ in 0..8 {
+                assert_eq!(view_at(i, generation), Some(expected.clone()));
+            }
+        }
+        let (h1, m1) = seen_counts();
+        assert_eq!((h1 - h0, m1 - m0), (8, 0));
+
+        // 多线程各自拥有独立 `TLS_VIEWS`：首次查询各回填一次，随后重复查询全部无锁命中。
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                let exp = expected.clone();
+                s.spawn(move || {
+                    let (th0, tm0) = seen_counts();
+                    assert_eq!(view_at(i, generation), Some(exp.clone()));
+                    let (th1, tm1) = seen_counts();
+                    assert_eq!((th1 - th0, tm1 - tm0), (0, 1));
+                    for _ in 0..16 {
+                        assert_eq!(view_at(i, generation), Some(exp.clone()));
+                    }
+                    let (th2, tm2) = seen_counts();
+                    assert_eq!((th2 - th1, tm2 - tm1), (16, 0));
+                });
+            }
+        });
+
+        forget(res);
+        assert_ne!(live_generation(i), generation);
+        assert!(!is_view_live(i, generation));
+        assert!(!is_record_live(i, generation));
+        assert_eq!(view_at(i, generation), None);
+    }
+
+    #[test]
+    fn seen_cache_retains_dozens_of_interleaved_views_without_thrashing() {
+        let _serial = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 构造 64 个不同直接映射桶的常规视图（混合 SRV、UAV 与 Sampler），模拟单帧交替查询。
+        let mut used_buckets = vec![false; TLS_ENTRY_SLOTS];
+        let mut kept: Vec<([u32; 2], View, Option<usize>)> = Vec::with_capacity(64);
+        let mut extra_resources = Vec::new();
+        let mut seq = 0usize;
+        while kept.len() < 64 {
+            let k = seq;
+            seq += 1;
+            let (view, res) = if kept.len() < 40 {
+                let r = 0x7781_0000usize + k;
+                (View::Shader(r, Some([k as u32; 10])), Some(r))
+            } else if kept.len() < 56 {
+                let r = 0x7782_0000usize + k;
+                (View::Unordered(r, 0, Some([k as u32; 10])), Some(r))
+            } else {
+                let mut s = [0u32; 13];
+                s[0] = 0x7783_0000 + k as u32;
+                (View::Sampler(s), None)
+            };
+            let words = words_for(view.clone());
+            assert_eq!(words[1] >> KIND_SHIFT, 0);
+            let bucket = (words[0] as usize ^ (words[1] as usize).wrapping_mul(0x9E37_79B9))
+                & (TLS_ENTRY_SLOTS - 1);
+            if used_buckets[bucket] {
+                if let Some(r) = res {
+                    extra_resources.push(r);
+                }
+                continue;
+            }
+            used_buckets[bucket] = true;
+            kept.push((words, view, res));
+        }
+
+        // 首轮预热：全部写入当前线程 `TLS_VIEWS`。
+        for (words, expected, _) in &kept {
+            assert_eq!(view_at(words[0], words[1]), Some(expected.clone()));
+        }
+
+        // 连续两轮交替重查全部 64 个视图（并在第二轮中独占持有 `VIEWS` 写锁）：须 100% 无锁命中。
+        let (h0, m0) = seen_counts();
+        for (words, expected, _) in &kept {
+            assert_eq!(view_at(words[0], words[1]), Some(expected.clone()));
+        }
+        {
+            let _write_guard = views_write();
+            for (words, expected, _) in kept.iter().rev() {
+                assert_eq!(view_at(words[0], words[1]), Some(expected.clone()));
+            }
+        }
+        let (h1, m1) = seen_counts();
+        assert_eq!(h1 - h0, 128, "64 个交替视图两轮复查应全部命中 TLS_VIEWS");
+        assert_eq!(m1 - m0, 0, "交替复查不应发生任何 TLS 未命中回退");
+
+        for (_, _, res) in kept {
+            if let Some(r) = res {
+                forget(r);
+            }
+        }
+        for r in extra_resources {
+            forget(r);
+        }
+    }
+
+    #[test]
+    fn forget_clears_live_and_blocks_stale_seen_on_all_threads() {
+        let _serial = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let res = 0x7784_0001usize;
+        let counter = 0x7784_0002usize;
+        let srv = View::Shader(res, Some([0x11; 10]));
+        let uav = View::Unordered(res, counter, Some([0x22; 10]));
+        let [i_srv, g_srv] = words_for(srv.clone());
+        let [i_uav, g_uav] = words_for(uav.clone());
+
+        // 本线程与其他线程先各自查询并把两个视图缓存进各自的 `TLS_VIEWS`。
+        assert_eq!(view_at(i_srv, g_srv), Some(srv.clone()));
+        assert_eq!(view_at(i_uav, g_uav), Some(uav.clone()));
+
+        let warmed = std::sync::Barrier::new(3);
+        let after_forget = std::sync::Barrier::new(3);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let srv = srv.clone();
+                let uav = uav.clone();
+                let warmed = &warmed;
+                let after_forget = &after_forget;
+                s.spawn(move || {
+                    assert_eq!(view_at(i_srv, g_srv), Some(srv.clone()));
+                    assert_eq!(view_at(i_uav, g_uav), Some(uav.clone()));
+                    assert_eq!(view_at(i_srv, g_srv), Some(srv));
+                    assert_eq!(view_at(i_uav, g_uav), Some(uav));
+                    warmed.wait();
+                    after_forget.wait();
+                    // `forget` 之后同一线程再次查询旧 `(i, gen)` 必立即返回 `None`。
+                    assert_eq!(view_at(i_srv, g_srv), None);
+                    assert_eq!(view_at(i_uav, g_uav), None);
+                });
+            }
+            warmed.wait();
+            forget(res);
+            // 持有 `VIEWS` 写锁期间检查：处于 `free` 时 `ENTRY_GENS` 必为 `0`，
+            // 且无论是否被复用，旧 `(i, gen)` 均须立即无锁返回 `None`。
+            {
+                let views = views_write();
+                if views.free.contains(&i_srv) {
+                    assert_eq!(live_generation(i_srv), 0);
+                }
+                if views.free.contains(&i_uav) {
+                    assert_eq!(live_generation(i_uav), 0);
+                }
+                assert_eq!(view_at(i_srv, g_srv), None);
+                assert_eq!(view_at(i_uav, g_uav), None);
+            }
+            after_forget.wait();
+        });
+
+        forget(counter);
+    }
+
+    #[test]
+    fn freed_slot_reuse_wraparound_and_bounds_guard() {
+        let _serial = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 世代边界、零世代与越界保护。
+        assert_eq!(next_generation(0), 1);
+        assert_eq!(next_generation(1), 2);
+        assert_eq!(next_generation(GENERATIONS - 1), GENERATIONS);
+        assert_eq!(next_generation(GENERATIONS), 1);
+        assert_eq!(view_at(0, 0), None);
+        assert!(!is_view_live(0, 0));
+        assert!(!is_record_live(0, 0));
+        assert_eq!(view_at(VIEWS_GEN_CAP as u32, 1), None);
+        assert_eq!(view_at(u32::MAX, 1), None);
+        assert!(!is_record_live(VIEWS_GEN_CAP as u32, 1));
+
+        // 验证 `free` 槽位复用同 `i`、递增 `generation`，旧 `(i, old_gen)` 保持失效，
+        // 且 `free` 期间即使传入预期下一代世代也因 `LIVE == 0` 返回 `None`。
+        let mut verified_reuse = false;
+        for attempt in 0usize..32 {
+            let r1 = 0x7785_0000usize + attempt * 2;
+            let r2 = r1 + 1;
+            let v1 = View::Shader(r1, Some([0xA0 + attempt as u32; 10]));
+            let v2 = View::Shader(r2, Some([0xB0 + attempt as u32; 10]));
+            let [i1, g1] = words_for(v1.clone());
+            assert_eq!(view_at(i1, g1), Some(v1.clone()));
+            assert_eq!(view_at(i1, g1), Some(v1));
+
+            forget(r1);
+            assert_eq!(view_at(i1, g1), None);
+            let still_free = {
+                let views = views_read();
+                if views.free.contains(&i1) {
+                    assert_eq!(live_generation(i1), 0);
+                    assert!(!is_view_live(i1, next_generation(g1)));
+                    assert!(!is_record_live(i1, next_generation(g1)));
+                    assert_eq!(view_at(i1, next_generation(g1)), None);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !still_free {
+                continue;
+            }
+
+            let [i2, g2] = words_for(v2.clone());
+            if i2 != i1 {
+                forget(r2);
+                continue;
+            }
+            assert_eq!(g2, next_generation(g1));
+            assert_ne!(g2, g1);
+            assert_eq!(live_generation(i1), g2);
+            // 旧世代仍不可用，新世代正确返回并由新线程冷查回填后命中 TLS。
+            assert_eq!(view_at(i1, g1), None);
+            assert_eq!(view_at(i2, g2), Some(v2.clone()));
+            std::thread::scope(|s| {
+                let exp = v2.clone();
+                s.spawn(move || {
+                    let (h0, m0) = seen_counts();
+                    assert_eq!(view_at(i2, g2), Some(exp.clone()));
+                    let (h1, m1) = seen_counts();
+                    assert_eq!((h1 - h0, m1 - m0), (0, 1));
+                    assert_eq!(view_at(i2, g2), Some(exp));
+                    let (h2, m2) = seen_counts();
+                    assert_eq!((h2 - h1, m2 - m1), (1, 0));
+                });
+            });
+
+            forget(r2);
+            verified_reuse = true;
+            break;
+        }
+        assert!(verified_reuse, "应在有限尝试内复现 free 槽位同索引复用");
+
+        // 验证 `GENERATIONS` 回绕路径：`forget` 须跳过 `0` 落到 `1` 且 `LIVE` 清 `0`。
+        let mut verified_wrap = false;
+        for attempt in 0usize..16 {
+            let r_wrap = 0x7786_0001usize + attempt * 2;
+            let r_next = r_wrap + 1;
+            let v_wrap = View::Shader(r_wrap, Some([0xC0 + attempt as u32; 10]));
+            let v_next = View::Shader(r_next, Some([0xD0 + attempt as u32; 10]));
+            let i_wrap = {
+                let mut views = views_write();
+                let [i, _] = views.entry(v_wrap.clone());
+                views.list[i as usize].1 = GENERATIONS;
+                publish_live(i, GENERATIONS);
+                i
+            };
+            assert_eq!(view_at(i_wrap, GENERATIONS), Some(v_wrap));
+            forget(r_wrap);
+            assert_eq!(view_at(i_wrap, GENERATIONS), None);
+            assert_eq!(view_at(i_wrap, 0), None);
+            let wrapped_reused = {
+                let mut views = views_write();
+                if views.free.last() != Some(&i_wrap) {
+                    false
+                } else {
+                    assert_eq!(live_generation(i_wrap), 0);
+                    assert_eq!(views.list[i_wrap as usize].1, 1);
+                    assert_eq!(view_at(i_wrap, 1), None);
+                    let [i_new, g_new] = views.entry(v_next.clone());
+                    assert_eq!((i_new, g_new), (i_wrap, 1));
+                    assert_eq!(live_generation(i_wrap), 1);
+                    true
+                }
+            };
+            if wrapped_reused {
+                assert_eq!(view_at(i_wrap, 1), Some(v_next));
+                forget(r_next);
+                verified_wrap = true;
+                break;
+            }
+        }
+        assert!(verified_wrap, "应在有限尝试内复现 GENERATIONS 回绕到 1");
+    }
+
+    #[test]
+    fn free_ownerless_clears_live_and_invalidates_tls_cache() {
+        let _serial = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 构造溢出内联地址位宽的常驻无主视图以落入 `Views::list`。
+        let view = View::Constant(1u64 << CONSTANT_ADDRESS_BITS, 256);
+        let [i, g] = {
+            let mut views = views_write();
+            views.entry(view.clone())
+        };
+        assert_eq!(g >> KIND_SHIFT, 0);
+        assert_eq!(live_generation(i), g);
+        assert_eq!(view_at(i, g), Some(view.clone()));
+        assert_eq!(view_at(i, g), Some(view));
+
+        {
+            let mut views = views_write();
+            views.free_ownerless(i, g);
+            assert_eq!(live_generation(i), 0);
+            assert_eq!(view_at(i, g), None);
+            assert_eq!(view_at(i, next_generation(g)), None);
+        }
+    }
+
+    #[test]
+    fn concurrent_create_forget_reuse_and_reads_stay_race_free() {
+        let _serial = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::collections::VecDeque;
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        const WRITERS: usize = 2;
+        const READERS: usize = 4;
+        const ITERS: usize = 160;
+        const WINDOW: usize = 12;
+
+        // 活跃集合供读线程高频并发读取；已释放集合仅在 `forget` 返回后写入，读线程须 100% 读到 `None`。
+        let active: Mutex<Vec<([u32; 2], View)>> = Mutex::new(Vec::new());
+        let forgotten: Mutex<Vec<[u32; 2]>> = Mutex::new(Vec::new());
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            for r in 0..READERS {
+                let active = &active;
+                let forgotten = &forgotten;
+                let done = &done;
+                s.spawn(move || {
+                    let mut checks = 0usize;
+                    loop {
+                        let live_snap = active.lock().unwrap().clone();
+                        for (words, expected) in &live_snap {
+                            if let Some(actual) = view_at(words[0], words[1]) {
+                                assert_eq!(
+                                    &actual, expected,
+                                    "reader {r}: 并发读写期间读到与世代不匹配的视图"
+                                );
+                            }
+                            checks += 1;
+                        }
+                        let dead_snap = forgotten.lock().unwrap().clone();
+                        for words in &dead_snap {
+                            assert_eq!(
+                                view_at(words[0], words[1]),
+                                None,
+                                "reader {r}: forget 完成后严禁通过 ENTRY_GENS/TLS 读到旧视图"
+                            );
+                            checks += 1;
+                        }
+                        if done.load(Ordering::Acquire) {
+                            let final_dead = forgotten.lock().unwrap().clone();
+                            for words in &final_dead {
+                                assert_eq!(view_at(words[0], words[1]), None);
+                            }
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    assert!(checks > 0);
+                });
+            }
+
+            let mut writer_handles = Vec::new();
+            for w in 0..WRITERS {
+                let active = &active;
+                let forgotten = &forgotten;
+                writer_handles.push(s.spawn(move || {
+                    let mut window: VecDeque<(usize, [u32; 2])> = VecDeque::with_capacity(WINDOW + 1);
+                    for iter in 0..ITERS {
+                        let res = 0x7790_0000usize + w * 0x10_0000 + iter + 1;
+                        let mut desc = [0u32; 10];
+                        desc[0] = (res & 0xFFFF_FFFF) as u32;
+                        desc[1] = w as u32;
+                        desc[2] = iter as u32;
+                        let view = View::Shader(res, Some(desc));
+                        let words = words_for(view.clone());
+                        assert_eq!(words[1] >> KIND_SHIFT, 0);
+                        // 写线程自身热读两次以同步压测本线程 `TLS_VIEWS`。
+                        assert_eq!(view_at(words[0], words[1]), Some(view.clone()));
+                        assert_eq!(view_at(words[0], words[1]), Some(view.clone()));
+
+                        active.lock().unwrap().push((words, view));
+                        window.push_back((res, words));
+
+                        if window.len() > WINDOW
+                            && let Some((old_res, old_words)) = window.pop_front()
+                        {
+                            forget(old_res);
+                            assert_eq!(view_at(old_words[0], old_words[1]), None);
+                            {
+                                let mut a = active.lock().unwrap();
+                                a.retain(|(w_item, _)| *w_item != old_words);
+                            }
+                            forgotten.lock().unwrap().push(old_words);
+                        }
+                    }
+                    while let Some((old_res, old_words)) = window.pop_front() {
+                        forget(old_res);
+                        assert_eq!(view_at(old_words[0], old_words[1]), None);
+                        {
+                            let mut a = active.lock().unwrap();
+                            a.retain(|(w_item, _)| *w_item != old_words);
+                        }
+                        forgotten.lock().unwrap().push(old_words);
+                    }
+                }));
+            }
+            for h in writer_handles {
+                h.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+        });
     }
 }

@@ -1905,7 +1905,32 @@ struct EachPool {
 }
 
 thread_local! {
+    /// Whether this thread is already executing a `wide` job. Nested `wide` /
+    /// `wide_each` calls (such as `Shadow::copy_stale -> take_all` while holding
+    /// `Shadow::copied`) run inline instead of re-entering `EachPool` and
+    /// deadlocking on `turn` or outer locks.
     static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct WideDepthGuard(bool);
+
+impl WideDepthGuard {
+    #[inline]
+    fn enter() -> Self {
+        Self(IN_WIDE.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for WideDepthGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_WIDE.with(|flag| flag.set(self.0));
+    }
+}
+
+#[inline]
+fn in_wide() -> bool {
+    IN_WIDE.with(std::cell::Cell::get)
 }
 
 fn each_pool() -> &'static EachPool {
@@ -1951,6 +1976,7 @@ fn each_pool() -> &'static EachPool {
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
+                    let _depth = WideDepthGuard::enter();
                     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // SAFETY: `state.work` stays valid until `state.running == 0` after `each` waits.
                         unsafe {
@@ -1979,18 +2005,11 @@ fn each_pool() -> &'static EachPool {
 
 impl EachPool {
     fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
-        if count < 2 || self.threads == 0 || IN_WIDE.get() {
+        if count < 2 || self.threads == 0 || in_wide() {
             (0..count).for_each(f);
             return;
         }
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                IN_WIDE.set(false);
-            }
-        }
-        IN_WIDE.set(true);
-        let _reset = Reset;
+        let _depth = WideDepthGuard::enter();
         let _wide = crate::timeline::span("work spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `f` outlives all workers because `each` waits for `state.running == 0` before returning.
@@ -2039,7 +2058,7 @@ impl EachPool {
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    if jobs.len() < 2 || in_wide() {
         for job in jobs {
             job();
         }
@@ -5521,7 +5540,7 @@ impl Shadow {
 
     /// What is to go up to the card, taken.
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+        joined(std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap()))
     }
 }
 
@@ -6802,6 +6821,49 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    /// Nested `wide_each` and `wide_run` called while holding a non-recursive
+    /// `Mutex` (as in `Shadow::copy_stale -> take_all` under `Shadow::copied`)
+    /// must execute inline via `IN_WIDE` instead of re-entering `EachPool` and
+    /// self-deadlocking.
+    #[test]
+    fn nested_wide_each_under_non_recursive_mutex_never_self_deadlocks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let shared_lock = Arc::new(Mutex::new(0usize));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        for _round in 0..64 {
+            let lock = shared_lock.clone();
+            let done = completed.clone();
+            super::wide_each(8, move |_outer| {
+                let mut guard = lock.lock().expect("outer non-recursive lock");
+                *guard += 1;
+                let inner_sum = Arc::new(AtomicUsize::new(0));
+                let sum_ref = inner_sum.clone();
+                super::wide_each(16, move |inner| {
+                    sum_ref.fetch_add(inner + 1, Ordering::Relaxed);
+                });
+                assert_eq!(inner_sum.load(Ordering::Relaxed), (1..=16).sum::<usize>());
+                let wide_sum = Arc::new(AtomicUsize::new(0));
+                let jobs: Vec<Box<dyn FnOnce() + Send>> = (1..=4usize)
+                    .map(|v| {
+                        let s = wide_sum.clone();
+                        Box::new(move || {
+                            s.fetch_add(v, Ordering::Relaxed);
+                        }) as Box<dyn FnOnce() + Send>
+                    })
+                    .collect();
+                super::wide_run(jobs);
+                assert_eq!(wide_sum.load(Ordering::Relaxed), 10);
+                done.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+
+        assert_eq!(completed.load(Ordering::Relaxed), 64 * 8);
+        assert_eq!(*shared_lock.lock().unwrap(), 64 * 8);
     }
 }
 

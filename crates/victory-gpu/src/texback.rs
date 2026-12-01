@@ -50,11 +50,54 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     })
 }
 
-/// Whether title texture `resource` is of a kind copied back.
+/// Whether title texture `resource` is of a kind copied back, and its console
+/// layout one its texels can be put in (else the copy and the read of it would
+/// be made for nothing: [`land`] could not tile them).
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
     !kinds.is_empty()
         && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+        && match crate::resource::untileable(resource) {
+            None => true,
+            Some(kind) => {
+                note_left_out(kind);
+                false
+            }
+        }
+}
+
+/// Says each kind (width, height, format, layout, flags) left out for its
+/// layout, once; whether it was said now.
+fn note_left_out(kind: [u32; 5]) -> bool {
+    thread_local! {
+        /// The kinds this thread noted (a few; asked per draw: no lock then).
+        static NOTED: std::cell::RefCell<Vec<[u32; 5]>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let known = NOTED.with_borrow_mut(|noted| {
+        let known = noted.contains(&kind);
+        if !known {
+            noted.push(kind);
+        }
+        known
+    });
+    if known {
+        return false;
+    }
+    static SAID: Mutex<std::collections::BTreeSet<[u32; 5]>> =
+        Mutex::new(std::collections::BTreeSet::new());
+    let first = SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(kind);
+    if first {
+        let [width, height, format, layout, flags] = kind;
+        tracing::info!(
+            width,
+            height,
+            format,
+            layout = format_args!("{layout:#x}"),
+            flags = format_args!("{flags:#x}"),
+            "a texture written by shaders is not copied back: texels cannot be put in its layout"
+        );
+    }
+    first
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
@@ -258,6 +301,40 @@ pub(crate) fn land(back: &Back) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A texture of a kind copied back is left out where its layout cannot be
+    /// tiled (here the library's pick for a render target, but for the one
+    /// whose addresses are known: the ocean's height map), before anything
+    /// is recorded; each kind is said once.
+    #[test]
+    fn a_layout_that_cannot_be_tiled_is_not_copied_back() {
+        type Release = extern "system" fn(This) -> u32;
+        let made =
+            |format, layout, flags| crate::resource::test_texture(256, 256, format, layout, flags);
+        // The library's pick without and with the render target flag (4:
+        // unordered access), linear, 64 KiB standard and its XOR form.
+        for (format, layout, flags, want) in [
+            (41, 0, 4, true),
+            (41, 0, 5, true),
+            (16, 0, 5, false),
+            (41, 1, 5, true),
+            (41, 0x109, 4, true),
+            (41, 0x119, 4, false),
+        ] {
+            let texture = made(format, layout, flags);
+            assert_eq!(
+                wanted(texture),
+                want,
+                "format {format} layout {layout:#x} flags {flags}"
+            );
+            assert_eq!(wanted(texture), want);
+            assert_eq!(crate::object::slot::<Release>(texture, 0x10)(texture), 0);
+        }
+        assert!(note_left_out([1, 2, 3, 4, 5]));
+        assert!(note_left_out([1, 2, 3, 4, 6]));
+        assert!(!note_left_out([1, 2, 3, 4, 5]));
+        assert!(!note_left_out([1, 2, 3, 4, 5]));
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {

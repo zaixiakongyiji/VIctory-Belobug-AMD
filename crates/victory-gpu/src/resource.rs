@@ -152,23 +152,15 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
-/// A texture's layout in console memory, as the console's layout library
-/// gives it (`victory-hle`'s `xg` serves the same): the description's
-/// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
-    use texture::{Dimension, Swizzle, TextureDesc};
-    const TEXTURE_1D: u32 = 2;
-    const TEXTURE_2D: u32 = 3;
+const TEXTURE_1D: u32 = 2;
+
+/// The swizzle mode of a texture's layout in console memory.
+fn swizzle(desc: &ResourceDesc) -> Option<texture::Swizzle> {
+    use texture::Swizzle;
     const RENDER_TARGET: u32 = 1;
     const DEPTH: u32 = 2;
-    let dimension = match desc.dimension {
-        TEXTURE_1D => Dimension::Tex1d,
-        TEXTURE_2D => Dimension::Tex2d,
-        TEXTURE_3D => Dimension::Tex3d,
-        _ => return None,
-    };
-    let swizzle = match desc.layout {
-        0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
+    Some(match desc.layout {
+        0 if desc.dimension == TEXTURE_1D => Swizzle::LINEAR,
         0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
         0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
         0 => Swizzle::SW_4KB_S,
@@ -179,7 +171,31 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         3 => Swizzle::SW_64KB_S,
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
+    })
+}
+
+/// Whether texels cannot be put in a texture's layout in console memory:
+/// the XOR modes, whose addresses need the console's pipes and banks, and
+/// more than one sample.
+#[cfg(windows)]
+fn unaddressable(desc: &ResourceDesc) -> bool {
+    const FIRST_XOR: u32 = 16;
+    desc.sample_count > 1 || swizzle(desc).is_some_and(|s| s.0 >= FIRST_XOR)
+}
+
+/// A texture's layout in console memory, as the console's layout library
+/// gives it (`victory-hle`'s `xg` serves the same): the description's
+/// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    use texture::{Dimension, TextureDesc};
+    const TEXTURE_2D: u32 = 3;
+    let dimension = match desc.dimension {
+        TEXTURE_1D => Dimension::Tex1d,
+        TEXTURE_2D => Dimension::Tex2d,
+        TEXTURE_3D => Dimension::Tex3d,
+        _ => return None,
     };
+    let swizzle = swizzle(desc)?;
     texture::Texture::new(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
@@ -1645,6 +1661,66 @@ fn fills(desc: &ResourceDesc) -> bool {
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
+}
+
+/// Whether a texture described by `desc` gets its host copy when a view of
+/// it is written into a view heap, instead of on its first use: one the
+/// host writes through unordered access alone (no target or depth flag)
+/// whose texels take `most` bytes or fewer.
+///
+/// A host copy is made when a list names its texture. A target or a depth
+/// texture is always named, by the list that binds it. A texture written
+/// through unordered access may never be: the title's programs can take
+/// both the view they write and the view they read from the view heap by an
+/// index they read from a buffer, and then no list names it. The terrain's
+/// virtual texture does: its page table (256x256 R16_UINT, six levels) is
+/// written by `terrain_indirection_texture:CS_UpdateIndirection` and read
+/// by the tessellated terrain's `PS_TexturedDeferred` that way. Its slot
+/// waited for a whole run and read as nothing, so every lookup gave page 0:
+/// one tile of the atlas repeated over the ground next to water, and
+/// changed as the title drew that page again.
+///
+/// The size keeps this to tables. Of the 39 such textures nothing else had
+/// made after 4,200 frames at a beach, 33 were under 1 MiB (1.9 MiB
+/// together, the page table among them); the other six took 91 MiB.
+#[cfg(windows)]
+fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    if desc.dimension == BUFFER || desc.flags & TARGET_DEPTH_UNORDERED != UNORDERED {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let first = desc.width.div_ceil(block)
+        * u64::from(desc.height).div_ceil(block)
+        * bytes
+        * u64::from(desc.depth_or_array_size.max(1))
+        * u64::from(desc.sample_count.max(1));
+    // (All levels are a third more than the first.)
+    let all = if desc.mip_levels == 1 {
+        first
+    } else {
+        first + first / 3
+    };
+    all <= most
+}
+
+/// Whether texture `this` gets its host copy when a view of it is written
+/// into a view heap ([`made_with_view`]). `VICTORY_UNORDERED_NOW_KB` is the
+/// most its texels take, 1024 by default; 0: none does, as before.
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UNORDERED_NOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 10
+    });
+    !this.is_null() && most > 0 && made_with_view(&resource(this).desc, most)
 }
 
 /// Whether `this` is a texture whose host copy is not made yet (and may
@@ -3726,11 +3802,59 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
         .then_some((r.desc.width, r.desc.height, r.desc.format))
 }
 
+/// `[width, height, format, layout, flags]` of texture `this` when its console
+/// layout is one texels cannot be put in, for `crate::texback`.
+#[cfg(windows)]
+pub(crate) fn untileable(this: This) -> Option<[u32; 5]> {
+    let r = resource(this);
+    let d = &r.desc;
+    (unaddressable(d) && render_xor(d, r.data() as usize).is_none())
+        .then_some([d.width as u32, d.height, d.format, d.layout, d.flags])
+}
+
+/// The console's pipes, for a texture whose layout is the one with pipe XOR
+/// whose addresses are known (`Layout::configure_render_xor`: the ocean's
+/// height map, which the title's CPU code samples for what floats on it) and
+/// which begins on a block's address `at`: its own block XOR is nothing then.
+/// `VICTORY_RENDER_XOR=0`: none, as before. After readmet3xt-lab/foxhound
+/// 7e776fd6.
+#[cfg(windows)]
+fn render_xor(
+    desc: &ResourceDesc,
+    at: usize,
+) -> Option<victory_formats::texture::RenderPipeConfig> {
+    use victory_formats::texture::RenderPipeConfig;
+    const R32_FLOAT: u32 = 41;
+    const TEXTURE_2D: u32 = 3;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RENDER_XOR").is_none_or(|v| v != "0"))
+        || desc.dimension != TEXTURE_2D
+        || desc.format != R32_FLOAT
+        || (
+            desc.width,
+            desc.height,
+            desc.depth_or_array_size,
+            desc.mip_levels,
+        ) != (256, 256, 1, 1)
+        || desc.sample_count > 1
+        || swizzle(desc) != Some(texture::Swizzle::SW_64KB_R_X)
+        || !at.is_multiple_of(65536)
+    {
+        return None;
+    }
+    Some(match crate::console::current() {
+        crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
+        crate::console::Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
+    })
+}
+
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
-/// a buffer or a texture with planes.
+/// buffers, multi-plane textures, and layouts we cannot address.
 #[cfg(windows)]
-pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Layout, usize, usize)> {
+pub(crate) fn title_texture(
+    this: This,
+) -> Option<(victory_formats::texture::Layout, usize, usize)> {
     if this.is_null() {
         return None;
     }
@@ -3739,10 +3863,15 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let t = texture_layout(&r.desc)?;
-    let [plane] = &t.planes[..] else {
+    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let at = r.data() as usize;
+    if let Some(pipes) = render_xor(&r.desc, at) {
+        plane.layout.configure_render_xor(pipes);
+    }
+    if !plane.layout.addressable() {
         return None;
-    };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    }
+    Some((plane.layout, at, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -4031,7 +4160,7 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 };
 
 #[cfg(test)]
-pub(crate) fn test_buffer(width: u64) -> This {
+fn test_resource(desc: &ResourceDesc) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -4039,7 +4168,24 @@ pub(crate) fn test_buffer(width: u64) -> This {
         creation_nodes: 0,
         visible_nodes: 0,
     };
-    let desc = ResourceDesc {
+    let mut out = std::ptr::null();
+    let hr = create_committed(
+        std::ptr::null(),
+        &heap,
+        0,
+        desc,
+        0,
+        std::ptr::null(),
+        &RESOURCE_IIDS[0],
+        &mut out,
+    );
+    assert_eq!(hr, S_OK);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn test_buffer(width: u64) -> This {
+    test_resource(&ResourceDesc {
         dimension: BUFFER,
         alignment: 0,
         width,
@@ -4051,26 +4197,150 @@ pub(crate) fn test_buffer(width: u64) -> This {
         sample_quality: 0,
         layout: 1,
         flags: 0,
-    };
-    let mut out = std::ptr::null();
-    let hr = create_committed(
-        std::ptr::null(),
-        &heap,
-        0,
-        &desc,
-        0,
-        std::ptr::null(),
-        &RESOURCE_IIDS[0],
-        &mut out,
-    );
-    assert_eq!(hr, S_OK);
-    out
+    })
+}
+
+/// A 2D texture of the title's, for unit tests.
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> This {
+    test_resource(&ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout,
+        flags,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn unaddressable_layouts_are_told_from_the_description() {
+        let mut seen = [0; 2];
+        for (w, h, f) in [(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)] {
+            for layout in [0, 1, 2, 3].into_iter().chain((0..32).map(|s| 0x100 | s)) {
+                // (1 render target, 2 depth, 4 unordered access.)
+                for (flags, samples, mips) in [
+                    (4, 1, 1),
+                    (5, 1, 1),
+                    (6, 1, 1),
+                    (4, 1, 4),
+                    (0, 4, 1),
+                    (1, 4, 1),
+                ] {
+                    let d = ResourceDesc {
+                        layout,
+                        flags,
+                        sample_count: samples,
+                        ..texture(w, h, f, mips)
+                    };
+                    let Some(t) = texture_layout(&d) else { continue };
+                    assert_eq!(unaddressable(&d), !t.planes[0].layout.addressable(), "{d:?}");
+                    seen[usize::from(unaddressable(&d))] += 1;
+                }
+            }
+            assert!(!unaddressable(&ResourceDesc {
+                layout: 1,
+                flags: 5,
+                ..texture(w, h, f, 1)
+            }));
+            assert!(!unaddressable(&ResourceDesc {
+                flags: 4,
+                ..texture(w, h, f, 1)
+            }));
+            assert!(unaddressable(&ResourceDesc {
+                flags: 5,
+                ..texture(w, h, f, 1)
+            }));
+        }
+        assert!(seen[0] > 0 && seen[1] > 0);
+    }
+
+    /// The terrain's page table (unordered access alone, 175 KiB with its
+    /// levels) is made with its view; a target, a depth texture, a texture
+    /// the title fills, a buffer and a big unordered-access texture wait
+    /// for their first use, and a limit of 0 leaves all to wait.
+    #[cfg(windows)]
+    #[test]
+    fn small_unordered_textures_are_made_with_their_views() {
+        const MIB: u64 = 1 << 20;
+        let with = |d: ResourceDesc, flags: u32| ResourceDesc { flags, ..d };
+        let page_table = with(texture(256, 256, 57, 6), 0x4);
+        assert!(made_with_view(&page_table, MIB));
+        assert!(!made_with_view(&page_table, 0));
+        // 256 x 256 x 2 bytes and a third: over 170 KiB, under 175.
+        assert!(!made_with_view(&page_table, 170 << 10));
+        assert!(made_with_view(&page_table, 175 << 10));
+        // Named by the lists that bind them: target, depth, target with unordered access.
+        for flags in [0x1, 0x2, 0x5] {
+            assert!(
+                !made_with_view(&with(texture(256, 256, 57, 6), flags), MIB),
+                "flags {flags:#x}"
+            );
+        }
+        // Filled by the title: the texture pass makes it.
+        assert!(!made_with_view(&texture(256, 256, 57, 6), MIB));
+        assert!(!made_with_view(&with(buffer(4096), 0x4), MIB));
+        // A full-screen half-float texture (28.8 MiB at 2560x1440) waits.
+        assert!(!made_with_view(&with(texture(2560, 1440, 10, 1), 0x4), MIB));
+        // Block-compressed: by blocks (1024x1024 BC1 is 512 KiB).
+        assert!(made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), 512 << 10));
+        assert!(!made_with_view(
+            &with(texture(1024, 1024, 71, 1), 0x4),
+            (512 << 10) - 1
+        ));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn water_readback_requires_an_addressable_console_plane() {
+        for (swizzle, bias, supported) in [
+            (0x105, 0, true),
+            (0x11b, 0, true),
+            (0x11b, 256, false),
+            (0x119, 0, false),
+        ] {
+            let desc = ResourceDesc {
+                layout: swizzle,
+                flags: 4,
+                ..texture(256, 256, 41, 1)
+            };
+            let bytes = footprint(&desc).unwrap().size as usize;
+            let memory = vec![0u8; bytes + 65536 + bias];
+            let at = (memory.as_ptr() as usize).next_multiple_of(65536) + bias;
+            let mut r = std::ptr::null();
+            assert_eq!(
+                create_at_address(
+                    std::ptr::null(),
+                    at as u64,
+                    &desc,
+                    0,
+                    std::ptr::null(),
+                    &PAGEABLE_IIDS[0],
+                    &mut r
+                ),
+                object::S_OK
+            );
+            let destination = title_texture(r).map(|(_, base, extent)| (base, extent));
+            assert_eq!(destination, supported.then_some((at, bytes)));
+            assert_eq!(
+                untileable(r).is_none(),
+                supported,
+                "asked for what can be landed"
+            );
+            assert_eq!(resource_release(r), 0);
+        }
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

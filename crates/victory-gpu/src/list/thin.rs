@@ -28,6 +28,7 @@
 //! not run any further.
 
 use super::*;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -37,8 +38,47 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 1024;
+/// 每次移交翻译线程的命令流字数（16 KiB，降低高频块切分与锁唤醒）。
+const CHUNK: usize = 2048;
+/// 单线程本地命令流缓冲池容量上限，减少录制/翻译线程对全局 `WORDS` 互斥锁的争抢。
+const LOCAL_WORDS_LIMIT: usize = 8;
+/// 从全局 `WORDS` 批量拉取到本地池的块数。
+const LOCAL_WORDS_REFILL: usize = 4;
+
+thread_local! {
+    /// 线程局部命令流块缓存，避免录制与翻译循环高频争抢全局 `WORDS` 锁。
+    static LOCAL_WORDS: RefCell<Vec<Vec<u64>>> = const { RefCell::new(Vec::new()) };
+    /// 翻译工作线程复用的出队批次暂存，避免每次 `Recording::run` 分配临时 `Vec`。
+    static WORKER_BATCH: RefCell<Vec<Vec<u64>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_words() -> Vec<u64> {
+    if let Some(buf) = LOCAL_WORDS.with(|pool| pool.borrow_mut().pop()) {
+        return buf;
+    }
+    let mut fetched: Vec<Vec<u64>> = Vec::with_capacity(LOCAL_WORDS_REFILL);
+    {
+        let mut global = held(&WORDS);
+        for _ in 0..LOCAL_WORDS_REFILL {
+            let Some(buf) = global.pop() else { break };
+            fetched.push(buf);
+        }
+    }
+    if let Some(first) = fetched.pop() {
+        if !fetched.is_empty() {
+            LOCAL_WORDS.with(|pool| {
+                let mut local = pool.borrow_mut();
+                for buf in fetched {
+                    if local.len() < LOCAL_WORDS_LIMIT {
+                        local.push(buf);
+                    }
+                }
+            });
+        }
+        return first;
+    }
+    Vec::with_capacity(CHUNK + 256)
+}
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -71,6 +111,10 @@ pub(super) struct Front {
 impl Drop for Front {
     fn drop(&mut self) {
         self.leave();
+        let words = std::mem::take(&mut self.words);
+        if words.capacity() > 0 {
+            give_back(std::iter::once(words));
+        }
     }
 }
 
@@ -89,6 +133,9 @@ impl Front {
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
+        if self.words.capacity() == 0 {
+            self.words = take_words();
+        }
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
@@ -100,6 +147,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.words.reserve(1 + args.len());
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= CHUNK {
@@ -108,25 +156,85 @@ impl Front {
     }
 
     /// [`Self::put`] of some words and then the bytes of some things.
+    #[inline]
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
             return;
         }
-        let at = self.words.len();
-        self.words.push(0);
+        let mut blob_words = 0usize;
+        for blob in blobs {
+            blob_words += blob.len().div_ceil(8);
+        }
+        let payload = args.len() + blob_words;
+        self.words.reserve(1 + payload);
+        self.words.push(op | (payload as u64) << 16);
         self.words.extend_from_slice(args);
         for blob in blobs {
+            if blob.is_empty() {
+                continue;
+            }
+            let words = blob.len().div_ceil(8);
             let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
+            // SAFETY: 已预留足够容量；仅清零非 8 字节对齐尾部字，避免整块先清零再覆盖。
             unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
+                let dst = self.words.as_mut_ptr().add(from);
+                if blob.len() & 7 != 0 {
+                    dst.add(words - 1).write(0);
+                }
+                std::ptr::copy_nonoverlapping(blob.as_ptr(), dst.cast::<u8>(), blob.len());
+                self.words.set_len(from + words);
+            }
         }
-        let len = (self.words.len() - at - 1) as u64;
-        self.words[at] = op | len << 16;
         if self.words.len() >= CHUNK {
             self.hand_over();
+        }
+    }
+
+    /// 直接写入 `TARGETS` 命令与视图记录，省去栈上 `[0u64; RECORD * 9]` 全清零与二次拷贝。
+    fn put_targets(&mut self, count: usize, handles: *const u64, one_range: i32, depth: u64) {
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let record_words = (count + 1) * RECORD;
+        let payload = 3 + record_words;
+        self.words.reserve(1 + payload);
+        let header_at = self.words.len();
+        self.words.push(TARGETS | (payload as u64) << 16);
+        self.words.push(count as u64);
+        self.words.push(0); // present 占位，循环中回填
+        self.words.push(u64::from(depth != 0));
+        let mut present = 0u64;
+        for i in 0..count {
+            // SAFETY: the title passes `count` handles, or the first of a range
+            // of views of 128 bytes.
+            let handle = unsafe { if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) } };
+            present |= u64::from(handle != 0) << i;
+            self.push_record(handle);
+        }
+        self.push_record(depth);
+        self.words[header_at + 2] = present;
+        if self.words.len() >= CHUNK {
+            self.hand_over();
+        }
+    }
+
+    #[inline]
+    fn push_record(&mut self, handle: u64) {
+        let from = self.words.len();
+        self.words.reserve(RECORD);
+        // SAFETY: 已预留 `RECORD` 字容量；若 `handle == 0` 写入零记录，否则直接复制 `RtvRecord` 字节。
+        unsafe {
+            let dst = self.words.as_mut_ptr().add(from);
+            if handle == 0 {
+                std::ptr::write_bytes(dst, 0, RECORD);
+            } else {
+                let bytes = size_of::<RtvRecord>();
+                if bytes & 7 != 0 {
+                    dst.add(RECORD - 1).write(0);
+                }
+                std::ptr::copy_nonoverlapping(handle as *const u8, dst.cast::<u8>(), bytes);
+            }
+            self.words.set_len(from + RECORD);
         }
     }
 
@@ -135,7 +243,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = take_words();
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -286,44 +394,71 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self) {
+        let mut back: This = std::ptr::null();
+        let mut batch = WORKER_BATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         loop {
-            let _permit = WorkPermit::acquire();
-            let need_list = held(&self.inner).back == 0;
-            if need_list
-                && crate::host::emergency_pressure()
-                && let Some(host) = crate::host::host()
-            {
-                host.maybe_emergency_reclaim("thin recording back_list pressure");
-            }
-            let (chunk, back) = {
+            batch.clear();
+            let need_back = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
+                if inner.chunks.is_empty() {
                     inner.scheduled = false;
                     if inner.waiting_for_back {
                         self.moved.notify_all();
                     }
+                    WORKER_BATCH.with(|cell| *cell.borrow_mut() = batch);
                     return;
-                };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                batch.extend(inner.chunks.drain(..));
+                if back.is_null() {
+                    back = inner.back as This;
+                }
+                back.is_null()
             };
+            let _permit = WorkPermit::acquire();
+            if need_back {
+                if crate::host::emergency_pressure()
+                    && let Some(host) = crate::host::host()
+                {
+                    host.maybe_emergency_reclaim("thin recording back_list pressure");
+                }
+                // 在 `inner` 锁外获取底层复用列表，消除与 `BACKS` / D3D12 列表创建的嵌套锁竞争。
+                back = back_list(self.kind);
+                held(&self.inner).back = back as usize;
+            }
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
-            STATS[0].fetch_add(calls, Relaxed);
+            let (mut total_calls, mut closed) = (0u64, false);
+            for chunk in &batch {
+                let (calls, done) = translate(back, chunk, || self.abandoned.load(Acquire));
+                total_calls += calls;
+                if done {
+                    closed = true;
+                }
+            }
+            STATS[0].fetch_add(total_calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-            let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
             if closed {
-                inner.closed = true;
-                let kept = std::mem::take(&mut inner.kept);
-                self.done.store(true, Release);
-                self.moved.notify_all();
-                drop(inner);
-                give_back(kept);
+                let (kept, done_now) = {
+                    let mut inner = held(&self.inner);
+                    inner.closed = true;
+                    let kept = std::mem::take(&mut inner.kept);
+                    let done_now = inner.chunks.is_empty();
+                    if done_now {
+                        inner.scheduled = false;
+                    }
+                    self.done.store(true, Release);
+                    self.moved.notify_all();
+                    (kept, done_now)
+                };
+                give_back(kept.into_iter().chain(batch.drain(..)));
                 STATS[2].fetch_add(1, Relaxed);
                 crate::queue::line_moved();
+                if done_now {
+                    WORKER_BATCH.with(|cell| *cell.borrow_mut() = batch);
+                    return;
+                }
+            } else {
+                let mut inner = held(&self.inner);
+                inner.kept.append(&mut batch);
             }
         }
     }
@@ -332,7 +467,7 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)));
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -352,11 +487,29 @@ impl Drop for Recording {
     }
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
-    let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
+fn give_back(streams: impl IntoIterator<Item = Vec<u64>>) {
+    let max_cap = 16 * CHUNK;
+    let mut spill: Vec<Vec<u64>> = Vec::new();
+    let _ = LOCAL_WORDS.try_with(|pool| {
+        let mut local = pool.borrow_mut();
+        for mut s in streams {
+            if s.capacity() == 0 || s.capacity() > max_cap {
+                continue;
+            }
             s.clear();
+            if local.len() < LOCAL_WORDS_LIMIT {
+                local.push(s);
+            } else {
+                spill.push(s);
+            }
+        }
+    });
+    if !spill.is_empty() {
+        let mut words = held(&WORDS);
+        for s in spill {
+            if words.len() >= 1024 {
+                break;
+            }
             words.push(s);
         }
     }
@@ -491,29 +644,47 @@ impl Word for f32 {
     }
 }
 
+#[inline(always)]
+fn arg(w: &[u64], idx: usize) -> u64 {
+    w.get(idx).copied().unwrap_or(0)
+}
+
+/// 编译期展开定长参数下标读取，避免热路径 `slice::iter()` 与动态分支开销。
+macro_rules! decode_plain {
+    ($w:ident, $idx:expr, $was:path, $list:ident, ($($done:ident),*) ;) => {
+        $was($list $(, $done)*);
+    };
+    ($w:ident, $idx:expr, $was:path, $list:ident, ($($done:ident),*) ; $a:ident: $t:ty $(, $rest_a:ident: $rest_t:ty)*) => {
+        let $a: $t = Word::unword(arg($w, $idx));
+        decode_plain!($w, $idx + 1, $was, $list, ($($done,)* $a) ; $($rest_a: $rest_t),*);
+    };
+}
+
 /// The methods whose arguments are all plain values: the one the title calls,
-/// and the call made of it later.
+/// and the call made of it later. Generates contiguous `const` opcodes so
+/// [`run_plain`] inlines into [`translate`] as a dense jump table.
 macro_rules! plain {
     ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        #[allow(clippy::upper_case_acronyms, non_upper_case_globals)]
+        mod plain_op {
+            use super::Plain;
+            $(pub(super) const $op: u64 = Plain::$op as u64;)*
+        }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
-            front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
+            front(this).put(plain_op::$op, &[$(Word::word($a)),*]);
         })*
-        /// Whether `op` was one of them; done on `list`.
-        #[inline]
-        fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
+        /// 以连续常量分支表执行所有纯值命令（无 guard 与 `slice::iter()` 开销）。
+        #[inline(always)]
+        fn run_plain(op: u64, list: This, w: &[u64]) {
             match op {
-                $(n if n == Plain::$op as u64 => {
-                    let mut words = w.iter();
-                    $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
-                    let _ = words;
-                    $was(list $(, $a)*);
+                $(plain_op::$op => {
+                    decode_plain!(w, 0, $was, list, () ; $($a: $t),*);
                 })*
-                _ => return false,
+                _ => {}
             }
-            true
         }
     };
 }
@@ -696,22 +867,7 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     let count = if handles.is_null() { 0 } else { (count as usize).min(8) };
     // SAFETY: the title passes a handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-    let mut records = [0u64; RECORD * 9];
-    let mut present = 0u64;
-    for i in 0..count {
-        // SAFETY: the title passes `count` handles, or the first of a range
-        // of views of 128 bytes.
-        let handle = unsafe { if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) } };
-        present |= u64::from(handle != 0) << i;
-        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
-    }
-    records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
-    let records = &records[..(count + 1) * RECORD];
-    front(this).put_with(
-        TARGETS,
-        &[count as u64, present, u64::from(depth != 0)],
-        &[bytes_of(records.as_ptr(), records.len())],
-    );
+    front(this).put_targets(count, handles, one_range, depth);
 }
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const Rect) {
     if handle == 0 || color.is_null() {
@@ -781,32 +937,33 @@ extern "system" fn copy_texture_region_x(
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
-    let (mut i, mut calls, mut closed) = (0, 0, false);
+    let (mut i, mut calls, mut closed) = (0, 0u64, false);
     let mut skip = left();
     while i < stream.len() {
-        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let header = stream[i];
+        let (op, len) = (header & 0xffff, (header >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
-        if calls % 64 == 0 {
+        if calls & 63 == 0 {
             skip = left();
         }
-        if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: a list of ours.
-            let uploads = unsafe { &(*list.cast::<List>()).uploads };
-            held(uploads).push(block);
+        if skip && op != UPLOAD && op != CLOSE && op != RESET {
             continue;
         }
-        if skip && op != CLOSE && op != RESET {
-            continue;
-        }
-        if run_plain(op, list, w) {
+        if op < Plain::END as u64 {
+            run_plain(op, list, w);
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
+            UPLOAD => {
+                // SAFETY: made by `allocate_upload`, named once.
+                let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+                // SAFETY: a list of ours.
+                let uploads = unsafe { &(*list.cast::<List>()).uploads };
+                held(uploads).push(block);
+            }
             RESET => {
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
@@ -1009,5 +1166,69 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn put_with_zeroes_partial_tail_on_reused_stream_buffer() {
+        // 预先将回收缓冲填满非零脏数据再归还，验证 `put_with` 复用后尾部非 8 字节对齐字节严格清零。
+        let dirty = vec![u64::MAX; 64];
+        let ptr = dirty.as_ptr() as usize;
+        let cap = dirty.capacity();
+        give_back(std::iter::once(dirty));
+        let reused = take_words();
+        assert_eq!(reused.as_ptr() as usize, ptr);
+        assert_eq!(reused.capacity(), cap);
+        assert!(reused.is_empty());
+
+        let mut f = Front {
+            recording: Some(Arc::new(Recording::new(0))),
+            words: reused,
+            closed: false,
+            submitted: false,
+        };
+        let odd_bytes = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        f.put_with(BLEND_FACTOR, &[1], &[&odd_bytes]);
+        let s = std::mem::take(&mut f.words);
+        assert_eq!((s[0] & 0xffff, s[0] >> 16), (BLEND_FACTOR, 2));
+        assert_eq!(s[1], 1);
+        assert_eq!(s[2], u64::from_le_bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0, 0, 0]));
+    }
+
+    #[test]
+    fn put_targets_matches_stream_layout_for_sparse_and_ranged_handles() {
+        let slot0 = [0xA0u64; RECORD];
+        let slot2 = [0xC2u64; RECORD];
+        let depth_slot = [0xD9u64; RECORD];
+        let handles = [slot0.as_ptr() as u64, 0u64, slot2.as_ptr() as u64];
+
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.put_targets(3, handles.as_ptr(), 0, depth_slot.as_ptr() as u64);
+        let s = std::mem::take(&mut f.words);
+        assert_eq!((s[0] & 0xffff, s[0] >> 16), (TARGETS, (3 + 4 * RECORD) as u64));
+        assert_eq!(s[1], 3);
+        assert_eq!(s[2], 0b101); // 槽 0 与槽 2 非空，槽 1 为 0
+        assert_eq!(s[3], 1); // depth 非空
+        let w = &s[1..];
+        assert_eq!(&w[3..3 + RECORD], &slot0);
+        assert_eq!(&w[3 + RECORD..3 + 2 * RECORD], &[0u64; RECORD]);
+        assert_eq!(&w[3 + 2 * RECORD..3 + 3 * RECORD], &slot2);
+        assert_eq!(&w[3 + 3 * RECORD..3 + 4 * RECORD], &depth_slot);
+
+        // `one_range != 0` 模式：按 128 B 步进读取连续描述符槽位。
+        #[repr(align(16))]
+        struct Slot([u64; 16]);
+        let range = [Slot([0x11u64; 16]), Slot([0x22u64; 16])];
+        let base_handle = range[0].0.as_ptr() as u64;
+        f.put_targets(2, &base_handle, 1, 0);
+        let s2 = std::mem::take(&mut f.words);
+        assert_eq!((s2[0] & 0xffff, s2[0] >> 16), (TARGETS, (3 + 3 * RECORD) as u64));
+        assert_eq!(s2[1], 2);
+        assert_eq!(s2[2], 0b11);
+        assert_eq!(s2[3], 0);
+        let w2 = &s2[1..];
+        assert_eq!(w2[3], 0x11u64);
+        assert_eq!(w2[3 + RECORD], 0x22u64);
+        assert_eq!(&w2[3 + 2 * RECORD..3 + 3 * RECORD], &[0u64; RECORD]);
     }
 }

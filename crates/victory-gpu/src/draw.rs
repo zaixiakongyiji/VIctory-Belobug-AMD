@@ -1645,6 +1645,168 @@ fn next_texture_recheck(unchanged_looks: u8, changed_in_place: bool) -> Option<(
     }
 }
 
+/// 复查确认内容未变后计算下一次复查排期：
+/// 沿 `RECHECK_FRAMES` 递进；到达末档且曾标记 `changed_in_place` 时，
+/// 仅当物理页仍存在跨虚拟地址别名（`still_aliased()`）才保留 400 帧周期，
+/// 避免已解除别名的旧槽位永久滞留 `TextureQueue`。
+fn next_recheck_after_unchanged(
+    unchanged_looks: u8,
+    changed_in_place: bool,
+    still_aliased: impl FnOnce() -> bool,
+) -> Option<(u8, u64)> {
+    let next = usize::from(unchanged_looks) + 1;
+    if RECHECK_FRAMES.get(next).is_some() {
+        next_texture_recheck(unchanged_looks, changed_in_place)
+    } else if changed_in_place && still_aliased() {
+        next_texture_recheck(unchanged_looks, true)
+    } else {
+        None
+    }
+}
+
+/// 计算纹理在 `same` 或实际上传后的复查排期：
+/// 返回 `(起始 unchanged_looks, 等待帧数, 是否标记 changed_in_place)`。
+/// 对已绑定且字节未变、非别名、未发生静默改写且非烘焙的槽位（多由跨块映射顺带唤醒），
+/// 仅安排 1 次末档 `+RECHECK_FRAMES[0]` 确认复查，既能兜住仍在进行的异步写入，
+/// 确认无变后即移出队列，防止 `same` 槽被放大为 5 轮 576 帧长期滞留。
+fn recheck_schedule_plan(
+    already_shown_same: bool,
+    aliased: bool,
+    changed_in_place: bool,
+    baking: bool,
+    again_in: u64,
+) -> (u8, u64, bool) {
+    if already_shown_same && !aliased && !changed_in_place && !baking {
+        ((RECHECK_FRAMES.len() - 1) as u8, RECHECK_FRAMES[0], false)
+    } else {
+        let wait = if aliased { RECHECK_FRAMES[0].min(4) } else { again_in };
+        (0, wait, changed_in_place || aliased)
+    }
+}
+
+/// 单次 `heap_textures` 扫查内的局部缓存：
+/// 去重同轮内多个 bindless 槽位对同一内存范围的指纹读取、映射字节查询、
+/// 别名判定与正命中 `unchanged` 摘要，并在实际触发上传时即时失效/刷新。
+#[derive(Default)]
+struct HeapTexturePassCache {
+    fingerprints: std::collections::HashMap<
+        (u64, u64),
+        u64,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    mapped: std::collections::HashMap<
+        (u64, u64),
+        u64,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    aliased: std::collections::HashMap<
+        (usize, usize),
+        bool,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    unchanged_ok: std::collections::HashSet<
+        (usize, u32),
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+}
+
+impl HeapTexturePassCache {
+    /// 读取或复用本轮 `(at, len)` 的内容指纹。
+    fn fingerprint(&mut self, at: u64, len: u64, compute: impl FnOnce(u64, u64) -> u64) -> u64 {
+        *self.fingerprints.entry((at, len)).or_insert_with(|| compute(at, len))
+    }
+
+    /// 实际上传后重算并覆盖本轮 `(at, len)` 的内容指纹。
+    fn refresh_fingerprint(&mut self, at: u64, len: u64, compute: impl FnOnce(u64, u64) -> u64) -> u64 {
+        let fp = compute(at, len);
+        self.fingerprints.insert((at, len), fp);
+        fp
+    }
+
+    /// 查询或复用本轮 `(address, len)` 的已映射字节数。
+    fn mapped_bytes(&mut self, address: u64, len: u64, query: impl FnOnce(u64, u64) -> u64) -> u64 {
+        *self.mapped.entry((address, len)).or_insert_with(|| query(address, len))
+    }
+
+    /// 查询或复用本轮 64 KiB 对齐范围内是否存在跨虚拟地址别名。
+    fn is_aliased(&mut self, at: u64, len: u64, query: impl FnOnce(usize, usize) -> bool) -> bool {
+        let start = at as usize & !0xffff;
+        let end = at.saturating_add(len) as usize;
+        *self.aliased.entry((start, end)).or_insert_with(|| query(start, end))
+    }
+
+    /// 复用本轮 `(resource, first)` 的正命中 `unchanged` 结果；不缓存 `false`。
+    fn unchanged_hit(&mut self, resource: usize, first: u32, check: impl FnOnce() -> bool) -> bool {
+        if self.unchanged_ok.contains(&(resource, first)) {
+            return true;
+        }
+        let ok = check();
+        if ok {
+            self.unchanged_ok.insert((resource, first));
+        }
+        ok
+    }
+
+    /// 某资源实际进入上传路径后，清除其所有 mip 级别在本轮的 `unchanged` 正命中缓存。
+    fn invalidate_unchanged(&mut self, resource: usize) {
+        self.unchanged_ok.retain(|&(r, _)| r != resource);
+    }
+}
+
+/// 一轮 `heap_textures` 结束时的收尾状态，用于判断是否可免去同帧重复扫查。
+#[derive(Clone, Copy, Debug)]
+struct CleanPassOutcome {
+    frame: u64,
+    host_id: usize,
+    baking: bool,
+    served: bool,
+    refused: usize,
+    room: bool,
+    census_due: u64,
+    due_count: usize,
+    writes_before_due: u64,
+    writes_after: u64,
+    noted_after: bool,
+}
+
+/// 记录同帧同堆最近一次已完全排空的普通 `heap_textures` 扫查，
+/// 避免 `early_textures` 与 `heap_buffers` 在无新写入/重映射时同帧重复扫描 `TextureQueue`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CleanTexturePassTracker {
+    entry: Option<(u64, usize, u64)>,
+}
+
+impl CleanTexturePassTracker {
+    const fn new() -> Self {
+        Self { entry: None }
+    }
+
+    /// 仅当非烘焙、无待处理内存通知且同帧同堆写序号未变时允许跳过重复扫查。
+    fn can_skip(&self, frame: u64, host_id: usize, writes: u64, noted: bool, baking: bool) -> bool {
+        !baking && !noted && self.entry == Some((frame, host_id, writes))
+    }
+
+    /// 本轮完全排空且无截断/并发写入时登记干净状态；否则失效同帧同堆的旧记录。
+    fn finish(&mut self, outcome: CleanPassOutcome) {
+        let clean = !outcome.baking
+            && outcome.served
+            && outcome.refused == 0
+            && outcome.room
+            && outcome.census_due <= outcome.due_count as u64
+            && !outcome.noted_after
+            && outcome.writes_after == outcome.writes_before_due;
+        if clean {
+            self.entry = Some((outcome.frame, outcome.host_id, outcome.writes_before_due));
+        } else if self.entry.is_some_and(|(f, h, _)| f == outcome.frame && h == outcome.host_id) {
+            self.entry = None;
+        }
+    }
+}
+
+/// 同帧同堆 `heap_textures` 干净排空记录。
+static TEXTURES_CLEAN_PASS: std::sync::Mutex<CleanTexturePassTracker> =
+    std::sync::Mutex::new(CleanTexturePassTracker::new());
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -3547,6 +3709,27 @@ impl State {
             return;
         }
         let _p2_ht_bk = crate::phase2_prof::span(crate::phase2_prof::t::HT_BOOKKEEP);
+        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static SPENT: AtomicU64 = AtomicU64::new(0);
+        let frame = crate::frame::current();
+        if FRAME.swap(frame, Ordering::Relaxed) != frame {
+            SPENT.store(0, Ordering::Relaxed);
+        }
+        let host_id = std::ptr::from_ref(host) as usize;
+        let baking = crate::texture::BAKING.get();
+        // 同帧同堆若已完整排空且无新写入或重映射/改写通知，跳过重复全表扫查，仅执行就绪翻转。
+        if !baking {
+            let (writes, noted) = host.texture_news();
+            let skip = TEXTURES_CLEAN_PASS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .can_skip(frame, host_id, writes, noted, false);
+            if skip {
+                host.texture_views_remade();
+                host.texture_slots_flip();
+                return;
+            }
+        }
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -3562,12 +3745,6 @@ impl State {
                 if crate::residency::limited_host_ram() { base.min(128 << 20) } else { base }
             }
         };
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        static SPENT: AtomicU64 = AtomicU64::new(0);
-        let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) != frame {
-            SPENT.store(0, Ordering::Relaxed);
-        }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
         // staged (4 GB in all, after which later textures stayed empty for
@@ -3606,7 +3783,8 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
-        let baking = crate::texture::BAKING.get();
+        // 在拉取 `due` 之前采样写序号，用于本轮结束时判定期间是否发生并发写入。
+        let writes_before_due = host.texture_news().0;
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
@@ -3696,6 +3874,7 @@ impl State {
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
+        let mut pass_cache = HeapTexturePassCache::default();
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
@@ -3732,9 +3911,13 @@ impl State {
             if let Some(mut checked) = host.texture_slot_checked(index, write) {
                 let TextureRecheck { address: at, bytes: len, fingerprint, unchanged_looks, uploaded, .. } =
                     checked;
-                if crate::texture::fingerprint(at, len) == fingerprint {
+                if pass_cache.fingerprint(at, len, crate::texture::fingerprint) == fingerprint {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match next_texture_recheck(unchanged_looks, checked.changed_in_place) {
+                    match next_recheck_after_unchanged(unchanged_looks, checked.changed_in_place, || {
+                        pass_cache.is_aliased(at, len, |start, end| {
+                            !crate::inplace::shown_elsewhere(start, end).is_empty()
+                        })
+                    }) {
                         Some((looks, wait)) => {
                             checked.unchanged_looks = looks;
                             host.texture_slot_recheck(index, write, frame + wait, checked);
@@ -3769,14 +3952,23 @@ impl State {
                     );
                 }
             }
-            let schedule_recheck = |address, bytes| {
-                // Aliased textures (physical pages mapped at another virtual address where
-                // the title writes/streams in place) are marked `changed_in_place` up front
-                // so they recheck within 4 frames instead of staying black for 192-968 frames.
+            let schedule_recheck = |pass_cache: &mut HeapTexturePassCache,
+                                    address: u64,
+                                    bytes: u64,
+                                    already_shown_same: bool,
+                                    refresh_fp: bool| {
+                // 物理页存在跨虚拟地址别名时前置标记 `changed_in_place`，确保 4 帧内复查。
                 let aliased = !changed_in_place
-                    && !crate::inplace::shown_elsewhere(address as usize & !0xffff, (address + bytes) as usize)
-                        .is_empty();
-                let wait = if aliased { RECHECK_FRAMES[0].min(4) } else { again_in };
+                    && pass_cache.is_aliased(address, bytes, |start, end| {
+                        !crate::inplace::shown_elsewhere(start, end).is_empty()
+                    });
+                let (unchanged_looks, wait, mark_changed) =
+                    recheck_schedule_plan(already_shown_same, aliased, changed_in_place, baking, again_in);
+                let fingerprint = if refresh_fp {
+                    pass_cache.refresh_fingerprint(address, bytes, crate::texture::fingerprint)
+                } else {
+                    pass_cache.fingerprint(address, bytes, crate::texture::fingerprint)
+                };
                 host.texture_slot_recheck(
                     index,
                     write,
@@ -3784,20 +3976,25 @@ impl State {
                     TextureRecheck {
                         address,
                         bytes,
-                        fingerprint: crate::texture::fingerprint(address, bytes),
-                        unchanged_looks: 0,
+                        fingerprint,
+                        unchanged_looks,
                         uploaded: frame,
-                        changed_in_place: changed_in_place || aliased,
+                        changed_in_place: mark_changed,
                     },
                 );
             };
+            // 每个待处理槽位只解析一次描述符视图，后续各分支复用，避免重复读取与锁竞争。
+            let handle = heap.handle(index);
+            let initial_view = handle.and_then(crate::descriptor::view);
             let mut partly = None;
             let mut there = None;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            if let Some(View::Placed(false, resource, desc)) = &initial_view {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let first = crate::resource::first_mip(&desc);
-                let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                let first = crate::resource::first_mip(desc);
+                let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
+                let mapped = pass_cache.mapped_bytes(address, len, |a, l| {
+                    crate::texture::mapped_bytes(a as *const u8, l as usize)
+                });
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
@@ -3823,13 +4020,18 @@ impl State {
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
-            if let Some(View::Shader(object, _)) = heap.handle(index).and_then(crate::descriptor::view)
-                && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
+            if let Some(View::Shader(object, _)) = &initial_view
+                && crate::resource::buffer_bytes(*object as This).is_none()
+                && !crate::resource::title_fills(*object as This)
             {
                 host.texture_slot_done(index, write, None);
                 continue;
             }
+            let mut made_from_cached: Option<bool> = None;
+            let mut is_made_from = || {
+                *made_from_cached
+                    .get_or_insert_with(|| handle.is_some_and(|h| host.texture_slot_made_from(index, h)))
+            };
             // From here on a host texture is made: not without room. The
             // slot stays due.
             // Not so a slot already made from this very view: its host
@@ -3844,13 +4046,12 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             if !room {
-                let has_its_texture = reupload_when_full()
-                    && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                let has_its_texture = reupload_when_full() && is_made_from();
                 // Or takes the place of what the slot shows, no bigger
                 // (`HostHeap::texture_slot_swaps`), 32 MiB a frame at most.
                 let swaps = !has_its_texture && swap_when_full() && {
                     static SWAPPED: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
-                    let bytes = there.map_or(0, |b| b as u64).max(1);
+                    let bytes = there.unwrap_or(0).max(1);
                     let mut s = SWAPPED.lock().unwrap_or_else(|e| e.into_inner());
                     if s.0 != frame {
                         *s = (frame, 0);
@@ -3869,23 +4070,23 @@ impl State {
                 let reduced = !has_its_texture && !swaps && {
                     const TEXTURE_2D_VIEW: u32 = 4;
                     let levels = crate::resource::pressure_levels();
-                    match heap.handle(index).and_then(crate::descriptor::view) {
+                    match &initial_view {
                         Some(View::Placed(false, resource, desc))
                             if levels > 0 && resource[0] != 1 && desc[1] == TEXTURE_2D_VIEW && crate::resource::held_only() =>
                         {
                             static REDUCED: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
-                            let bytes = (there.map_or(0, |b| b as u64) >> (2 * levels)).max(1);
+                            let bytes = (there.unwrap_or(0) >> (2 * levels)).max(1);
                             let mut s = REDUCED.lock().unwrap_or_else(|e| e.into_inner());
                             if s.0 != frame {
                                 *s = (frame, 0);
                             }
                             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                             let ok = s.1 + bytes <= 48 << 20
-                                && crate::resource::texture_at(address, &resource)
+                                && crate::resource::texture_at(address, resource)
                                     .is_some_and(|t| crate::resource::made_copy(t).is_none());
                             if ok {
                                 s.1 += bytes;
-                                crate::resource::reduce_levels(address, &resource, levels);
+                                crate::resource::reduce_levels(address, resource, levels);
                             }
                             ok
                         }
@@ -3928,19 +4129,24 @@ impl State {
             // the new one shows has run.
             let shows_other = !baking
                 && crate::resource::held_only()
-                && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
+                && handle.is_some_and(|h| host.texture_slot_shows_other(index, h));
+            // 在可能调用 `mirror` 之前记录是否已由当前视图建成，供 `late` 与 `same` 复查策略共用。
+            let was_made_from = !shows_other && !baking && is_made_from();
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
                 && !baking
                 && crate::descriptor::host::show_after()
-                && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
-            let view = heap.handle(index).and_then(|handle| {
-                if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
-            });
+                && handle.is_some()
+                && !was_made_from;
+            let view = if shows_other || late || (was_made_from && initial_view.is_some()) {
+                initial_view
+            } else {
+                handle.and_then(|h| host.mirror(index, h, true))
+            };
             let at_once = || {
-                if late && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
+                if late && let Some(h) = handle {
+                    let _ = host.mirror(index, h, true);
                 }
             };
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
@@ -3969,28 +4175,38 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && crate::texture::unchanged(resource, first);
+            let same = !tabled
+                && if baking {
+                    crate::texture::unchanged(resource, first)
+                } else {
+                    pass_cache.unchanged_hit(resource as usize, first, || {
+                        crate::texture::unchanged(resource, first)
+                    })
+                };
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
-                if shows_other && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
+                if shows_other && let Some(h) = handle {
+                    let _ = host.mirror(index, h, true);
                 }
                 // Its bytes are in, or on the way there in a list before.
                 if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_after(list, index, handle);
+                    if let Some(h) = handle {
+                        host.texture_slot_show_after(list, index, h);
                     }
                 } else {
                     at_once();
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
+                let already_shown_same = !baking && !changed_in_place && !shows_other && !late && was_made_from;
                 match memory {
-                    Some((at, len)) => schedule_recheck(at, len),
+                    Some((at, len)) => schedule_recheck(&mut pass_cache, at, len, already_shown_same, false),
                     None => host.texture_slot_done(index, write, again),
                 }
                 continue;
             }
+            // 实际进入上传路径后，失效该资源在本轮缓存的 `unchanged` 正命中记录。
+            pass_cache.invalidate_unchanged(resource as usize);
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
             let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
@@ -4001,8 +4217,8 @@ impl State {
             if let Some(ahead) = &ahead {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
-                if let Some(handle) = heap.handle(index) {
-                    host.texture_slot_show_ahead(job, index, handle);
+                if let Some(h) = handle {
+                    host.texture_slot_show_ahead(job, index, h);
                 }
                 if let Taken::New(job) = ahead {
                     crate::texture::ahead::send(job);
@@ -4032,11 +4248,11 @@ impl State {
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
-                host.texture_slot_flip(list, index, handle);
+            if shows_other && let Some(h) = handle {
+                host.texture_slot_flip(list, index, h);
             }
-            if late && let Some(handle) = heap.handle(index) {
-                host.texture_slot_show_after(list, index, handle);
+            if late && let Some(h) = handle {
+                host.texture_slot_show_after(list, index, h);
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -4109,13 +4325,30 @@ impl State {
             crate::phase2_prof::inc(crate::phase2_prof::c::HT_UPLOADED);
             match memory {
                 // Whole and uploaded: looked at again (see above).
-                Some((at, len)) => schedule_recheck(at, len),
+                Some((at, len)) => schedule_recheck(&mut pass_cache, at, len, false, true),
                 None => host.texture_slot_done(index, write, again),
             }
         }
+        let (writes_after, noted_after) = host.texture_news();
         if baking && served {
-            BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+            BAKE_SERVED.store(writes_after + 1, Ordering::Relaxed);
         }
+        TEXTURES_CLEAN_PASS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(CleanPassOutcome {
+                frame,
+                host_id,
+                baking,
+                served,
+                refused,
+                room,
+                census_due: census[1],
+                due_count: on_time,
+                writes_before_due,
+                writes_after,
+                noted_after,
+            });
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
@@ -6526,7 +6759,10 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_texture_recheck, staging_budget_per_frame};
+    use super::{
+        CleanPassOutcome, CleanTexturePassTracker, HeapTexturePassCache, next_recheck_after_unchanged,
+        next_texture_recheck, recheck_schedule_plan, staging_budget_per_frame,
+    };
 
     #[test]
     fn only_previously_changed_textures_keep_the_final_recheck_interval() {
@@ -6540,6 +6776,214 @@ mod tests {
         let (looks, wait) = next_texture_recheck(4, true).unwrap();
         assert_eq!((looks, wait), (4, 400));
         assert_eq!(next_texture_recheck(looks, true), Some((4, 400)));
+    }
+
+    #[test]
+    fn unaliased_changed_in_place_slots_retire_at_final_stage() {
+        // 前 4 个阶段推进时不应触发昂贵的别名查询。
+        for looks in 0..4u8 {
+            for changed in [false, true] {
+                let mut queried = false;
+                let next = next_recheck_after_unchanged(looks, changed, || {
+                    queried = true;
+                    false
+                });
+                assert!(next.is_some());
+                assert!(!queried);
+            }
+        }
+        // 非 changed_in_place 到达末档直接退休，也不必查别名。
+        let mut queried = false;
+        assert_eq!(
+            next_recheck_after_unchanged(4, false, || {
+                queried = true;
+                true
+            }),
+            None
+        );
+        assert!(!queried);
+        // 别名已解除的旧 changed_in_place 槽位在末档退休，停止 400 帧永久循环。
+        let mut queried = false;
+        assert_eq!(
+            next_recheck_after_unchanged(4, true, || {
+                queried = true;
+                false
+            }),
+            None
+        );
+        assert!(queried);
+        // 仍存在跨地址别名的槽位继续保留 400 帧复查。
+        assert_eq!(next_recheck_after_unchanged(4, true, || true), Some((4, 400)));
+    }
+
+    #[test]
+    fn already_shown_same_uses_single_confirmation_recheck_and_exits() {
+        // 已绑定且字节未变的非别名槽位只排 1 次 +4 帧确认复查，未变后立刻退出队列。
+        let (start_looks, wait, mark_changed) = recheck_schedule_plan(true, false, false, false, 4);
+        assert_eq!((start_looks, wait, mark_changed), (4, 4, false));
+        assert_eq!(next_recheck_after_unchanged(start_looks, mark_changed, || true), None);
+
+        // 别名、新绑定、曾静默改写或烘焙场景仍走完整 5 轮排期。
+        assert_eq!(recheck_schedule_plan(true, true, false, false, 4), (0, 4, true));
+        assert_eq!(recheck_schedule_plan(false, false, false, false, 4), (0, 4, false));
+        assert_eq!(recheck_schedule_plan(true, false, true, false, 1), (0, 1, true));
+        assert_eq!(recheck_schedule_plan(true, false, false, true, 4), (0, 4, false));
+    }
+
+    #[test]
+    fn pass_cache_deduplicates_reads_and_invalidates_on_upload() {
+        let mut cache = HeapTexturePassCache::default();
+
+        // 1. 指纹缓存命中与上传后强制刷新。
+        let mut fp_calls = 0;
+        assert_eq!(
+            cache.fingerprint(0x1000_0000, 0x4000, |_, _| {
+                fp_calls += 1;
+                0x1111
+            }),
+            0x1111
+        );
+        assert_eq!(
+            cache.fingerprint(0x1000_0000, 0x4000, |_, _| {
+                fp_calls += 1;
+                0x2222
+            }),
+            0x1111
+        );
+        assert_eq!(fp_calls, 1);
+        assert_eq!(
+            cache.refresh_fingerprint(0x1000_0000, 0x4000, |_, _| {
+                fp_calls += 1;
+                0x3333
+            }),
+            0x3333
+        );
+        assert_eq!(
+            cache.fingerprint(0x1000_0000, 0x4000, |_, _| {
+                fp_calls += 1;
+                0x4444
+            }),
+            0x3333
+        );
+        assert_eq!(fp_calls, 2);
+
+        // 2. mapped_bytes 与 64 KiB 对齐的别名查询去重。
+        let mut map_calls = 0;
+        assert_eq!(
+            cache.mapped_bytes(0x2000_0000, 0x8000, |_, _| {
+                map_calls += 1;
+                0x8000
+            }),
+            0x8000
+        );
+        assert_eq!(
+            cache.mapped_bytes(0x2000_0000, 0x8000, |_, _| {
+                map_calls += 1;
+                0
+            }),
+            0x8000
+        );
+        assert_eq!(map_calls, 1);
+
+        let mut alias_calls = 0;
+        assert!(cache.is_aliased(0x3000_1200, 0x2000, |s, e| {
+            alias_calls += 1;
+            assert_eq!((s, e), (0x3000_0000, 0x3000_3200));
+            true
+        }));
+        // 同一对齐起点与终点应命中缓存。
+        assert!(cache.is_aliased(0x3000_1200, 0x2000, |_, _| {
+            alias_calls += 1;
+            false
+        }));
+        assert_eq!(alias_calls, 1);
+
+        // 3. unchanged 仅缓存正命中，false 不缓存，且上传失效同资源所有 mip。
+        let mut unchanged_calls = 0;
+        assert!(!cache.unchanged_hit(0xabc0, 0, || {
+            unchanged_calls += 1;
+            false
+        }));
+        assert!(cache.unchanged_hit(0xabc0, 0, || {
+            unchanged_calls += 1;
+            true
+        }));
+        assert!(cache.unchanged_hit(0xabc0, 0, || {
+            unchanged_calls += 1;
+            false
+        }));
+        assert!(cache.unchanged_hit(0xabc0, 2, || {
+            unchanged_calls += 1;
+            true
+        }));
+        assert!(cache.unchanged_hit(0xdef0, 0, || {
+            unchanged_calls += 1;
+            true
+        }));
+        assert_eq!(unchanged_calls, 4);
+
+        cache.invalidate_unchanged(0xabc0);
+        // 0xabc0 的 mip 0 和 mip 2 均已失效，0xdef0 保持命中。
+        assert!(!cache.unchanged_hit(0xabc0, 0, || {
+            unchanged_calls += 1;
+            false
+        }));
+        assert!(!cache.unchanged_hit(0xabc0, 2, || {
+            unchanged_calls += 1;
+            false
+        }));
+        assert!(cache.unchanged_hit(0xdef0, 0, || {
+            unchanged_calls += 1;
+            false
+        }));
+        assert_eq!(unchanged_calls, 6);
+    }
+
+    #[test]
+    fn clean_texture_pass_tracker_skips_only_identical_unmodified_frame() {
+        let mut tracker = CleanTexturePassTracker::new();
+        let base = CleanPassOutcome {
+            frame: 42,
+            host_id: 0x1000,
+            baking: false,
+            served: true,
+            refused: 0,
+            room: true,
+            census_due: 120,
+            due_count: 120,
+            writes_before_due: 77,
+            writes_after: 77,
+            noted_after: false,
+        };
+
+        assert!(!tracker.can_skip(42, 0x1000, 77, false, false));
+        tracker.finish(base);
+
+        // 同帧同堆、写序号未变且无内存通知：允许跳过重复全表扫查。
+        assert!(tracker.can_skip(42, 0x1000, 77, false, false));
+        // 帧号推进、换堆、写序号变化、出现内存通知或烘焙扫查：一律不跳过。
+        assert!(!tracker.can_skip(43, 0x1000, 77, false, false));
+        assert!(!tracker.can_skip(42, 0x2000, 77, false, false));
+        assert!(!tracker.can_skip(42, 0x1000, 78, false, false));
+        assert!(!tracker.can_skip(42, 0x1000, 77, true, false));
+        assert!(!tracker.can_skip(42, 0x1000, 77, false, true));
+
+        // 任何非干净结束条件都应清除同帧同堆记录。
+        let dirty_cases = [
+            CleanPassOutcome { baking: true, ..base },
+            CleanPassOutcome { served: false, ..base },
+            CleanPassOutcome { refused: 1, ..base },
+            CleanPassOutcome { room: false, ..base },
+            CleanPassOutcome { census_due: 5000, due_count: 4096, ..base },
+            CleanPassOutcome { writes_after: 78, ..base },
+            CleanPassOutcome { noted_after: true, ..base },
+        ];
+        for dirty in dirty_cases {
+            tracker.finish(base);
+            assert!(tracker.can_skip(42, 0x1000, 77, false, false));
+            tracker.finish(dirty);
+            assert!(!tracker.can_skip(42, 0x1000, 77, false, false));
+        }
     }
 
     #[test]

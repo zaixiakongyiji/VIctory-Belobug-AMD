@@ -6525,6 +6525,29 @@ float4 lit() : SV_Target { return 1.0; }
         }
     }
 
+    /// 确定性验证 `Drop for Resource` 在堆块归还全局分配器前就已将地址移出 `TEXTURES` 与 `LIVE_TEXTURES`：
+    /// 用 `Box<ManuallyDrop<Resource>>` 接管原堆分配，先 `ManuallyDrop::drop` 触发 `Drop for Resource`，
+    /// 在堆块仍被本测试独占（进程内并行测试绝不可能复用地址 `at`）期间断言两表均已移除 `at`，随后释回堆块。
+    #[cfg(windows)]
+    fn drop_resource_and_verify_removed(r: This) {
+        let at = r as usize;
+        // SAFETY: `r` 由本测试通过 `create_at_address` 独占创建（`Box::into_raw(Box<Resource>)`，无外部引用）；
+        // `ManuallyDrop<Resource>` 为 `#[repr(transparent)]`，布局与 `Resource` 完全一致。
+        let mut boxed =
+            unsafe { Box::from_raw(r.cast_mut().cast::<std::mem::ManuallyDrop<Resource>>()) };
+        // SAFETY: 仅在此处精确调用一次 `Drop for Resource`，`boxed` 释回堆块时不会二次析构。
+        unsafe { std::mem::ManuallyDrop::drop(&mut boxed) };
+        assert!(
+            !textures().contains(&at),
+            "Drop 必须在内存归还分配器前将地址移出 TEXTURES"
+        );
+        assert!(
+            !live_textures().contains(&at),
+            "Drop 必须在内存归还分配器前将地址移出 LIVE_TEXTURES"
+        );
+        drop(boxed);
+    }
+
     #[cfg(windows)]
     #[test]
     fn live_textures_skips_dead_shells_and_preserves_textures_registry() {
@@ -6585,22 +6608,13 @@ float4 lit() : SV_Target { return 1.0; }
             }
         }
 
-        // 全部 COM Release（触发 `Drop for Resource`）后，无论是否曾挂载活副本，均从两张表彻底移除。
-        let addrs: Vec<usize> = resources.iter().map(|&r| r as usize).collect();
+        // 前 64 个（含全部 8 个活副本 + 56 个死壳）在归还堆块前确定性断言两表均已移除；
+        // 其余 64 个走真实 COM `Release` 路径验证正常销毁无崩溃/无泄漏。
+        for r in resources.drain(..64) {
+            drop_resource_and_verify_removed(r);
+        }
         for r in resources {
             assert_eq!(slot::<Release>(r, 0x10)(r), 0);
-        }
-        {
-            let all = textures();
-            for &at in &addrs {
-                assert!(!all.contains(&at));
-            }
-        }
-        {
-            let live = live_textures();
-            for &at in &addrs {
-                assert!(!live.contains(&at), "Drop 必须在释放前移除 LIVE_TEXTURES 防止悬垂指针");
-            }
         }
         drop(backing);
     }
@@ -6645,7 +6659,7 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!live.contains(&at));
 
         // 2. 真实 `Resource` 对象验证：惰性残留（在 `LIVE_TEXTURES` 中但 `has_host == false`）
-        //    能被扫描安全清理，而活副本留存；最终 `Drop` 先于内存释放移除。
+        //    能被扫描安全清理，而活副本留存；最终 `Drop` 先于内存归还移除两表。
         let backing = Memory::zeroed(KIB_64, KIB_64).unwrap();
         let addr = backing.address();
         let desc = texture(32, 32, 28, 1);
@@ -6698,12 +6712,9 @@ float4 lit() : SV_Target { return 1.0; }
             assert!(global_live.contains(&alive_at));
         }
 
-        // `alive_res` 释放时由 `Drop for Resource` 主动移除。
+        // `stale_res` 走真实 COM `Release`；`alive_res` 在归还堆块前确定性断言 `Drop` 已移出两表。
         assert_eq!(slot::<Release>(stale_res, 0x10)(stale_res), 0);
-        assert_eq!(slot::<Release>(alive_res, 0x10)(alive_res), 0);
-        assert!(!live_textures().contains(&alive_at));
-        assert!(!textures().contains(&alive_at));
-        assert!(!textures().contains(&stale_at));
+        drop_resource_and_verify_removed(alive_res);
         drop(backing);
 
         // 3. 若当前测试环境具备可用宿主 D3D12 设备，端到端实测真实 `hosted` -> `want_level` -> `hosted` -> `Drop`。
@@ -6755,10 +6766,8 @@ float4 lit() : SV_Target { return 1.0; }
             assert!(live_textures().contains(&tex_at));
             drop(copy2);
 
-            // `Drop for Resource` 释放 -> 同步从 `TEXTURES` 与 `LIVE_TEXTURES` 移除。
-            assert_eq!(slot::<Release>(tex, 0x10)(tex), 0);
-            assert!(!live_textures().contains(&tex_at));
-            assert!(!textures().contains(&tex_at));
+            // 在归还堆块前确定性断言 `Drop for Resource` 已从 `TEXTURES` 与 `LIVE_TEXTURES` 移除。
+            drop_resource_and_verify_removed(tex);
             drop(bc7_backing);
         }
     }
@@ -6833,6 +6842,14 @@ float4 lit() : SV_Target { return 1.0; }
     fn live_textures_concurrent_stress_sync_drop_and_sweep() {
         use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Release as AtomicRelease}};
 
+        // RAII 守卫：确保即便任意写线程 panic 导致提前 unwind，也必在 `thread::scope` join 读线程前置 `done = true`。
+        struct SetTrueOnDrop<'a>(&'a AtomicBool);
+        impl Drop for SetTrueOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicRelease);
+            }
+        }
+
         let backing = Memory::zeroed(KIB_64, KIB_64).unwrap();
         let addr = backing.address();
         let desc = texture(64, 64, 28, 1);
@@ -6840,12 +6857,12 @@ float4 lit() : SV_Target { return 1.0; }
 
         std::thread::scope(|s| {
             let done_ref = &done;
+            let _stop_readers = SetTrueOnDrop(done_ref);
             // 2 个并发扫表线程：交替使用 `try_lock` 与 `lock` 持 `LIVE_TEXTURES` 解引用验证无悬垂、无死锁。
             for use_try in [true, false] {
                 s.spawn(move || {
                     let mut cursor = 0usize;
-                    let mut rounds = 0u32;
-                    while !done_ref.load(Acquire) || rounds < 50 {
+                    while !done_ref.load(Acquire) {
                         let guard = if use_try {
                             match LIVE_TEXTURES.try_lock() {
                                 Ok(g) => g,
@@ -6874,7 +6891,6 @@ float4 lit() : SV_Target { return 1.0; }
                         }
                         cursor = next_sweep_cursor(full_len, scanned, last_at, None);
                         drop(guard);
-                        rounds += 1;
                     }
                 });
             }
@@ -6898,7 +6914,7 @@ float4 lit() : SV_Target { return 1.0; }
                                 S_OK
                             );
                             let at = out as usize;
-                            // 交替制造活副本与替换/释放路径，并在 `Release` 前结束对 `Resource` 的借用。
+                            // 交替制造活副本与替换/释放路径，并在释放前结束对 `Resource` 的借用。
                             {
                                 let r = resource(out);
                                 r.host.has_host.store(true, AtomicRelease);
@@ -6912,9 +6928,13 @@ float4 lit() : SV_Target { return 1.0; }
                                     }
                                 }
                             }
-                            // 在部分轮次保持 `has_host == true` 直接 Drop，覆盖带活副本销毁路径。
-                            assert_eq!(slot::<Release>(out, 0x10)(out), 0);
-                            assert!(!live_textures().contains(&at));
+                            // 偶轮在归还堆块前确定性断言两表移除（对并发地址复用免疫）；
+                            // 奇轮走真实 COM `Release` 路径压测分配器复用的高并发场景。
+                            if i.is_multiple_of(2) {
+                                drop_resource_and_verify_removed(out);
+                            } else {
+                                assert_eq!(slot::<Release>(out, 0x10)(out), 0);
+                            }
                         }
                     })
                 })
@@ -6923,7 +6943,6 @@ float4 lit() : SV_Target { return 1.0; }
             for writer in writers {
                 writer.join().unwrap();
             }
-            done.store(true, AtomicRelease);
         });
         drop(backing);
     }

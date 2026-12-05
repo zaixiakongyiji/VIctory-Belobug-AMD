@@ -1265,6 +1265,9 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// 是否已挂载活 `HostTexture` 副本（在持有 `made` 锁修改时以 Release 更新，
+    /// 供释放 `made` 锁后在 `LIVE_TEXTURES` 锁内以 Acquire 同步成员关系）。
+    has_host: std::sync::atomic::AtomicBool,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1498,33 +1501,43 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.mip_levels > 1 {
         crate::texlate::viewed(this as usize, first);
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((host, _)) = made.as_ref() else {
-        r.host.wanted.fetch_min(first, Relaxed);
-        return;
-    };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
-        return;
-    }
-    // A copy made without its largest levels for want of room
-    // ([`reduce_levels`]) gets them back only once the card has room: until
-    // then it stays blurry rather than going back to waiting (black).
-    if r.host.reduced.load(Relaxed) > 0 {
-        if !LAST_ROOM.load(Relaxed) {
-            REDUCED_COUNTS[2].fetch_add(1, Relaxed);
+    let took = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else {
+            r.host.wanted.fetch_min(first, Relaxed);
+            return;
+        };
+        if host.base == 0 || host.base <= base_level(&r.desc, first) {
             return;
         }
-        r.host.reduced.store(0, Relaxed);
-        REDUCED_COUNTS[1].fetch_add(1, Relaxed);
-    }
-    r.host.wanted.store(first, Relaxed);
-    // Under the lock, as in `let_go_idle`.
-    crate::texture::unstage(this);
-    r.host.grown.store(true, Relaxed);
-    HELD[2].fetch_add(1, Relaxed);
-    if let Some(old) = made.take() {
-        r.host.used.store(0, Relaxed);
-        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        // A copy made without its largest levels for want of room
+        // ([`reduce_levels`]) gets them back only once the card has room: until
+        // then it stays blurry rather than going back to waiting (black).
+        if r.host.reduced.load(Relaxed) > 0 {
+            if !LAST_ROOM.load(Relaxed) {
+                REDUCED_COUNTS[2].fetch_add(1, Relaxed);
+                return;
+            }
+            r.host.reduced.store(0, Relaxed);
+            REDUCED_COUNTS[1].fetch_add(1, Relaxed);
+        }
+        r.host.wanted.store(first, Relaxed);
+        // Under the lock, as in `let_go_idle`.
+        crate::texture::unstage(this);
+        r.host.grown.store(true, Relaxed);
+        HELD[2].fetch_add(1, Relaxed);
+        if let Some(old) = made.take() {
+            r.host.used.store(0, Relaxed);
+            r.host.has_host.store(false, std::sync::atomic::Ordering::Release);
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+            true
+        } else {
+            false
+        }
+    };
+    if took {
+        // 先释放 `r.host.made` 再同步 `LIVE_TEXTURES`，保证两把锁之间不存在 AB-BA 死锁环。
+        sync_live_texture(this as usize, r);
     }
 }
 
@@ -1545,6 +1558,48 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 #[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 仅记录当前挂载活 `HostTexture` 副本的标题纹理地址索引（`TEXTURES` 的子集），
+/// 专供 [`let_go_idle`] 扫描，避免大量 `made.is_none()` 死壳占用滑动窗口与 4 ms 持锁预算，
+/// 且不改动 `TEXTURES` 及诊断统计的既有语义。
+///
+/// 严格锁序协议（无环 DAG）：
+/// - `LIVE_TEXTURES` 与 `TEXTURES` 绝不同时持有；
+/// - `hosted` / `want_level` 在 `r.host.made` 锁内更新 `has_host`（Release），先释放 `r.host.made`
+///   再单独获取 `LIVE_TEXTURES` 按 `has_host`（Acquire）同步成员关系（零嵌套锁）；
+/// - `Drop for Resource` 先将 `has_host` 置 `false`，再依次独立移除 `TEXTURES` 与 `LIVE_TEXTURES`，
+///   早于 `self.host.made.get_mut()` 与对象释放，确保 `let_go_idle` 持锁解引用绝不悬垂；
+/// - `let_go_idle` 持有 `LIVE_TEXTURES` 期间仅对 `r.host.made` 使用非阻塞 `try_lock()`，
+///   且仅调用叶锁 `HOST_WRITTEN` / `STAGING`，`HostTexture::retire` 一律延后至释锁后执行。
+#[cfg(windows)]
+static LIVE_TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(windows)]
+fn live_textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    LIVE_TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 在持有 `live` 锁内按 `has_host` 最新原子状态同步 `at` 的成员关系，
+/// 对并发 `hosted`/`want_level` 乱序到达保持最终一致（既不漏插也不残存死壳）。
+#[cfg(windows)]
+fn sync_live_texture_in(
+    live: &mut std::collections::BTreeSet<usize>,
+    at: usize,
+    has_host: &std::sync::atomic::AtomicBool,
+) {
+    if has_host.load(std::sync::atomic::Ordering::Acquire) {
+        live.insert(at);
+    } else {
+        live.remove(&at);
+    }
+}
+
+#[cfg(windows)]
+fn sync_live_texture(at: usize, r: &Resource) {
+    let mut live = live_textures();
+    sync_live_texture_in(&mut live, at, &r.host.has_host);
 }
 
 /// The title textures the host renders to or writes (targets, depth,
@@ -1806,139 +1861,149 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
-            return None;
-        }
-        let clear = r
-            .host
-            .clear
-            .as_ref()
-            .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
-        // Levels on demand (`crate::tiles`): a texture the title places in
-        // memory and fills, of a megabyte or more, that does not hold all
-        // its levels now, is made without memory and given it level by
-        // level. It does not hold them all if its memory is not all
-        // mapped, if the next texture starts inside its span, or if a
-        // view of it starts below level 0. Every other texture, and this
-        // one if the card will not have it so, is made as before.
-        const TEXTURE_2D: u32 = 3;
-        let mut tiled = None;
-        let mut texture = None;
-        let shape_fits = fills(&r.desc)
-            && r.desc.dimension == TEXTURE_2D
-            && r.desc.depth_or_array_size == 1
-            && r.desc.mip_levels > 1
-            && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
-            let bytes = footprint(&r.desc).map_or(0, |f| f.size);
-            let start = r.data() as u64;
-            // What the upload can read: a console layout, no XOR mode
-            // (`crate::texture` `staging`).
-            let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
-            let partly = readable
-                && bytes >= crate::tiles::floor()
-                && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
-                    || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
-                    || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
-            let cut = reserved
-                .as_ref()
-                .zip(crate::host::host())
-                .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
-            // (Both or neither: a reserved texture the card will not cut
-            // into tiles is dropped here, and the old kind is made below.)
-            if cut.is_some() {
-                tiled = cut;
-                texture = reserved;
-            }
-        }
-        // The levels views show ([`held_only`]), those of the slots shaders
-        // pick by index among them.
-        let mut base = 0;
-        let mut prefill = None;
-        if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
-            let wanted = r.host.wanted.load(Relaxed);
-            let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
-            let first = if first == u32::MAX { 0 } else { first };
-            base = base_level(&r.desc, first.saturating_add(r.host.reduced.load(Relaxed)));
-            // The store has its larger levels: made whole at once.
-            if over_cap(&r.desc) == 0
-                && base > 0
-                && tiled.is_none()
-                && let Some(found) = stored_levels(r, first)
-            {
-                base = 0;
-                prefill = Some(found);
-            }
-        }
-        let outcome = match texture {
-            Some(texture) => HostTextureOutcome::Made(texture),
-            None => host_texture_as_outcome(&r.desc.from_level(base), r.host.state, clear, false),
-        };
-        let texture = match outcome {
-            HostTextureOutcome::Made(texture) => texture,
-            HostTextureOutcome::Deferred => return None,
-            HostTextureOutcome::Refused => {
-                // Only permanently mark `refused` when the GPU genuinely rejected
-                // the format/description under healthy VRAM/commit headroom; never
-                // permanently kill a texture on a transient memory/OOM dip.
-                let transient = crate::residency::upload_refused()
-                    || crate::host::emergency_pressure()
-                    || !room_lately();
-                if !transient {
-                    r.host.refused.store(true, Relaxed);
-                }
+    let (result, created) = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut created = false;
+        if made.is_none() {
+            if !make || r.host.refused.load(Relaxed) {
                 return None;
             }
-        };
-        let twin = twin_texture(&r.desc, &texture);
-        // One line per depth texture with unordered access: its address is
-        // the one target dumps and the captured frame's list of commands
-        // name.
-        if r.desc.flags & 6 == 6 {
-            tracing::info!(
-                resource = ?this,
-                desc = ?r.desc,
-                twin = twin.is_some(),
-                "depth texture with unordered access"
-            );
+            let clear = r
+                .host
+                .clear
+                .as_ref()
+                .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
+            // Levels on demand (`crate::tiles`): a texture the title places in
+            // memory and fills, of a megabyte or more, that does not hold all
+            // its levels now, is made without memory and given it level by
+            // level. It does not hold them all if its memory is not all
+            // mapped, if the next texture starts inside its span, or if a
+            // view of it starts below level 0. Every other texture, and this
+            // one if the card will not have it so, is made as before.
+            const TEXTURE_2D: u32 = 3;
+            let mut tiled = None;
+            let mut texture = None;
+            let shape_fits = fills(&r.desc)
+                && r.desc.dimension == TEXTURE_2D
+                && r.desc.depth_or_array_size == 1
+                && r.desc.mip_levels > 1
+                && r.desc.sample_count <= 1;
+            if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+                let bytes = footprint(&r.desc).map_or(0, |f| f.size);
+                let start = r.data() as u64;
+                // What the upload can read: a console layout, no XOR mode
+                // (`crate::texture` `staging`).
+                let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
+                let partly = readable
+                    && bytes >= crate::tiles::floor()
+                    && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
+                        || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
+                        || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
+                let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+                let cut = reserved
+                    .as_ref()
+                    .zip(crate::host::host())
+                    .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
+                // (Both or neither: a reserved texture the card will not cut
+                // into tiles is dropped here, and the old kind is made below.)
+                if cut.is_some() {
+                    tiled = cut;
+                    texture = reserved;
+                }
+            }
+            // The levels views show ([`held_only`]), those of the slots shaders
+            // pick by index among them.
+            let mut base = 0;
+            let mut prefill = None;
+            if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+                let wanted = r.host.wanted.load(Relaxed);
+                let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
+                let first = wanted.min(viewed);
+                let first = if first == u32::MAX { 0 } else { first };
+                base = base_level(&r.desc, first.saturating_add(r.host.reduced.load(Relaxed)));
+                // The store has its larger levels: made whole at once.
+                if over_cap(&r.desc) == 0
+                    && base > 0
+                    && tiled.is_none()
+                    && let Some(found) = stored_levels(r, first)
+                {
+                    base = 0;
+                    prefill = Some(found);
+                }
+            }
+            let outcome = match texture {
+                Some(texture) => HostTextureOutcome::Made(texture),
+                None => host_texture_as_outcome(&r.desc.from_level(base), r.host.state, clear, false),
+            };
+            let texture = match outcome {
+                HostTextureOutcome::Made(texture) => texture,
+                HostTextureOutcome::Deferred => return None,
+                HostTextureOutcome::Refused => {
+                    // Only permanently mark `refused` when the GPU genuinely rejected
+                    // the format/description under healthy VRAM/commit headroom; never
+                    // permanently kill a texture on a transient memory/OOM dip.
+                    let transient = crate::residency::upload_refused()
+                        || crate::host::emergency_pressure()
+                        || !room_lately();
+                    if !transient {
+                        r.host.refused.store(true, Relaxed);
+                    }
+                    return None;
+                }
+            };
+            let twin = twin_texture(&r.desc, &texture);
+            // One line per depth texture with unordered access: its address is
+            // the one target dumps and the captured frame's list of commands
+            // name.
+            if r.desc.flags & 6 == 6 {
+                tracing::info!(
+                    resource = ?this,
+                    desc = ?r.desc,
+                    twin = twin.is_some(),
+                    "depth texture with unordered access"
+                );
+            }
+            let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+            let mut host = match tiled {
+                Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
+                None => HostTexture::new(texture, state),
+            };
+            host.base = base;
+            *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
+            host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+            if base > 0 {
+                HELD[0].fetch_add(1, Relaxed);
+                HELD[1].fetch_add(host.bytes, Relaxed);
+                HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
+            }
+            host.filled = fills(&r.desc);
+            if host.filled {
+                KINDS[0].fetch_add(1, Relaxed);
+                KINDS[1].fetch_add(host.bytes, Relaxed);
+            }
+            if r.host.gone.load(Relaxed) {
+                KINDS[4].fetch_add(1, Relaxed);
+                KINDS[5].fetch_add(host.bytes, Relaxed);
+            }
+            KINDS[6].fetch_add(1, Relaxed);
+            *made = Some((std::sync::Arc::new(host), twin));
+            r.host.has_host.store(true, std::sync::atomic::Ordering::Release);
+            created = true;
+            // Slots the title wrote with views of it while it had no host copy
+            // are made before the next submission runs.
+            crate::descriptor::texture_made(this as usize);
         }
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
-        let mut host = match tiled {
-            Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None => HostTexture::new(texture, state),
-        };
-        host.base = base;
-        *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
-        host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
-        if base > 0 {
-            HELD[0].fetch_add(1, Relaxed);
-            HELD[1].fetch_add(host.bytes, Relaxed);
-            HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
+        let now = crate::host::moment();
+        if r.host.used.load(Relaxed) != now {
+            r.host.used.store(now, Relaxed);
         }
-        host.filled = fills(&r.desc);
-        if host.filled {
-            KINDS[0].fetch_add(1, Relaxed);
-            KINDS[1].fetch_add(host.bytes, Relaxed);
-        }
-        if r.host.gone.load(Relaxed) {
-            KINDS[4].fetch_add(1, Relaxed);
-            KINDS[5].fetch_add(host.bytes, Relaxed);
-        }
-        KINDS[6].fetch_add(1, Relaxed);
-        *made = Some((std::sync::Arc::new(host), twin));
-        // Slots the title wrote with views of it while it had no host copy
-        // are made before the next submission runs.
-        crate::descriptor::texture_made(this as usize);
+        (made.clone(), created)
+    };
+    if created {
+        // 先释放 `r.host.made` 再同步 `LIVE_TEXTURES`，热路径（已有副本）零额外加锁。
+        sync_live_texture(this as usize, r);
     }
-    let now = crate::host::moment();
-    if r.host.used.load(Relaxed) != now {
-        r.host.used.store(now, Relaxed);
-    }
-    made.clone()
+    result
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2621,11 +2686,48 @@ pub(crate) fn idle_census() -> [u64; 3] {
 
 /// How long a placed texture whose title memory is gone is kept unused.
 const STALE_MS: u64 = 5_000;
-/// 单次 `let_go_idle` 持 `TEXTURES` 锁期间最多执行的失活页查询次数（收敛 `VirtualQuery`/`K32QueryWorkingSetEx` 尖峰）。
+/// 单次 `let_go_idle` 持 `LIVE_TEXTURES` 锁期间最多执行的失活页查询次数（收敛 `VirtualQuery`/`K32QueryWorkingSetEx` 尖峰）。
 const STALE_CHECKS: usize = 128;
-/// 单次 `let_go_idle` 持有全局 `TEXTURES` 锁的软时间预算（微秒），避免低优扫描线程长时间持锁引发优先级反转尖峰。
+/// 单次 `let_go_idle` 持有全局 `LIVE_TEXTURES` 锁的软时间预算（微秒），避免低优扫描线程长时间持锁引发优先级反转尖峰。
 #[cfg(windows)]
 const SWEEP_LOCK_BUDGET_US: u64 = 4_000;
+
+/// 从 `cursor` 起按地址升序环形遍历 `set`（到达尾部自动回绕到头部），最多返回 `limit.min(set.len())` 个互不重复的地址。
+#[cfg(windows)]
+fn sweep_window(
+    set: &std::collections::BTreeSet<usize>,
+    cursor: usize,
+    limit: usize,
+) -> impl Iterator<Item = usize> + '_ {
+    let take = limit.min(set.len());
+    set.range(cursor..).chain(set.iter()).take(take).copied()
+}
+
+/// 计算环形窗口扫查结束后的下一轮起始游标：
+/// - 集合为空或已扫满整表（`scanned >= full_len`）时归零；
+/// - 因预算或配额在元素 `broke_at` 处理前提前中断时，下次从 `broke_at` 续扫；
+/// - 否则推进到 `last_at.wrapping_add(1)`（`usize::MAX` 自动回绕至 `0`）。
+#[cfg(windows)]
+fn next_sweep_cursor(
+    full_len: usize,
+    scanned: usize,
+    last_at: Option<usize>,
+    broke_at: Option<usize>,
+) -> usize {
+    if full_len == 0 {
+        return 0;
+    }
+    if let Some(at) = broke_at {
+        return at;
+    }
+    if scanned >= full_len {
+        return 0;
+    }
+    match last_at {
+        Some(at) => at.wrapping_add(1),
+        None => 0,
+    }
+}
 /// Since the start: placed textures let go because their title memory went,
 /// and their bytes.
 pub(crate) static STALE_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2766,11 +2868,12 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    // 非紧急清扫使用 `try_lock`，避免被诊断全表统计（`census`/`targets_census`）长时间持锁阻塞。
-    let all = if emergency {
-        textures()
+    // 仅遍历活副本索引 `LIVE_TEXTURES`（避开 90%+ `made.is_none()` 死壳与诊断 `TEXTURES` 锁竞争）；
+    // 非紧急清扫使用 `try_lock`，避免被并发创建/销毁短暂阻塞。
+    let mut live = if emergency {
+        live_textures()
     } else {
-        match TEXTURES.try_lock() {
+        match LIVE_TEXTURES.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -2783,80 +2886,93 @@ pub(crate) fn let_go_idle() {
         }
     };
     let lock_began = std::time::Instant::now();
-    let full_len = all.len();
+    let full_len = live.len();
     let mut pressure_scanned = 0usize;
+    // 收集本轮驱逐或发现已变 `None` 的惰性残留，待迭代结束后在释放 `LIVE_TEXTURES` 前统一移除。
+    let mut to_remove: Vec<usize> = Vec::new();
     // With a limit, scan a bounded rolling window (`PRESSURE_SWEEP_WINDOW`),
     // collecting idle candidates and sorting longest-idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX && full_len > 0 {
-        let start_from = PRESSURE_FROM.load(Relaxed);
-        let window_cap = PRESSURE_SWEEP_WINDOW.min(full_len);
-        let mut last_at = 0usize;
-        for &at in all.range(start_from..).chain(all.iter()).take(window_cap) {
-            if pressure_scanned > 0
-                && (pressure_scanned & 63) == 0
-                && lock_began.elapsed().as_micros() as u64 >= SWEEP_LOCK_BUDGET_US
-            {
-                break;
+    if most != u64::MAX {
+        if full_len > 0 {
+            let start_from = PRESSURE_FROM.load(Relaxed);
+            let mut last_at = None;
+            let mut broke_at = None;
+            for at in sweep_window(&live, start_from, PRESSURE_SWEEP_WINDOW) {
+                if pressure_scanned > 0
+                    && (pressure_scanned & 63) == 0
+                    && lock_began.elapsed().as_micros() as u64 >= SWEEP_LOCK_BUDGET_US
+                {
+                    broke_at = Some(at);
+                    break;
+                }
+                pressure_scanned += 1;
+                last_at = Some(at);
+                // SAFETY: 资源在 `Drop for Resource` 释放内存前必先获取 `LIVE_TEXTURES` 锁移除自身。
+                let r = unsafe { &*(at as *const Resource) };
+                if !r.host.has_host.load(std::sync::atomic::Ordering::Acquire) {
+                    to_remove.push(at);
+                    continue;
+                }
+                let used = r.host.used.load(Relaxed);
+                if used != 0
+                    && fills(&r.desc)
+                    && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                    && !crate::texture::host_wrote(at)
+                {
+                    by_age.push((used & 0xffff_ffff, at));
+                }
             }
-            pressure_scanned += 1;
-            last_at = at;
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if used != 0
-                && fills(&r.desc)
-                && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-                && !crate::texture::host_wrote(at)
-            {
-                by_age.push((used & 0xffff_ffff, at));
-            }
-        }
-        let next_from = if pressure_scanned < full_len {
-            last_at.saturating_add(1)
+            let next_from = next_sweep_cursor(full_len, pressure_scanned, last_at, broke_at);
+            PRESSURE_FROM.store(next_from, Relaxed);
+            by_age.sort_unstable();
         } else {
-            0
-        };
-        PRESSURE_FROM.store(next_from, Relaxed);
-        by_age.sort_unstable();
+            PRESSURE_FROM.store(0, Relaxed);
+        }
     }
     // Without one, while textures are kept for minutes, a part of them at
-    // each look, the next one at the next: a play has over 100,000
-    // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
+    // each look, the next one at the next (`VICTORY_TEXTURE_SWEEP=whole`: all each time).
     const PART: usize = 8192;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let part = if most != u64::MAX {
+    let unpressured = most == u64::MAX;
+    let part = if !unpressured {
         0
     } else if whole || idle_ms < 60_000 {
-        usize::MAX
+        full_len
     } else {
         PART
     };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0;
+    let from = if unpressured { FROM.load(Relaxed) } else { 0 };
+    let mut looked = 0usize;
+    let mut unpressured_last = None;
+    let mut unpressured_broke = None;
     let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
-    // 先收集待淘汰宿主纹理，待释放全局 `TEXTURES` 锁后再统一 `retire`，避免持锁同步 Drop 争抢 D3D12/池锁。
+    // 先收集待淘汰宿主纹理，待释放全局 `LIVE_TEXTURES` 锁后再统一 `retire`，避免持锁同步 Drop 争抢 D3D12/池锁。
     let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
+    for at in sweep_window(&live, from, part).chain(by_age.iter().map(|&(_, at)| at)) {
+        if bytes >= most || (!unpressured && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
             break;
         }
         if looked > 0 && (looked & 63) == 0 && lock_began.elapsed().as_micros() as u64 >= SWEEP_LOCK_BUDGET_US {
-            if part == PART {
-                FROM.store(at, Relaxed);
+            if unpressured {
+                unpressured_broke = Some(at);
             }
             break;
         }
         looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        if unpressured {
+            unpressured_last = Some(at);
         }
-        // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`Drop for Resource`).
+        // SAFETY: 资源在释放内存前必先在 `Drop for Resource` 中获取 `LIVE_TEXTURES` 锁移除自身，
+        // 本循环全程持有 `LIVE_TEXTURES` 锁，因此表内地址指向的 `Resource` 必存活。
         let r = unsafe { &*(at as *const Resource) };
+        if !r.host.has_host.load(std::sync::atomic::Ordering::Acquire) {
+            to_remove.push(at);
+            continue;
+        }
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
         if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
@@ -2883,14 +2999,15 @@ pub(crate) fn let_go_idle() {
         lock_checks += 1;
         let gone = {
             // 非阻塞 `try_lock`：若其他线程正持有 `r.host.made` 创建/访问该纹理，则必然处于活跃态不可淘汰，
-            // 直接跳过避免在全局 `TEXTURES` 锁内阻塞引发长尾尖峰。
+            // 直接跳过避免在全局 `LIVE_TEXTURES` 锁内阻塞引发长尾尖峰。
             let Ok(mut made) = r.host.made.try_lock() else {
                 continue;
             };
             if made.is_none() {
-                // Clear stale `used` timestamps on resources without a host copy
-                // so later sweeps do not re-sort and re-lock them.
+                // 清理惰性残留：清空过期 `used` 时间戳并登记从 `LIVE_TEXTURES` 顺手移除。
                 r.host.used.store(0, Relaxed);
+                r.host.has_host.store(false, std::sync::atomic::Ordering::Release);
+                to_remove.push(at);
                 None
             } else {
                 let idle = made.as_ref().is_some_and(|(host, _)| {
@@ -2909,6 +3026,8 @@ pub(crate) fn let_go_idle() {
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
                     r.host.used.store(0, Relaxed);
+                    r.host.has_host.store(false, std::sync::atomic::Ordering::Release);
+                    to_remove.push(at);
                     made.take()
                 } else {
                     None
@@ -2931,7 +3050,18 @@ pub(crate) fn let_go_idle() {
             to_retire.push(host);
         }
     }
-    drop(all);
+    if unpressured {
+        let next_from = next_sweep_cursor(full_len, looked, unpressured_last, unpressured_broke);
+        FROM.store(next_from, Relaxed);
+    }
+    for at in to_remove {
+        // SAFETY: `at` 仍位于 `live` 内且本线程全程持有 `LIVE_TEXTURES` 锁，`Drop for Resource` 尚未释放它。
+        let r = unsafe { &*(at as *const Resource) };
+        if !r.host.has_host.load(std::sync::atomic::Ordering::Acquire) {
+            live.remove(&at);
+        }
+    }
+    drop(live);
     for host in to_retire {
         crate::host::retire(host);
     }
@@ -3553,6 +3683,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            has_host: std::sync::atomic::AtomicBool::new(false),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -3591,13 +3722,17 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
-        // Out of the table of textures first: the sweep looks at the ones
-        // in it, under its lock.
+        // Out of the tables of textures first: the sweep and censuses look at
+        // the ones in them, each under its own lock (never held simultaneously).
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
             crate::texlate::gone(address);
+            self.host
+                .has_host
+                .store(false, std::sync::atomic::Ordering::Release);
             textures().remove(&address);
+            live_textures().remove(&address);
             if !fills(&self.desc) {
                 unregister_target(self.data() as u64, address);
             }
@@ -6388,5 +6523,408 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!(idle_ms, 5_000);
             assert_eq!(evict, raw - raw_exit);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_textures_skips_dead_shells_and_preserves_textures_registry() {
+        use std::sync::atomic::Ordering::{Acquire, Release as AtomicRelease};
+
+        let backing = Memory::zeroed(KIB_64, KIB_64).unwrap();
+        let addr = backing.address();
+        let desc = texture(64, 64, 28, 1);
+
+        let mut resources = Vec::with_capacity(128);
+        for _ in 0..128 {
+            let mut out = std::ptr::null();
+            let hr = create_at_address(
+                std::ptr::null(),
+                addr,
+                &desc,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            );
+            assert_eq!(hr, S_OK);
+            resources.push(out);
+        }
+
+        // 所有无 `HostTexture` 的死壳都在 `TEXTURES` 中，但绝不污染 `LIVE_TEXTURES`。
+        {
+            let all = textures();
+            for &r in &resources {
+                let at = r as usize;
+                assert!(all.contains(&at), "TEXTURES 必须保留既有登记语义");
+            }
+        }
+        {
+            let live = live_textures();
+            for &r in &resources {
+                let at = r as usize;
+                assert!(
+                    !live.contains(&at),
+                    "无 HostTexture 死壳不得进入 LIVE_TEXTURES"
+                );
+                assert!(!resource(r).host.has_host.load(Acquire));
+            }
+        }
+
+        // 仅为其中 8 个挂接活副本后，`LIVE_TEXTURES` 中只出现这 8 项，其余 120 个死壳完全被跳过。
+        for &r in &resources[..8] {
+            resource(r).host.has_host.store(true, AtomicRelease);
+            sync_live_texture(r as usize, resource(r));
+        }
+        {
+            let live = live_textures();
+            for &r in &resources[..8] {
+                assert!(live.contains(&(r as usize)));
+            }
+            for &r in &resources[8..] {
+                assert!(!live.contains(&(r as usize)));
+            }
+        }
+
+        // 全部 COM Release（触发 `Drop for Resource`）后，无论是否曾挂载活副本，均从两张表彻底移除。
+        let addrs: Vec<usize> = resources.iter().map(|&r| r as usize).collect();
+        for r in resources {
+            assert_eq!(slot::<Release>(r, 0x10)(r), 0);
+        }
+        {
+            let all = textures();
+            for &at in &addrs {
+                assert!(!all.contains(&at));
+            }
+        }
+        {
+            let live = live_textures();
+            for &at in &addrs {
+                assert!(!live.contains(&at), "Drop 必须在释放前移除 LIVE_TEXTURES 防止悬垂指针");
+            }
+        }
+        drop(backing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_textures_lifecycle_insert_replace_evict_and_out_of_order_sync() {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Release as AtomicRelease}};
+
+        // 1. 隔离集合验证插入 / 替换（want_level）/ 重建 / 驱逐 / 并发乱序 sync 的最终一致性。
+        let mut live = BTreeSet::new();
+        let has_host = AtomicBool::new(false);
+        let at = 0x1000_2000usize;
+
+        // 首次挂载 -> 插入。
+        has_host.store(true, AtomicRelease);
+        sync_live_texture_in(&mut live, at, &has_host);
+        assert!(live.contains(&at));
+
+        // 替换/驱逐（made = None）-> 移除。
+        has_host.store(false, AtomicRelease);
+        sync_live_texture_in(&mut live, at, &has_host);
+        assert!(!live.contains(&at));
+
+        // 竞态场景 A：`want_level` 先置 false 尚未 sync；`hosted` 紧接着置 true 并先完成 sync；
+        // 随后晚到的 `want_level` 再次执行 sync，由于 `has_host` 为 true，绝不能误删刚建好的活副本。
+        has_host.store(false, AtomicRelease);
+        has_host.store(true, AtomicRelease);
+        sync_live_texture_in(&mut live, at, &has_host);
+        assert!(live.contains(&at));
+        sync_live_texture_in(&mut live, at, &has_host);
+        assert!(live.contains(&at));
+
+        // 竞态场景 B：`hosted` 先置 true 尚未 sync；`want_level`/驱逐紧接着置 false 并先完成 sync；
+        // 随后晚到的 `hosted` 执行 sync，由于 `has_host` 为 false，不得把已释放副本插回集合。
+        has_host.store(true, AtomicRelease);
+        has_host.store(false, AtomicRelease);
+        sync_live_texture_in(&mut live, at, &has_host);
+        assert!(!live.contains(&at));
+        sync_live_texture_in(&mut live, at, &has_host);
+        assert!(!live.contains(&at));
+
+        // 2. 真实 `Resource` 对象验证：惰性残留（在 `LIVE_TEXTURES` 中但 `has_host == false`）
+        //    能被扫描安全清理，而活副本留存；最终 `Drop` 先于内存释放移除。
+        let backing = Memory::zeroed(KIB_64, KIB_64).unwrap();
+        let addr = backing.address();
+        let desc = texture(32, 32, 28, 1);
+        let make_tex = || -> This {
+            let mut out = std::ptr::null();
+            assert_eq!(
+                create_at_address(
+                    std::ptr::null(),
+                    addr,
+                    &desc,
+                    0,
+                    std::ptr::null(),
+                    &RESOURCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let stale_res = make_tex();
+        let alive_res = make_tex();
+        let stale_at = stale_res as usize;
+        let alive_at = alive_res as usize;
+
+        // 模拟 `stale_res` 刚置 `has_host = false` 尚未移除的惰性残留，以及 `alive_res` 正常存活。
+        resource(alive_res).host.has_host.store(true, AtomicRelease);
+        sync_live_texture(alive_at, resource(alive_res));
+        {
+            let mut global_live = live_textures();
+            global_live.insert(stale_at);
+            assert!(global_live.contains(&stale_at));
+            assert!(global_live.contains(&alive_at));
+            // 复刻 `let_go_idle` 的惰性残留顺手移除路径。
+            let mut to_remove = Vec::new();
+            for at in [stale_at, alive_at] {
+                // SAFETY: 持 `LIVE_TEXTURES` 锁期间两对象均存活。
+                let r = unsafe { &*(at as *const Resource) };
+                if !r.host.has_host.load(Acquire) {
+                    to_remove.push(at);
+                }
+            }
+            for at in to_remove {
+                // SAFETY: 同上。
+                let r = unsafe { &*(at as *const Resource) };
+                if !r.host.has_host.load(Acquire) {
+                    global_live.remove(&at);
+                }
+            }
+            assert!(!global_live.contains(&stale_at));
+            assert!(global_live.contains(&alive_at));
+        }
+
+        // `alive_res` 释放时由 `Drop for Resource` 主动移除。
+        assert_eq!(slot::<Release>(stale_res, 0x10)(stale_res), 0);
+        assert_eq!(slot::<Release>(alive_res, 0x10)(alive_res), 0);
+        assert!(!live_textures().contains(&alive_at));
+        assert!(!textures().contains(&alive_at));
+        assert!(!textures().contains(&stale_at));
+        drop(backing);
+
+        // 3. 若当前测试环境具备可用宿主 D3D12 设备，端到端实测真实 `hosted` -> `want_level` -> `hosted` -> `Drop`。
+        if crate::host::host().is_some() && held_only() {
+            let bc7_words = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+            // SAFETY: 56 字节与 `ResourceDesc` 布局一致。
+            let bc7_desc = unsafe { bc7_words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            let whole = placed_bytes(&bc7_words).unwrap();
+            let bc7_backing = Memory::zeroed(whole, KIB_64).unwrap();
+            let mut tex = std::ptr::null();
+            assert_eq!(
+                create_at_address(
+                    std::ptr::null(),
+                    bc7_backing.address(),
+                    &bc7_desc,
+                    0,
+                    std::ptr::null(),
+                    &RESOURCE_IIDS[0],
+                    &mut tex,
+                ),
+                S_OK
+            );
+            let tex_at = tex as usize;
+            resource(tex)
+                .host
+                .placed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            // 尚未创建宿主副本：在 `TEXTURES` 中但不在 `LIVE_TEXTURES` 中。
+            assert!(textures().contains(&tex_at));
+            assert!(!live_textures().contains(&tex_at));
+
+            // 首次按 mip 2 创建真实 `HostTexture` -> 自动进入 `LIVE_TEXTURES`。
+            want_level(tex, 2);
+            let copy1 = host_copy(tex).unwrap();
+            assert_eq!(copy1.base, 2);
+            assert!(resource(tex).host.has_host.load(Acquire));
+            assert!(live_textures().contains(&tex_at));
+            drop(copy1);
+
+            // `want_level(0)` 清空低分辨率副本等待重建 -> 自动移出 `LIVE_TEXTURES`。
+            want_level(tex, 0);
+            assert!(!resource(tex).host.has_host.load(Acquire));
+            assert!(!live_textures().contains(&tex_at));
+
+            // 再次 `host_copy` 重建全分辨率副本 -> 自动重新进入 `LIVE_TEXTURES`。
+            let copy2 = host_copy(tex).unwrap();
+            assert_eq!(copy2.base, 0);
+            assert!(resource(tex).host.has_host.load(Acquire));
+            assert!(live_textures().contains(&tex_at));
+            drop(copy2);
+
+            // `Drop for Resource` 释放 -> 同步从 `TEXTURES` 与 `LIVE_TEXTURES` 移除。
+            assert_eq!(slot::<Release>(tex, 0x10)(tex), 0);
+            assert!(!live_textures().contains(&tex_at));
+            assert!(!textures().contains(&tex_at));
+            drop(bc7_backing);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sweep_window_and_cursor_handle_wrap_around_shrink_budget_and_max_addr() {
+        use std::collections::BTreeSet;
+
+        // 1. 空表与单元素边界。
+        let empty = BTreeSet::new();
+        assert!(sweep_window(&empty, 0, 8).collect::<Vec<_>>().is_empty());
+        assert_eq!(next_sweep_cursor(0, 0, None, None), 0);
+
+        let single: BTreeSet<usize> = [0x1000].into_iter().collect();
+        for cursor in [0, 0x1000, 0x2000] {
+            let items: Vec<usize> = sweep_window(&single, cursor, 8).collect();
+            assert_eq!(items, vec![0x1000]);
+            assert_eq!(next_sweep_cursor(single.len(), items.len(), items.last().copied(), None), 0);
+        }
+
+        // 2. 多轮固定窗口环形推进与尾部回绕（绝不重复、绝不漏扫）。
+        let set: BTreeSet<usize> = [10, 20, 30, 40, 50].into_iter().collect();
+        let mut cursor = 0usize;
+        let p1: Vec<usize> = sweep_window(&set, cursor, 2).collect();
+        assert_eq!(p1, vec![10, 20]);
+        cursor = next_sweep_cursor(set.len(), p1.len(), p1.last().copied(), None);
+        assert_eq!(cursor, 21);
+
+        let p2: Vec<usize> = sweep_window(&set, cursor, 2).collect();
+        assert_eq!(p2, vec![30, 40]);
+        cursor = next_sweep_cursor(set.len(), p2.len(), p2.last().copied(), None);
+        assert_eq!(cursor, 41);
+
+        let p3: Vec<usize> = sweep_window(&set, cursor, 2).collect();
+        assert_eq!(p3, vec![50, 10]);
+        cursor = next_sweep_cursor(set.len(), p3.len(), p3.last().copied(), None);
+        assert_eq!(cursor, 11);
+
+        let p4: Vec<usize> = sweep_window(&set, cursor, 2).collect();
+        assert_eq!(p4, vec![20, 30]);
+        cursor = next_sweep_cursor(set.len(), p4.len(), p4.last().copied(), None);
+        assert_eq!(cursor, 31);
+
+        // 3. 尾部收缩导致游标大于当前最大地址：立刻回绕到表头，不会卡死在尾部。
+        let shrunk: BTreeSet<usize> = [10, 20, 30].into_iter().collect();
+        let p_shrunk: Vec<usize> = sweep_window(&shrunk, 999, 2).collect();
+        assert_eq!(p_shrunk, vec![10, 20]);
+        assert_eq!(next_sweep_cursor(shrunk.len(), p_shrunk.len(), p_shrunk.last().copied(), None), 21);
+
+        // 4. 4 ms 预算提前中断：游标精准停在未处理的 `broke_at`，下轮不跳过该项。
+        let resume = next_sweep_cursor(set.len(), 1, Some(20), Some(30));
+        assert_eq!(resume, 30);
+        assert_eq!(sweep_window(&set, resume, 2).collect::<Vec<_>>(), vec![30, 40]);
+
+        // 5. `usize::MAX` 地址边界：`wrapping_add(1)` 回绕至 `0`，避免下轮死循环重复命中 `usize::MAX`。
+        let edge: BTreeSet<usize> = [10, usize::MAX].into_iter().collect();
+        let e1: Vec<usize> = sweep_window(&edge, 20, 1).collect();
+        assert_eq!(e1, vec![usize::MAX]);
+        let next_after_max = next_sweep_cursor(edge.len(), e1.len(), e1.last().copied(), None);
+        assert_eq!(next_after_max, 0);
+        assert_eq!(sweep_window(&edge, next_after_max, 1).collect::<Vec<_>>(), vec![10]);
+
+        // 6. `limit > set.len()` 时不产生重复元素，且扫满整表后游标归零。
+        let full: Vec<usize> = sweep_window(&set, 35, 100).collect();
+        assert_eq!(full, vec![40, 50, 10, 20, 30]);
+        assert_eq!(next_sweep_cursor(set.len(), full.len(), full.last().copied(), None), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_textures_concurrent_stress_sync_drop_and_sweep() {
+        use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Release as AtomicRelease}};
+
+        let backing = Memory::zeroed(KIB_64, KIB_64).unwrap();
+        let addr = backing.address();
+        let desc = texture(64, 64, 28, 1);
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            let done_ref = &done;
+            // 2 个并发扫表线程：交替使用 `try_lock` 与 `lock` 持 `LIVE_TEXTURES` 解引用验证无悬垂、无死锁。
+            for use_try in [true, false] {
+                s.spawn(move || {
+                    let mut cursor = 0usize;
+                    let mut rounds = 0u32;
+                    while !done_ref.load(Acquire) || rounds < 50 {
+                        let guard = if use_try {
+                            match LIVE_TEXTURES.try_lock() {
+                                Ok(g) => g,
+                                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                                Err(std::sync::TryLockError::WouldBlock) => {
+                                    std::thread::yield_now();
+                                    continue;
+                                }
+                            }
+                        } else {
+                            live_textures()
+                        };
+                        let full_len = guard.len();
+                        let mut scanned = 0usize;
+                        let mut last_at = None;
+                        for at in sweep_window(&guard, cursor, 64) {
+                            scanned += 1;
+                            last_at = Some(at);
+                            // SAFETY: 持 `LIVE_TEXTURES` 锁期间资源绝不会被 `Drop for Resource` 释放。
+                            let r = unsafe { &*(at as *const Resource) };
+                            assert_ne!(r.desc.dimension, BUFFER);
+                            let _ = r.host.has_host.load(Acquire);
+                            if let Ok(made) = r.host.made.try_lock() {
+                                let _ = made.is_some();
+                            }
+                        }
+                        cursor = next_sweep_cursor(full_len, scanned, last_at, None);
+                        drop(guard);
+                        rounds += 1;
+                    }
+                });
+            }
+
+            // 2 个并发写线程：高频创建纹理、交替挂载/清空 `has_host` + `sync_live_texture` 并 `Drop`。
+            let writers: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        for i in 0..250u32 {
+                            let mut out = std::ptr::null();
+                            assert_eq!(
+                                create_at_address(
+                                    std::ptr::null(),
+                                    addr,
+                                    &desc,
+                                    0,
+                                    std::ptr::null(),
+                                    &RESOURCE_IIDS[0],
+                                    &mut out,
+                                ),
+                                S_OK
+                            );
+                            let at = out as usize;
+                            // 交替制造活副本与替换/释放路径，并在 `Release` 前结束对 `Resource` 的借用。
+                            {
+                                let r = resource(out);
+                                r.host.has_host.store(true, AtomicRelease);
+                                sync_live_texture(at, r);
+                                if i.is_multiple_of(2) {
+                                    r.host.has_host.store(false, AtomicRelease);
+                                    sync_live_texture(at, r);
+                                    if i.is_multiple_of(4) {
+                                        r.host.has_host.store(true, AtomicRelease);
+                                        sync_live_texture(at, r);
+                                    }
+                                }
+                            }
+                            // 在部分轮次保持 `has_host == true` 直接 Drop，覆盖带活副本销毁路径。
+                            assert_eq!(slot::<Release>(out, 0x10)(out), 0);
+                            assert!(!live_textures().contains(&at));
+                        }
+                    })
+                })
+                .collect();
+
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            done.store(true, AtomicRelease);
+        });
+        drop(backing);
     }
 }

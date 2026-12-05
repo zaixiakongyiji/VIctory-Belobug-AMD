@@ -5927,10 +5927,16 @@ mod land_tests {
     }
 }
 
-struct Entry {
+struct BufferEntry<T> {
     end: u64,
-    shadow: Option<Arc<Shadow>>,
+    shadow: Option<T>,
 }
+
+type Entry = BufferEntry<Arc<Shadow>>;
+
+/// `in_place_let_go` 的单调代计数：防止 `lookup` 在锁外打开的 in-place 映射
+/// 与并发内存释放竞态后被写回 `BUFFERS`。
+static IN_PLACE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Title buffers by (start address, resource), with their copy once made.
 ///
@@ -6049,6 +6055,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
+        IN_PLACE_EPOCH.fetch_add(1, Ordering::SeqCst);
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
@@ -6110,137 +6117,229 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+enum LookupStep<T> {
+    /// 已命中或通过双检插入成功提交最终项。
+    Ready(T),
+    /// 映射中不存在覆盖 `[address, end)` 的已注册缓冲，回退至 `loose`。
+    NotInBuffers,
+    /// 锁外分配失败且无并发已建成项可复用。
+    MakeFailed,
+}
+
+/// 在 `table` 中查找覆盖 `[address, end)` 的缓冲项；若尚未创建副本，则释放读锁后
+/// 在锁外执行 `make(start, len)` 分配，再加写锁做 double-check 提交：
+/// - 已被其他线程抢先写入时沿用已有项，并在释放写锁后再释放本地临时分配；
+/// - 期间条目被移除、`end` 变化，或 `is_placed` 为真且 `in_place_epoch` 已推进时，
+///   放弃临时分配并在释放写锁后重试（最多 3 轮）。
+#[allow(clippy::too_many_arguments)]
+fn lookup_or_make_buffer<'a, T, R, W, M, P, C, F>(
+    table: &'a std::sync::RwLock<BTreeMap<(u64, usize), BufferEntry<T>>>,
+    address: u64,
+    end: u64,
+    read_lock: R,
+    write_lock: W,
+    in_place_epoch: &AtomicU64,
+    mut make: M,
+    mut is_placed: P,
+    mut on_commit: C,
+    mut on_hit: F,
+) -> LookupStep<T>
+where
+    T: Clone,
+    R: Fn(
+        &'a std::sync::RwLock<BTreeMap<(u64, usize), BufferEntry<T>>>,
+    ) -> std::sync::RwLockReadGuard<'a, BTreeMap<(u64, usize), BufferEntry<T>>>,
+    W: Fn(
+        &'a std::sync::RwLock<BTreeMap<(u64, usize), BufferEntry<T>>>,
+    ) -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), BufferEntry<T>>>,
+    M: FnMut(u64, u64) -> Option<T>,
+    P: FnMut(&T) -> bool,
+    C: FnMut(&T),
+    F: FnMut(&T),
+{
+    for _ in 0..3 {
+        let (key, entry_end) = {
+            let map = read_lock(table);
+            match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+                // 绝大多数调用直接命中读锁快径。
+                Some((_, BufferEntry { shadow: Some(shadow), .. })) => {
+                    on_hit(shadow);
+                    return LookupStep::Ready(shadow.clone());
+                }
+                Some((&key, entry)) => (key, entry.end),
+                None => return LookupStep::NotInBuffers,
+            }
+        };
+        // 读锁已释放：在锁外分配 host/card/in-place 缓冲，避免持 `BUFFERS.write()` 阻塞所有线程。
+        let epoch_before = in_place_epoch.load(Ordering::Acquire);
+        let buf_len = entry_end - key.0;
+        let Some(made) = make(key.0, buf_len) else {
+            // 若因临近上限分配失败，补读一次以复用可能已被并发线程建成的副本。
+            let map = read_lock(table);
+            if let Some(entry) = map.get(&key)
+                && entry.end == entry_end
+                && let Some(theirs) = &entry.shadow
+            {
+                on_hit(theirs);
+                return LookupStep::Ready(theirs.clone());
+            }
+            return LookupStep::MakeFailed;
+        };
+        let placed = is_placed(&made);
+        let mut made = Some(made);
+        let outcome = {
+            let mut map = write_lock(table);
+            match map.get_mut(&key) {
+                Some(entry) if entry.end == entry_end => {
+                    if let Some(theirs) = &entry.shadow {
+                        // 其他线程已抢先提交：保留已有项（维持 `card_owned`/`PICKED_WRITES` 状态一致）。
+                        on_hit(theirs);
+                        Some(theirs.clone())
+                    } else if placed && in_place_epoch.load(Ordering::Acquire) != epoch_before {
+                        // 期间发生过 `in_place_let_go`：放弃本次 in-place 映射并在锁外释放后重试。
+                        None
+                    } else {
+                        let chosen = made.take().expect("newly created buffer shadow");
+                        on_commit(&chosen);
+                        entry.shadow = Some(chosen.clone());
+                        on_hit(&chosen);
+                        Some(chosen)
+                    }
+                }
+                // 条目已被 `unregister` 或以不同长度重建：放弃本次临时分配并在锁外释放后重试。
+                _ => None,
+            }
+        };
+        // 写锁已释放：未胜出或作废的临时副本在锁外释放（`Drop` 自动归还配额并释放 COM 资源）。
+        drop(made);
+        if let Some(shadow) = outcome {
+            return LookupStep::Ready(shadow);
+        }
+    }
+    LookupStep::NotInBuffers
+}
+
+/// 在不持有 `BUFFERS` 锁的前提下，为标题缓冲 `[start, start + len)` 分配 host/card/in-place 副本。
+/// 注意：不在此处调用 `register_carded`，改由双检胜出提交前统一登记，避免并发落败的临时副本污染 `CARDED`。
+fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    // Rounded up so that views ending in the buffer's last 256 bytes fit.
+    // Shaders write some buffers (unordered access), so not upload memory.
+    let size = len.next_multiple_of(1 << 16);
+    // In place, if asked for and the memory can be opened
+    // (`crate::inplace::place_for`): the buffer is the title's own
+    // memory. Not the big ones `cards` puts in the card's memory: those
+    // are read too often to stay in the PC's.
+    let big = cards() && (size >= card_limits().0 || card_all());
+    // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
+    // title's 32-bit graphics heap in place, big or not.
+    if let Some(placed) = crate::port::place_for(start, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, start, len, false)));
+    }
+    if !big && let Some(placed) = crate::inplace::place_for(start, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, start, len, false)));
+    }
+    // Try placing big title buffers directly into local VRAM first when
+    // `VICTORY_SEND_OWN` allows plain host-heap CPU backing: avoids
+    // allocating a duplicate WDDM `NON_LOCAL` shared buffer and eliminates
+    // 64 KiB padding on thousands of small card buffers.
+    let (buffer, data, card) = if card_cpu_heap_ok()
+        && let Some(on_card) = card_for(size)
+    {
+        crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len,
+            "a buffer's host copy is in the card's memory"
+        );
+        let alloc_len = (len as usize).max(64).next_multiple_of(64);
+        let mut cpu = vec![0u8; alloc_len].into_boxed_slice();
+        let data = cpu.as_mut_ptr();
+        let card = Card {
+            cpu: CardCpu::Cpu(cpu),
+            before: Mutex::default(),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            size,
+        };
+        (on_card, data, Some(card))
+    } else {
+        let (buffer, data) = host()?.shared_buffer(size)?;
+        crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+        // A big one, with `cards`: shaders get a buffer in the card's own
+        // memory, and the one just made is the CPU's side.
+        match card_for(size) {
+            Some(on_card) => {
+                crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    "a buffer's host copy is in the card's memory"
+                );
+                let card = Card {
+                    cpu: CardCpu::Gpu(buffer),
+                    before: Mutex::default(),
+                    dirty: Mutex::default(),
+                    sent: Mutex::default(),
+                    touched: Default::default(),
+                    size,
+                };
+                (on_card, data, Some(card))
+            }
+            None => (buffer, data, None),
+        }
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if len >= 16 << 20 {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len,
+            "large buffer copied to the host"
+        );
+    } else {
+        tracing::debug!(
+            start = format_args!("{start:#x}"),
+            len,
+            "buffer copied to the host"
+        );
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.card = card;
+    Some(Arc::new(shadow))
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
-    {
-        let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
-            // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
-                if quick {
-                    // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
-                }
-                return Some(shadow.clone());
+    match lookup_or_make_buffer(
+        &BUFFERS,
+        address,
+        end,
+        |_| buffers_read(),
+        |_| buffers(),
+        &IN_PLACE_EPOCH,
+        make_buffer_shadow,
+        |shadow| shadow.place.is_some(),
+        |shadow| {
+            if shadow.card.is_some() {
+                register_carded(shadow);
             }
-            Some(_) => {}
-            None => {
-                drop(map);
-                return loose(address, end, len <= 1, any);
+        },
+        |shadow| {
+            if quick {
+                // 持有 `BUFFERS` 读锁或写锁期间不会有其他写者修改该表，`BUFFERS_CHANGED` 保持稳定。
+                remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
             }
-        }
+        },
+    ) {
+        LookupStep::Ready(shadow) => Some(shadow),
+        LookupStep::NotInBuffers => loose(address, end, len <= 1, any),
+        LookupStep::MakeFailed => None,
     }
-    let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
-        drop(map);
-        return loose(address, end, len <= 1, any);
-    };
-    let entry = map.get_mut(&key)?;
-    if entry.shadow.is_none() {
-        let len = entry.end - key.0;
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        // Try placing big title buffers directly into local VRAM first when
-        // `VICTORY_SEND_OWN` allows plain host-heap CPU backing: avoids
-        // allocating a duplicate WDDM `NON_LOCAL` shared buffer and eliminates
-        // 64 KiB padding on thousands of small card buffers.
-        let (buffer, data, card) = if card_cpu_heap_ok()
-            && let Some(on_card) = card_for(size)
-        {
-            crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "a buffer's host copy is in the card's memory"
-            );
-            let alloc_len = (len as usize).max(64).next_multiple_of(64);
-            let mut cpu = vec![0u8; alloc_len].into_boxed_slice();
-            let data = cpu.as_mut_ptr();
-            let card = Card {
-                cpu: CardCpu::Cpu(cpu),
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                size,
-            };
-            (on_card, data, Some(card))
-        } else {
-            let (buffer, data) = host()?.shared_buffer(size)?;
-            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-            // A big one, with `cards`: shaders get a buffer in the card's own
-            // memory, and the one just made is the CPU's side.
-            match card_for(size) {
-                Some(on_card) => {
-                    crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                    tracing::info!(
-                        start = format_args!("{:#x}", key.0),
-                        len,
-                        "a buffer's host copy is in the card's memory"
-                    );
-                    let card = Card {
-                        cpu: CardCpu::Gpu(buffer),
-                        before: Mutex::default(),
-                        dirty: Mutex::default(),
-                        sent: Mutex::default(),
-                        touched: Default::default(),
-                        size,
-                    };
-                    (on_card, data, Some(card))
-                }
-                None => (buffer, data, None),
-            }
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
-        }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            register_carded(&shadow);
-        }
-        entry.shadow = Some(shadow);
-    }
-    entry.shadow.clone()
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -6984,6 +7083,401 @@ mod window_tests {
 
         assert_eq!(completed.load(Ordering::Relaxed), 64 * 8);
         assert_eq!(*shared_lock.lock().unwrap(), 64 * 8);
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, RwLock};
+
+    use super::{BufferEntry, LookupStep, lookup_or_make_buffer};
+
+    /// 模拟 `Shadow` 生命周期与配额统计的测试替身，并在 `Drop` 时校验锁外释放语义。
+    struct MockShadow {
+        id: u64,
+        len: u64,
+        quota: Arc<AtomicU64>,
+        dropped_unlocked: Arc<AtomicBool>,
+        check_unlocked_on_drop: bool,
+        table: Arc<RwLock<BTreeMap<(u64, usize), BufferEntry<Arc<MockShadow>>>>>,
+    }
+
+    impl MockShadow {
+        fn new(
+            id: u64,
+            len: u64,
+            quota: &Arc<AtomicU64>,
+            dropped_unlocked: &Arc<AtomicBool>,
+            check_unlocked_on_drop: bool,
+            table: &Arc<RwLock<BTreeMap<(u64, usize), BufferEntry<Arc<MockShadow>>>>>,
+        ) -> Arc<Self> {
+            quota.fetch_add(len, Ordering::SeqCst);
+            Arc::new(Self {
+                id,
+                len,
+                quota: quota.clone(),
+                dropped_unlocked: dropped_unlocked.clone(),
+                check_unlocked_on_drop,
+                table: table.clone(),
+            })
+        }
+    }
+
+    impl Drop for MockShadow {
+        fn drop(&mut self) {
+            if self.check_unlocked_on_drop {
+                let unlocked = self.table.try_write().is_ok();
+                self.dropped_unlocked.store(unlocked, Ordering::SeqCst);
+            }
+            self.quota.fetch_sub(self.len, Ordering::SeqCst);
+        }
+    }
+
+    /// 并发查找同一未分配缓冲时：
+    /// 1) 锁外分配期间不阻塞并发读锁及其他线程；
+    /// 2) 双检插入保留先胜出项（不覆写既有项），`on_commit` 仅触发一次；
+    /// 3) 落败线程的临时分配在写锁释放后丢弃，配额精确回退无泄漏。
+    #[test]
+    fn lookup_releases_lock_during_make_and_double_checks_winner() {
+        let table: Arc<RwLock<BTreeMap<(u64, usize), BufferEntry<Arc<MockShadow>>>>> =
+            Arc::new(RwLock::new(BTreeMap::new()));
+        let quota = Arc::new(AtomicU64::new(0));
+        let dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let epoch = Arc::new(AtomicU64::new(0));
+
+        let key_a = (0x1000_0000u64, 1usize);
+        let key_b = (0x2000_0000u64, 2usize);
+        let len_a = 0x4_0000u64;
+        let existing_b = MockShadow::new(99, 0x1_0000, &quota, &dropped_unlocked, false, &table);
+        {
+            let mut map = table.write().unwrap();
+            map.insert(key_a, BufferEntry { end: key_a.0 + len_a, shadow: None });
+            map.insert(
+                key_b,
+                BufferEntry {
+                    end: key_b.0 + 0x1_0000,
+                    shadow: Some(existing_b.clone()),
+                },
+            );
+        }
+
+        // 屏障 1：确保两个分配线程与一个并发读线程同时停在 `make` 阶段，验证不持写锁。
+        let in_make = Arc::new(Barrier::new(3));
+        // 屏障 2：让线程 1 先完成写锁提交，再放行线程 2 进入双检并落败释放。
+        let winner_done = Arc::new(Barrier::new(2));
+        let commits = Arc::new(AtomicUsize::new(0));
+
+        let (res1, res2, read_b_ok) = std::thread::scope(|s| {
+            let t1 = {
+                let table = table.clone();
+                let quota = quota.clone();
+                let dropped_unlocked = dropped_unlocked.clone();
+                let epoch = epoch.clone();
+                let in_make = in_make.clone();
+                let winner_done = winner_done.clone();
+                let commits = commits.clone();
+                s.spawn(move || {
+                    let step = lookup_or_make_buffer(
+                        &table,
+                        key_a.0 + 0x100,
+                        key_a.0 + 0x200,
+                        |t| t.read().unwrap(),
+                        |t| t.write().unwrap(),
+                        &epoch,
+                        |start, len| {
+                            assert_eq!((start, len), (key_a.0, len_a));
+                            in_make.wait();
+                            Some(MockShadow::new(1, len, &quota, &dropped_unlocked, false, &table))
+                        },
+                        |_| false,
+                        |_| {
+                            commits.fetch_add(1, Ordering::SeqCst);
+                        },
+                        |_| {},
+                    );
+                    winner_done.wait();
+                    step
+                })
+            };
+
+            let t2 = {
+                let table = table.clone();
+                let quota = quota.clone();
+                let dropped_unlocked = dropped_unlocked.clone();
+                let epoch = epoch.clone();
+                let in_make = in_make.clone();
+                let winner_done = winner_done.clone();
+                let commits = commits.clone();
+                s.spawn(move || {
+                    lookup_or_make_buffer(
+                        &table,
+                        key_a.0 + 0x400,
+                        key_a.0 + 0x800,
+                        |t| t.read().unwrap(),
+                        |t| t.write().unwrap(),
+                        &epoch,
+                        |start, len| {
+                            assert_eq!((start, len), (key_a.0, len_a));
+                            in_make.wait();
+                            let temp = MockShadow::new(2, len, &quota, &dropped_unlocked, true, &table);
+                            // 等待线程 1 提交完毕并释放写锁后再进入双检，确保落败路径可确定触发。
+                            winner_done.wait();
+                            Some(temp)
+                        },
+                        |_| false,
+                        |_| {
+                            commits.fetch_add(1, Ordering::SeqCst);
+                        },
+                        |_| {},
+                    )
+                })
+            };
+
+            let reader = {
+                let table = table.clone();
+                let epoch = epoch.clone();
+                let in_make = in_make.clone();
+                s.spawn(move || {
+                    // 两个分配线程均已进入 `make` 阶段，读线程应无阻塞命中 key_b。
+                    let step = lookup_or_make_buffer(
+                        &table,
+                        key_b.0,
+                        key_b.0 + 0x100,
+                        |t| t.read().unwrap(),
+                        |t| t.write().unwrap(),
+                        &epoch,
+                        |_, _| unreachable!("already populated"),
+                        |_| false,
+                        |_| unreachable!("already populated"),
+                        |_| {},
+                    );
+                    in_make.wait();
+                    matches!(step, LookupStep::Ready(ref s) if s.id == 99)
+                })
+            };
+
+            (t1.join().unwrap(), t2.join().unwrap(), reader.join().unwrap())
+        });
+
+        assert!(read_b_ok);
+        let LookupStep::Ready(s1) = res1 else {
+            panic!("thread 1 expected Ready");
+        };
+        let LookupStep::Ready(s2) = res2 else {
+            panic!("thread 2 expected Ready");
+        };
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(s1.id, 1);
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+        assert!(dropped_unlocked.load(Ordering::SeqCst), "落败临时副本必须在释放写锁后丢弃");
+        // 仅剩 existing_b 与胜出副本 s1 计入配额。
+        assert_eq!(quota.load(Ordering::SeqCst), 0x1_0000 + len_a);
+        drop((s1, s2, existing_b));
+        table.write().unwrap().clear();
+        assert_eq!(quota.load(Ordering::SeqCst), 0);
+    }
+
+    /// 锁外分配期间若条目被 `unregister` 或以新长度重建（ABA），不得写回旧副本且配额完整归还。
+    #[test]
+    fn lookup_discards_temp_when_unregistered_or_resized_during_make() {
+        let table: Arc<RwLock<BTreeMap<(u64, usize), BufferEntry<Arc<MockShadow>>>>> =
+            Arc::new(RwLock::new(BTreeMap::new()));
+        let quota = Arc::new(AtomicU64::new(0));
+        let dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let epoch = AtomicU64::new(0);
+
+        // 场景 A：分配期间条目被 unregister。
+        let key_a = (0x3000_0000u64, 10usize);
+        table
+            .write()
+            .unwrap()
+            .insert(key_a, BufferEntry { end: key_a.0 + 0x1_0000, shadow: None });
+        let commits = AtomicUsize::new(0);
+        let step_a = lookup_or_make_buffer(
+            &table,
+            key_a.0,
+            key_a.0 + 0x100,
+            |t| t.read().unwrap(),
+            |t| t.write().unwrap(),
+            &epoch,
+            |_, len| {
+                // 锁已释放，可直接移除该条目模拟并发 unregister。
+                table.write().unwrap().remove(&key_a);
+                Some(MockShadow::new(10, len, &quota, &dropped_unlocked, true, &table))
+            },
+            |_| false,
+            |_| {
+                commits.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| {},
+        );
+        assert!(matches!(step_a, LookupStep::NotInBuffers));
+        assert_eq!(commits.load(Ordering::SeqCst), 0);
+        assert_eq!(quota.load(Ordering::SeqCst), 0);
+        assert!(dropped_unlocked.load(Ordering::SeqCst));
+
+        // 场景 B：分配期间同 key 被不同长度重建（ABA）。
+        let key_b = (0x4000_0000u64, 20usize);
+        table
+            .write()
+            .unwrap()
+            .insert(key_b, BufferEntry { end: key_b.0 + 0x1_0000, shadow: None });
+        let round = AtomicUsize::new(0);
+        dropped_unlocked.store(false, Ordering::SeqCst);
+        let step_b = lookup_or_make_buffer(
+            &table,
+            key_b.0,
+            key_b.0 + 0x100,
+            |t| t.read().unwrap(),
+            |t| t.write().unwrap(),
+            &epoch,
+            |_, len| {
+                let r = round.fetch_add(1, Ordering::SeqCst);
+                if r == 0 {
+                    assert_eq!(len, 0x1_0000);
+                    table
+                        .write()
+                        .unwrap()
+                        .insert(key_b, BufferEntry { end: key_b.0 + 0x2_0000, shadow: None });
+                    Some(MockShadow::new(21, len, &quota, &dropped_unlocked, true, &table))
+                } else {
+                    assert_eq!(len, 0x2_0000);
+                    Some(MockShadow::new(22, len, &quota, &dropped_unlocked, false, &table))
+                }
+            },
+            |_| false,
+            |_| {
+                commits.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| {},
+        );
+        let LookupStep::Ready(got) = step_b else {
+            panic!("ABA resize expected Ready on retry");
+        };
+        assert_eq!(got.id, 22);
+        assert_eq!(got.len, 0x2_0000);
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+        assert_eq!(quota.load(Ordering::SeqCst), 0x2_0000);
+        assert!(dropped_unlocked.load(Ordering::SeqCst));
+        drop(got);
+        table.write().unwrap().clear();
+        assert_eq!(quota.load(Ordering::SeqCst), 0);
+    }
+
+    /// `in_place` 映射在锁外创建期间若发生 `in_place_let_go`（epoch 推进），必须放弃并重试。
+    #[test]
+    fn lookup_retries_placed_shadow_when_in_place_epoch_advances() {
+        let table: Arc<RwLock<BTreeMap<(u64, usize), BufferEntry<Arc<MockShadow>>>>> =
+            Arc::new(RwLock::new(BTreeMap::new()));
+        let quota = Arc::new(AtomicU64::new(0));
+        let dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let epoch = AtomicU64::new(5);
+        let key = (0x5000_0000u64, 30usize);
+        table
+            .write()
+            .unwrap()
+            .insert(key, BufferEntry { end: key.0 + 0x1_0000, shadow: None });
+
+        let round = AtomicUsize::new(0);
+        let commits = AtomicUsize::new(0);
+        let step = lookup_or_make_buffer(
+            &table,
+            key.0,
+            key.0 + 0x100,
+            |t| t.read().unwrap(),
+            |t| t.write().unwrap(),
+            &epoch,
+            |_, len| {
+                let r = round.fetch_add(1, Ordering::SeqCst);
+                if r == 0 {
+                    // 模拟并发 `in_place_let_go` 推进代计数。
+                    epoch.fetch_add(1, Ordering::SeqCst);
+                    Some(MockShadow::new(1, len, &quota, &dropped_unlocked, true, &table))
+                } else {
+                    Some(MockShadow::new(2, len, &quota, &dropped_unlocked, false, &table))
+                }
+            },
+            |_| true,
+            |_| {
+                commits.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| {},
+        );
+        let LookupStep::Ready(got) = step else {
+            panic!("expected Ready after epoch retry");
+        };
+        assert_eq!(got.id, 2);
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+        assert_eq!(quota.load(Ordering::SeqCst), 0x1_0000);
+        assert!(dropped_unlocked.load(Ordering::SeqCst));
+        drop(got);
+        table.write().unwrap().clear();
+        assert_eq!(quota.load(Ordering::SeqCst), 0);
+    }
+
+    /// 锁外分配返回 `None` 时：若并发线程已抢先建成则复用，否则返回 `MakeFailed`。
+    #[test]
+    fn lookup_recovers_concurrent_winner_when_make_returns_none() {
+        let table: Arc<RwLock<BTreeMap<(u64, usize), BufferEntry<Arc<MockShadow>>>>> =
+            Arc::new(RwLock::new(BTreeMap::new()));
+        let quota = Arc::new(AtomicU64::new(0));
+        let dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let epoch = AtomicU64::new(0);
+
+        let key_a = (0x6000_0000u64, 40usize);
+        table
+            .write()
+            .unwrap()
+            .insert(key_a, BufferEntry { end: key_a.0 + 0x1_0000, shadow: None });
+        let winner = MockShadow::new(40, 0x1_0000, &quota, &dropped_unlocked, false, &table);
+        let hits = AtomicUsize::new(0);
+        let step_a = lookup_or_make_buffer(
+            &table,
+            key_a.0,
+            key_a.0 + 0x100,
+            |t| t.read().unwrap(),
+            |t| t.write().unwrap(),
+            &epoch,
+            |_, _| {
+                table.write().unwrap().get_mut(&key_a).unwrap().shadow = Some(winner.clone());
+                None
+            },
+            |_| false,
+            |_| unreachable!("make failed must not commit"),
+            |_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let LookupStep::Ready(got) = step_a else {
+            panic!("expected Ready from concurrent winner");
+        };
+        assert!(Arc::ptr_eq(&got, &winner));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let key_b = (0x7000_0000u64, 41usize);
+        table
+            .write()
+            .unwrap()
+            .insert(key_b, BufferEntry { end: key_b.0 + 0x1_0000, shadow: None });
+        let step_b = lookup_or_make_buffer(
+            &table,
+            key_b.0,
+            key_b.0 + 0x100,
+            |t| t.read().unwrap(),
+            |t| t.write().unwrap(),
+            &epoch,
+            |_, _| None,
+            |_| false,
+            |_| unreachable!("make failed must not commit"),
+            |_| unreachable!("no winner to hit"),
+        );
+        assert!(matches!(step_b, LookupStep::MakeFailed));
+
+        drop((got, winner));
+        table.write().unwrap().clear();
+        assert_eq!(quota.load(Ordering::SeqCst), 0);
     }
 }
 

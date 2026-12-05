@@ -1851,6 +1851,55 @@ impl CleanTexturePassTracker {
     }
 }
 
+/// 非烘焙态同步 `heap_textures` 默认单轮时间预算（毫秒），避免在 `VICTORY_THIN` 线程制造数百毫秒卡顿。
+const DEFAULT_TEXTURE_STAGE_MS: u64 = 24;
+/// 烘焙态（`baking == true`）默认单轮时间预算（毫秒），维持加载与建世阶段的高吞吐。
+const BAKE_TEXTURE_STAGE_MS: u64 = 250;
+/// 触发 `catchup` 吞吐放大的到期槽位阈值。
+const TEXTURE_CATCHUP_THRESHOLD: usize = 1024;
+
+/// `heap_textures` 单轮时间与字节预算的计算输入。
+#[derive(Clone, Copy, Debug)]
+struct HeapTextureBudgetInput {
+    per_frame_bytes: u64,
+    explicit_span_ms: Option<u64>,
+    catchup: bool,
+    on_time: usize,
+    baking: bool,
+    pass_budget: Option<(u64, u64, bool)>,
+    spent_bytes: u64,
+}
+
+/// 计算单轮 `heap_textures` 的 `(时间上限, 字节上限)`：
+/// - 若存在 `early_textures` 传入的 `pass_budget`（含烘焙 1500 ms / 2 GiB 与首绘 12 ms / 64 MiB），直接采用；
+/// - `baking == true` 保留既有 250 ms 默认上限及 `catchup` 3× 时间/字节放大，绝不拖慢进图加载；
+/// - 非烘焙态默认收敛至 `DEFAULT_TEXTURE_STAGE_MS`（24 ms），若用户显式设置 `VICTORY_TEXTURE_STAGE_MS` 则尊重其值，
+///   且 `catchup && on_time >= 1024` 仅放大字节上限 `per_frame_bytes * 3`，不再将时间上限暴乘至 750 ms。
+fn heap_texture_pass_budget(input: HeapTextureBudgetInput) -> (std::time::Duration, u64) {
+    if let Some((ms, bytes, _)) = input.pass_budget {
+        return (
+            std::time::Duration::from_millis(ms),
+            input.spent_bytes.saturating_add(bytes),
+        );
+    }
+    let base_ms = input.explicit_span_ms.unwrap_or(if input.baking {
+        BAKE_TEXTURE_STAGE_MS
+    } else {
+        DEFAULT_TEXTURE_STAGE_MS
+    });
+    let (bytes, span_ms) = if input.catchup && input.on_time >= TEXTURE_CATCHUP_THRESHOLD {
+        let span_ms = if input.baking {
+            base_ms.saturating_mul(3)
+        } else {
+            base_ms
+        };
+        (input.per_frame_bytes.saturating_mul(3), span_ms)
+    } else {
+        (input.per_frame_bytes, base_ms)
+    };
+    (std::time::Duration::from_millis(span_ms), bytes)
+}
+
 /// 同帧同堆 `heap_textures` 干净排空记录。
 static TEXTURES_CLEAN_PASS: std::sync::Mutex<CleanTexturePassTracker> =
     std::sync::Mutex::new(CleanTexturePassTracker::new());
@@ -3889,29 +3938,26 @@ impl State {
             user_data: 0,
             slot: 0,
         };
-        // Also within a time per pass: the pass runs on a thread that
-        // records the frame, and making and staging 192 MB of textures took
-        // 1.6-2.2 s of each of the world's first twenty frames (run 20).
-        // The rest waits for the next frames, as it does past the bytes.
-        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        // 同步扫描受单轮时间预算约束：非烘焙态默认收敛至 24 ms，显式设置 `VICTORY_TEXTURE_STAGE_MS` 时尊重该值；
+        // `catchup`（`VICTORY_TEXTURE_CATCHUP != 0` 且 `on_time >= 1024`）在非烘焙态仅将字节上限放大 3×，
+        // 不再把同步时间上限乘 3 暴涨至 750 ms，未完槽位自然顺延至后续帧继续上传。
+        static SPAN_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let explicit_span_ms = *SPAN_MS.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_STAGE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        });
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
-        // A run made early (`State::early_textures`) has a budget of its
-        // own: its bytes on top of what the frame has spent so far.
-        // (Not `most`: that is the longest wait between looks, used below.)
-        let (span, bytes_at_most) = match PASS_BUDGET.get() {
-            Some((ms, bytes, _)) => {
-                (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
-            }
-            None => (span, per_frame),
-        };
+        let (span, bytes_at_most) = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms,
+            catchup,
+            on_time,
+            baking,
+            pass_budget: PASS_BUDGET.get(),
+            spent_bytes: SPENT.load(Ordering::Relaxed),
+        });
         // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox: the frame's ceiling while
         // the system is short of memory, after the catch-up and early budgets;
         // not for a bake, which samples its textures at once.)
@@ -6831,8 +6877,10 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CleanPassOutcome, CleanTexturePassTracker, HeapTexturePassCache, next_recheck_after_unchanged,
-        next_texture_recheck, recheck_schedule_plan, staging_budget_per_frame,
+        BAKE_TEXTURE_STAGE_MS, CleanPassOutcome, CleanTexturePassTracker, DEFAULT_TEXTURE_STAGE_MS,
+        HeapTextureBudgetInput, HeapTexturePassCache, TEXTURE_CATCHUP_THRESHOLD,
+        heap_texture_pass_budget, next_recheck_after_unchanged, next_texture_recheck,
+        recheck_schedule_plan, staging_budget_per_frame,
     };
 
     #[test]
@@ -7207,6 +7255,151 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    #[test]
+    fn heap_texture_pass_budget_caps_non_baking_and_preserves_baking_and_override() {
+        use std::time::Duration;
+        const MIB: u64 = 1 << 20;
+        let per_frame = 256 * MIB;
+
+        // 1. 非烘焙默认态：同步时间预算收敛至 24 ms，不再使用旧的 250 ms。
+        let normal = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: None,
+            catchup: true,
+            on_time: TEXTURE_CATCHUP_THRESHOLD - 1,
+            baking: false,
+            pass_budget: None,
+            spent_bytes: 0,
+        });
+        assert_eq!(normal, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame));
+        assert!(normal.0 <= Duration::from_millis(32));
+
+        // 2. 非烘焙 catchup 态（on_time >= 1024）：仅放大字节上限 3x，时间上限不暴乘到 750 ms。
+        let non_bake_catchup = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: None,
+            catchup: true,
+            on_time: TEXTURE_CATCHUP_THRESHOLD,
+            baking: false,
+            pass_budget: None,
+            spent_bytes: 0,
+        });
+        assert_eq!(
+            non_bake_catchup,
+            (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame * 3)
+        );
+        assert!(non_bake_catchup.0 <= Duration::from_millis(32));
+
+        // catchup 显式关闭时，即便 on_time >= 1024 也不放大字节上限。
+        let catchup_off = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: None,
+            catchup: false,
+            on_time: 4096,
+            baking: false,
+            pass_budget: None,
+            spent_bytes: 0,
+        });
+        assert_eq!(catchup_off, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame));
+
+        // 3. 显式 VICTORY_TEXTURE_STAGE_MS 覆盖语义：非烘焙态原样尊重且 catchup 不再乘 3。
+        for explicit in [0u64, 16, 40, 120] {
+            let plain = heap_texture_pass_budget(HeapTextureBudgetInput {
+                per_frame_bytes: per_frame,
+                explicit_span_ms: Some(explicit),
+                catchup: true,
+                on_time: 512,
+                baking: false,
+                pass_budget: None,
+                spent_bytes: 0,
+            });
+            assert_eq!(plain, (Duration::from_millis(explicit), per_frame));
+
+            let burst = heap_texture_pass_budget(HeapTextureBudgetInput {
+                per_frame_bytes: per_frame,
+                explicit_span_ms: Some(explicit),
+                catchup: true,
+                on_time: 2048,
+                baking: false,
+                pass_budget: None,
+                spent_bytes: 0,
+            });
+            assert_eq!(burst, (Duration::from_millis(explicit), per_frame * 3));
+        }
+
+        // 4. 烘焙态（baking == true）：完整保留原有 250 ms / catchup 750 ms 高吞吐语义，不拖慢加载建世。
+        let bake_plain = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: None,
+            catchup: true,
+            on_time: 512,
+            baking: true,
+            pass_budget: None,
+            spent_bytes: 0,
+        });
+        assert_eq!(bake_plain, (Duration::from_millis(BAKE_TEXTURE_STAGE_MS), per_frame));
+
+        let bake_catchup = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: None,
+            catchup: true,
+            on_time: 2048,
+            baking: true,
+            pass_budget: None,
+            spent_bytes: 0,
+        });
+        assert_eq!(
+            bake_catchup,
+            (Duration::from_millis(BAKE_TEXTURE_STAGE_MS * 3), per_frame * 3)
+        );
+
+        let bake_explicit = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: Some(100),
+            catchup: true,
+            on_time: 2048,
+            baking: true,
+            pass_budget: None,
+            spent_bytes: 0,
+        });
+        assert_eq!(bake_explicit, (Duration::from_millis(300), per_frame * 3));
+
+        // 5. early_textures 显式 pass_budget 保持最高优先级（含烘焙 1500 ms / 2 GiB 与首绘 12 ms / 64 MiB）。
+        let early_bake = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: Some(16),
+            catchup: true,
+            on_time: 4096,
+            baking: true,
+            pass_budget: Some((1500, 2 << 30, true)),
+            spent_bytes: 32 * MIB,
+        });
+        assert_eq!(early_bake, (Duration::from_millis(1500), (2 << 30) + 32 * MIB));
+
+        let early_first = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: Some(100),
+            catchup: true,
+            on_time: 4096,
+            baking: false,
+            pass_budget: Some((12, 64 * MIB, false)),
+            spent_bytes: 10 * MIB,
+        });
+        assert_eq!(early_first, (Duration::from_millis(12), 74 * MIB));
+
+        // 6. 极端大值使用饱和乘法不溢出。
+        let saturated = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: u64::MAX,
+            explicit_span_ms: Some(u64::MAX),
+            catchup: true,
+            on_time: 2048,
+            baking: true,
+            pass_budget: None,
+            spent_bytes: 0,
+        });
+        assert_eq!(saturated, (Duration::from_millis(u64::MAX), u64::MAX));
     }
 }
 

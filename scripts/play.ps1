@@ -30,6 +30,10 @@ $settings = @{
     VICTORY_SKIP_PIPELINES = '240cb516c1af0bc3'
     # Keep compute wait at 5000ms (400ms late) so character/skinning compute pipelines never time out; cap workers at 3 on 8C/16T CPUs.
     VICTORY_PIPELINE_WORKERS = '3'; VICTORY_SCREEN_WAIT_MS = '500'; VICTORY_COMPUTE_WAIT_MS = '5000'; VICTORY_COMPUTE_LATE_WAIT_MS = '400'
+    # Cap regular graphics pipeline wait budget to 40ms/frame (leaves SCREEN=500ms and COMPUTE=5000ms/400ms untouched).
+    VICTORY_PIPELINE_WAIT_MS = '40'
+    # Keep MakeResident/mapped waits on textures & texture heaps while exempting plain buffers (avoids buffer residency stalls).
+    VICTORY_WAIT_RESIDENT = 'textures'
     # Keep kernel section pool commit off by default (Win11 + RX 9070 XT leaks SharedCommittedPages on OpenExistingHeapFromFileMapping).
     VICTORY_POOL_COMMIT = '0'
 }

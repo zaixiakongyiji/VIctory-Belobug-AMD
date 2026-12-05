@@ -1747,9 +1747,39 @@ impl HeapTexturePassCache {
         ok
     }
 
-    /// 某资源实际进入上传路径后，清除其所有 mip 级别在本轮的 `unchanged` 正命中缓存。
+    /// 某资源实际进入上传路径或检测到原地改写后，清除其所有 mip 级别在本轮的 `unchanged` 正命中缓存。
     fn invalidate_unchanged(&mut self, resource: usize) {
         self.unchanged_ok.retain(|&(r, _)| r != resource);
+    }
+
+    /// 检测到原地改写后清除该地址范围在本轮缓存的映射字节数与别名判定，避免后续步骤读到旧状态。
+    fn invalidate_range(&mut self, at: u64, len: u64) {
+        self.mapped.remove(&(at, len));
+        let start = at as usize & !0xffff;
+        let end = at.saturating_add(len) as usize;
+        self.aliased.remove(&(start, end));
+    }
+
+    /// 按安全策略检查 `(resource, first)` 是否未变：
+    /// - `changed_in_place` 时先失效同资源全部正命中缓存并旁路缓存直接重验；
+    /// - `baking` 或 `partly`（不会写入配对指纹）时同样旁路缓存，防止旧正命中与新指纹错配吞掉并发写入。
+    fn check_unchanged(
+        &mut self,
+        resource: usize,
+        first: u32,
+        baking: bool,
+        changed_in_place: bool,
+        partly: bool,
+        check: impl FnOnce() -> bool,
+    ) -> bool {
+        if changed_in_place {
+            self.invalidate_unchanged(resource);
+        }
+        if baking || changed_in_place || partly {
+            check()
+        } else {
+            self.unchanged_hit(resource, first, check)
+        }
     }
 }
 
@@ -1767,6 +1797,7 @@ struct CleanPassOutcome {
     writes_before_due: u64,
     writes_after: u64,
     noted_after: bool,
+    dirty_gen_before: u64,
 }
 
 /// 记录同帧同堆最近一次已完全排空的普通 `heap_textures` 扫查，
@@ -1774,11 +1805,26 @@ struct CleanPassOutcome {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CleanTexturePassTracker {
     entry: Option<(u64, usize, u64)>,
+    /// 每次非干净结束或挂起槽位时单调递增，防止多线程乱序 `finish()` 用旧快照覆盖后发的脏状态。
+    dirty_gen: u64,
 }
 
 impl CleanTexturePassTracker {
     const fn new() -> Self {
-        Self { entry: None }
+        Self { entry: None, dirty_gen: 0 }
+    }
+
+    /// 采样当前脏代数（须在 `texture_slots_room` 之前调用）。
+    fn dirty_gen(&self) -> u64 {
+        self.dirty_gen
+    }
+
+    /// 递增脏代数并清除同帧同堆的干净缓存。
+    fn mark_dirty(&mut self, frame: u64, host_id: usize) {
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
+        if self.entry.is_some_and(|(f, h, _)| f == frame && h == host_id) {
+            self.entry = None;
+        }
     }
 
     /// 仅当非烘焙、无待处理内存通知且同帧同堆写序号未变时允许跳过重复扫查。
@@ -1786,7 +1832,7 @@ impl CleanTexturePassTracker {
         !baking && !noted && self.entry == Some((frame, host_id, writes))
     }
 
-    /// 本轮完全排空且无截断/并发写入时登记干净状态；否则失效同帧同堆的旧记录。
+    /// 本轮完全排空且期间无并发脏事件（`dirty_gen` 未变）时登记干净状态；否则递增 `dirty_gen` 并清除旧记录。
     fn finish(&mut self, outcome: CleanPassOutcome) {
         let clean = !outcome.baking
             && outcome.served
@@ -1796,9 +1842,11 @@ impl CleanTexturePassTracker {
             && !outcome.noted_after
             && outcome.writes_after == outcome.writes_before_due;
         if clean {
-            self.entry = Some((outcome.frame, outcome.host_id, outcome.writes_before_due));
-        } else if self.entry.is_some_and(|(f, h, _)| f == outcome.frame && h == outcome.host_id) {
-            self.entry = None;
+            if self.dirty_gen == outcome.dirty_gen_before {
+                self.entry = Some((outcome.frame, outcome.host_id, outcome.writes_before_due));
+            }
+        } else {
+            self.mark_dirty(outcome.frame, outcome.host_id);
         }
     }
 }
@@ -3763,6 +3811,17 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // 在 `texture_slots_room` 之前采样脏代数，确保期间任何并发拒绝/挂起都会阻止本轮误标干净。
+        let dirty_gen_before = TEXTURES_CLEAN_PASS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dirty_gen();
+        if !room {
+            TEXTURES_CLEAN_PASS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_dirty(frame, host_id);
+        }
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         if room {
@@ -3927,6 +3986,7 @@ impl State {
                     continue;
                 }
                 changed_in_place = true;
+                pass_cache.invalidate_range(at, len);
                 if recheck_soon() {
                     again_in = 1;
                 }
@@ -4101,6 +4161,11 @@ impl State {
                         // (`most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
                         host.texture_slot_held(index, write, frame + most);
+                        // 挂起槽位不递增 `TextureQueue.writes`，须立即推进脏代数阻止并发线程误标干净。
+                        TEXTURES_CLEAN_PASS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_dirty(frame, host_id);
                         if refused > 1024 {
                             break;
                         }
@@ -4176,13 +4241,14 @@ impl State {
                 _ => 0,
             };
             let same = !tabled
-                && if baking {
-                    crate::texture::unchanged(resource, first)
-                } else {
-                    pass_cache.unchanged_hit(resource as usize, first, || {
-                        crate::texture::unchanged(resource, first)
-                    })
-                };
+                && pass_cache.check_unchanged(
+                    resource as usize,
+                    first,
+                    baking,
+                    changed_in_place,
+                    partly.is_some(),
+                    || crate::texture::unchanged(resource, first),
+                );
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if shows_other && let Some(h) = handle {
@@ -4280,6 +4346,10 @@ impl State {
                 let text: String = format!("{view:?}").chars().take(300).collect();
                 tracing::error!(why, slot = index, "the host device went while textures picked by index were made ready; last: {text}");
                 crate::host::log_removal_context();
+                TEXTURES_CLEAN_PASS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_dirty(frame, host_id);
                 return;
             }
             let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
@@ -4348,6 +4418,7 @@ impl State {
                 writes_before_due,
                 writes_after,
                 noted_after,
+                dirty_gen_before,
             });
     }
 
@@ -6940,9 +7011,100 @@ mod tests {
     }
 
     #[test]
+    fn pass_cache_bypasses_and_invalidates_unchanged_for_partly_and_changed_in_place() {
+        let mut cache = HeapTexturePassCache::default();
+
+        // 1. S1 为 partly 槽位时返回 true 也不得写入 unchanged_ok，避免并发改写后 S2 命中过期正命中。
+        let mut calls = 0;
+        assert!(cache.check_unchanged(0xabc0, 0, false, false, true, || {
+            calls += 1;
+            true
+        }));
+        assert!(!cache.check_unchanged(0xabc0, 0, false, false, false, || {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 2);
+
+        // 2. S1 普通槽位写入正命中缓存后，并发写入触发 S2 changed_in_place：
+        //    S2 必须失效同资源全部正命中并旁路缓存重验，且后续普通槽位 S3 也不得读到过期正命中。
+        assert!(cache.check_unchanged(0xabc0, 0, false, false, false, || {
+            calls += 1;
+            true
+        }));
+        assert!(cache.check_unchanged(0xabc0, 2, false, false, false, || {
+            calls += 1;
+            true
+        }));
+        assert!(cache.check_unchanged(0xdef0, 0, false, false, false, || {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 5);
+
+        assert!(!cache.check_unchanged(0xabc0, 0, false, true, false, || {
+            calls += 1;
+            false
+        }));
+        assert!(!cache.check_unchanged(0xabc0, 0, false, false, false, || {
+            calls += 1;
+            false
+        }));
+        assert!(!cache.check_unchanged(0xabc0, 2, false, false, false, || {
+            calls += 1;
+            false
+        }));
+        // 另一资源 0xdef0 保持命中。
+        assert!(cache.check_unchanged(0xdef0, 0, false, false, false, || {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 8);
+
+        // 3. baking 路径始终旁路缓存，不读也不写 unchanged_ok。
+        assert!(cache.check_unchanged(0xabc0, 0, true, false, false, || {
+            calls += 1;
+            true
+        }));
+        assert!(!cache.check_unchanged(0xabc0, 0, false, false, false, || {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 10);
+
+        // 4. invalidate_range 清除指定范围的 mapped 与 aliased 缓存。
+        let mut map_calls = 0;
+        let mut alias_calls = 0;
+        assert_eq!(
+            cache.mapped_bytes(0x4000_0000, 0x8000, |_, _| {
+                map_calls += 1;
+                0x8000
+            }),
+            0x8000
+        );
+        assert!(cache.is_aliased(0x4000_0000, 0x8000, |_, _| {
+            alias_calls += 1;
+            true
+        }));
+        cache.invalidate_range(0x4000_0000, 0x8000);
+        assert_eq!(
+            cache.mapped_bytes(0x4000_0000, 0x8000, |_, _| {
+                map_calls += 1;
+                0
+            }),
+            0
+        );
+        assert!(!cache.is_aliased(0x4000_0000, 0x8000, |_, _| {
+            alias_calls += 1;
+            false
+        }));
+        assert_eq!((map_calls, alias_calls), (2, 2));
+    }
+
+    #[test]
     fn clean_texture_pass_tracker_skips_only_identical_unmodified_frame() {
         let mut tracker = CleanTexturePassTracker::new();
-        let base = CleanPassOutcome {
+        let make_base = |dirty_gen_before| CleanPassOutcome {
             frame: 42,
             host_id: 0x1000,
             baking: false,
@@ -6954,10 +7116,12 @@ mod tests {
             writes_before_due: 77,
             writes_after: 77,
             noted_after: false,
+            dirty_gen_before,
         };
 
         assert!(!tracker.can_skip(42, 0x1000, 77, false, false));
-        tracker.finish(base);
+        let gen0 = tracker.dirty_gen();
+        tracker.finish(make_base(gen0));
 
         // 同帧同堆、写序号未变且无内存通知：允许跳过重复全表扫查。
         assert!(tracker.can_skip(42, 0x1000, 77, false, false));
@@ -6968,7 +7132,9 @@ mod tests {
         assert!(!tracker.can_skip(42, 0x1000, 77, true, false));
         assert!(!tracker.can_skip(42, 0x1000, 77, false, true));
 
-        // 任何非干净结束条件都应清除同帧同堆记录。
+        // 任何非干净结束条件都应清除同帧同堆记录并递增脏代数。
+        let g = tracker.dirty_gen();
+        let base = make_base(g);
         let dirty_cases = [
             CleanPassOutcome { baking: true, ..base },
             CleanPassOutcome { served: false, ..base },
@@ -6979,11 +7145,51 @@ mod tests {
             CleanPassOutcome { noted_after: true, ..base },
         ];
         for dirty in dirty_cases {
-            tracker.finish(base);
+            let gen_clean = tracker.dirty_gen();
+            tracker.finish(make_base(gen_clean));
             assert!(tracker.can_skip(42, 0x1000, 77, false, false));
             tracker.finish(dirty);
             assert!(!tracker.can_skip(42, 0x1000, 77, false, false));
+            assert_ne!(tracker.dirty_gen(), gen_clean);
         }
+    }
+
+    #[test]
+    fn clean_texture_pass_tracker_rejects_stale_clean_after_concurrent_dirty() {
+        let mut tracker = CleanTexturePassTracker::new();
+        let outcome = |dirty_gen_before, room, refused| CleanPassOutcome {
+            frame: 99,
+            host_id: 0x2000,
+            baking: false,
+            served: true,
+            refused,
+            room,
+            census_due: 0,
+            due_count: 0,
+            writes_before_due: 15,
+            writes_after: 15,
+            noted_after: false,
+            dirty_gen_before,
+        };
+
+        // 场景 A：线程 B 先采样 dirty_gen_before；线程 A 在 !room 下挂起槽位并先脏结束；
+        // 随后线程 B 晚一步以 clean 结束，必须拒绝用旧快照标干净。
+        let b_gen = tracker.dirty_gen();
+        tracker.mark_dirty(99, 0x2000);
+        tracker.finish(outcome(b_gen, false, 1));
+        assert!(!tracker.can_skip(99, 0x2000, 15, false, false));
+
+        tracker.finish(outcome(b_gen, true, 0));
+        assert!(!tracker.can_skip(99, 0x2000, 15, false, false));
+
+        // 场景 B：后续新一轮采样最新脏代数且完整排空后，可恢复正常标干净。
+        let next_gen = tracker.dirty_gen();
+        tracker.finish(outcome(next_gen, true, 0));
+        assert!(tracker.can_skip(99, 0x2000, 15, false, false));
+
+        // 场景 C：线程 B 先标干净后，并发线程 A 刚执行 texture_slot_held 调 mark_dirty，立即失效缓存。
+        tracker.mark_dirty(99, 0x2000);
+        assert!(!tracker.can_skip(99, 0x2000, 15, false, false));
     }
 
     #[test]

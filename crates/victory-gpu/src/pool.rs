@@ -78,6 +78,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
         && let Ok(mut pool) = TEXTURES.try_lock()
     {
         pool.reclaim(tick, tex_limit, true);
+        let (whole, frag) = pool.spare_and_fragmented_room();
+        record_tex_room(whole, frag);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = staging_spares(stage_base, host_pressure, crate::residency::critical_commit());
@@ -578,6 +580,15 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT, STAGING_REST));
+/// 最近一次采样到的纹理池整块空闲与非空块碎片空洞字节数，供非阻塞清扫路径在锁竞争时回退。
+static LAST_TEX_WHOLE_FREE: AtomicU64 = AtomicU64::new(0);
+static LAST_TEX_FRAG_FREE: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn record_tex_room(whole: u64, frag: u64) {
+    LAST_TEX_WHOLE_FREE.store(whole, Ordering::Relaxed);
+    LAST_TEX_FRAG_FREE.store(frag, Ordering::Relaxed);
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -597,7 +608,33 @@ pub(crate) fn texture_room() -> u64 {
 pub(crate) fn spare_and_fragmented_room() -> (u64, u64) {
     let mut pool = lock(&TEXTURES);
     pool.rested(now());
-    pool.spare_and_fragmented_room()
+    let room = pool.spare_and_fragmented_room();
+    record_tex_room(room.0, room.1);
+    room
+}
+
+/// 非阻塞采样纹理池 `(整块空闲字节, 碎片空洞字节)`；若 `TEXTURES` 锁正被 `CreateHeap`/驻留等待占用，
+/// 直接回退到最近一次已采样的缓存值，避免后台清扫线程被同步建堆阻塞。
+pub(crate) fn try_spare_and_fragmented_room() -> (u64, u64) {
+    match TEXTURES.try_lock() {
+        Ok(mut pool) => {
+            pool.rested(now());
+            let room = pool.spare_and_fragmented_room();
+            record_tex_room(room.0, room.1);
+            room
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut pool = e.into_inner();
+            pool.rested(now());
+            let room = pool.spare_and_fragmented_room();
+            record_tex_room(room.0, room.1);
+            room
+        }
+        Err(std::sync::TryLockError::WouldBlock) => (
+            LAST_TEX_WHOLE_FREE.load(Ordering::Relaxed),
+            LAST_TEX_FRAG_FREE.load(Ordering::Relaxed),
+        ),
+    }
 }
 
 /// Returns whether an already-occupied texture-pool block has a reusable free
@@ -1518,5 +1555,63 @@ mod tests {
             ),
             SPARE_KEPT
         );
+    }
+
+    #[test]
+    fn high_pressure_hole_reuse_never_opens_new_heap_and_rejects_oversized_cleanly() {
+        const MIB: u64 = 1 << 20;
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        let mut made = 0u32;
+        let mut make = || {
+            made += 1;
+            Some(made)
+        };
+        // 块 1 留出 4 MiB 空洞，块 2 留出 2 MiB 空洞，块 3 排空成整块待归还 WDDM。
+        let (b1_a, id1_a, _) = pool.take(32 * MIB, 65536, 0, &mut make).unwrap();
+        let (b1_b, id1_b, _) = pool.take(28 * MIB, 65536, 0, &mut make).unwrap();
+        let (b2_a, id2_a, _) = pool.take(32 * MIB, 65536, 0, &mut make).unwrap();
+        let (b2_b, id2_b, _) = pool.take(30 * MIB, 65536, 0, &mut make).unwrap();
+        let (b3_tmp, id3, _) = pool.take(16 * MIB, 65536, 0, &mut make).unwrap();
+        assert_eq!((id1_a, id1_b, id2_a, id2_b, id3), (1, 1, 2, 2, 3));
+        pool.give(b3_tmp, 10);
+
+        // 原始高压下 spares=0：整块空闲的块 3 立即归还，仅保留有活跃贴图的块 1 和块 2。
+        let budget = 13_413 * MIB;
+        let raw_881 = 11_813 * MIB;
+        assert!(crate::resource::raw_vram_high_for(budget, raw_881, false));
+        let limit = spares_for(
+            Some([budget, raw_881, 0, 0]),
+            true,
+            crate::host::VRAM_EVICT_SOFT_PCT,
+            SPARE_KEPT,
+            true,
+        );
+        assert_eq!(limit, 0);
+        pool.reclaim(10 + REST, limit, true);
+        assert_eq!(pool.blocks(), 2);
+        assert_eq!(pool.spare_and_fragmented_room(), (0, 6 * MIB));
+
+        // 8 MiB 大贴图及超 64 MiB 贴图装不进既有 4 MiB / 2 MiB 空洞：必须直接返回 None，绝不新开堆。
+        let before_blocks = pool.blocks();
+        let before_made = made;
+        assert!(!pool.has_non_empty_hole(8 * MIB, 65536, Ripe::ALL));
+        assert!(pool.take_existing_non_empty(8 * MIB, 65536, 10 + REST, Ripe::ALL).is_none());
+        assert!(pool.take_existing_non_empty(BLOCK + 65536, 65536, 10 + REST, Ripe::ALL).is_none());
+        assert_eq!(pool.blocks(), before_blocks);
+        assert_eq!(made, before_made);
+
+        // 2 MiB 贴图优先落入更高占用率的块 2（2 MiB 空洞），4 MiB 贴图落入块 1，全程零新堆。
+        let (fit_small, fit_small_id, _) = pool
+            .take_existing_non_empty(2 * MIB, 65536, 10 + REST, Ripe::ALL)
+            .unwrap();
+        let (fit_mid, fit_mid_id, _) = pool
+            .take_existing_non_empty(4 * MIB, 65536, 10 + REST, Ripe::ALL)
+            .unwrap();
+        assert_eq!((fit_small_id, fit_mid_id), (2, 1));
+        assert_eq!(pool.blocks(), before_blocks);
+        assert_eq!(made, before_made);
+        assert_eq!(pool.spare_and_fragmented_room(), (0, 0));
+        assert!(!pool.has_non_empty_hole(64 * 1024, 65536, Ripe::ALL));
+        let _ = (b1_a, b1_b, b2_a, b2_b, fit_small, fit_mid);
     }
 }

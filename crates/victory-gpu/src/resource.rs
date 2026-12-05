@@ -1979,10 +1979,10 @@ const DEFAULT_TEXTURE_ROOM_PCT: u64 = crate::host::VRAM_EVICT_SOFT_PCT;
 /// aligned with [`crate::residency::VRAM_RAW_SOFT_ENTER_PCT`]).
 #[cfg(windows)]
 const RAW_VRAM_HIGH_ENTER_PCT: u64 = crate::residency::VRAM_RAW_SOFT_ENTER_PCT;
-/// Raw physical VRAM redline (percent of budget) above which even zero-WDDM
-/// reuse of existing pool holes pauses to protect standalone buffer allocations.
+/// 零 WDDM 增量池内空洞复用的原始物理显存紧急红线（% of budget）：
+/// 与 88% 新堆/卡上缓冲红线拆开，避免物理显存刚越过 88% 就一刀切拦死既有非空块内的现成空洞复用。
 #[cfg(windows)]
-const RAW_BUFFER_REDLINE_PCT: u64 = crate::residency::VRAM_RAW_BUFFER_REDLINE_PCT;
+const RAW_HOLE_REUSE_REDLINE_PCT: u64 = crate::residency::VRAM_RAW_HOLE_REUSE_REDLINE_PCT;
 /// Hard cap on how much fragmented free space inside non-empty texture-pool
 /// blocks (plus free tile-pool bytes) may be credited against local VRAM usage
 /// under normal pressure.
@@ -2067,10 +2067,28 @@ fn compute_vram_pressure(
     }
 }
 
-/// Samples local VRAM pressure and texture-pool fragmentation, updating the
-/// shared latched raw physical VRAM hysteresis state in `host`.
+/// 100 ms 缓存的 `allow_new_texture_heap` 状态，并在 `vram_pressure_snapshot_with` 采样时同步刷新，
+/// 避免刚进入原始高压回差态时 `pool::texture` 仍读到旧缓存 `true` 而误开新 64 MiB 堆。
 #[cfg(windows)]
-fn vram_pressure_snapshot(memory: Option<[u64; 4]>) -> VramPressureSnapshot {
+static LAST_ALLOW_NEW_HEAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+#[inline]
+fn note_allow_new_texture_heap(allow: bool) {
+    let tenth = crate::host::now_ms() / 100 + 1;
+    LAST_ALLOW_NEW_HEAP.store(
+        (tenth << 1) | u64::from(allow),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Samples local VRAM pressure and texture-pool fragmentation, updating the
+/// shared latched raw physical VRAM hysteresis state in `residency`.
+#[cfg(windows)]
+fn vram_pressure_snapshot_with(
+    memory: Option<[u64; 4]>,
+    nonblocking_pool: bool,
+) -> VramPressureSnapshot {
     use std::sync::atomic::Ordering::Relaxed;
     let Some([budget, raw_used, ..]) = memory else {
         return VramPressureSnapshot {
@@ -2078,7 +2096,11 @@ fn vram_pressure_snapshot(memory: Option<[u64; 4]>) -> VramPressureSnapshot {
             ..Default::default()
         };
     };
-    let (whole_free_bytes, fragmented_free_bytes) = crate::pool::spare_and_fragmented_room();
+    let (whole_free_bytes, fragmented_free_bytes) = if nonblocking_pool {
+        crate::pool::try_spare_and_fragmented_room()
+    } else {
+        crate::pool::spare_and_fragmented_room()
+    };
     let tile_free_bytes = crate::tiles::STATS[3]
         .load(Relaxed)
         .saturating_sub(crate::tiles::given_total());
@@ -2086,7 +2108,7 @@ fn vram_pressure_snapshot(memory: Option<[u64; 4]>) -> VramPressureSnapshot {
     let target_reserve = targets_room_kept();
     // 与 `residency::apply_latched_raw_local_guardrail_with_raw` 共用唯一锁存态，消除跨周期采样漂移。
     let raw_high = crate::residency::update_raw_vram_pressure(budget, raw_used);
-    compute_vram_pressure(
+    let snap = compute_vram_pressure(
         budget,
         raw_used,
         whole_free_bytes,
@@ -2095,7 +2117,16 @@ fn vram_pressure_snapshot(memory: Option<[u64; 4]>) -> VramPressureSnapshot {
         buffer_reserve,
         target_reserve,
         raw_high,
-    )
+    );
+    note_allow_new_texture_heap(snap.allow_new_texture_heap);
+    snap
+}
+
+/// Samples local VRAM pressure and texture-pool fragmentation, updating the
+/// shared latched raw physical VRAM hysteresis state in `residency`.
+#[cfg(windows)]
+fn vram_pressure_snapshot(memory: Option<[u64; 4]>) -> VramPressureSnapshot {
+    vram_pressure_snapshot_with(memory, false)
 }
 
 /// Returns `(budget, raw_used, raw_high_pressure)` for cross-module coordination
@@ -2122,31 +2153,27 @@ fn allow_new_texture_heap(memory: Option<[u64; 4]>) -> bool {
 #[cfg(windows)]
 pub(crate) fn allow_new_texture_heap_lately() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tenth = crate::host::now_ms() / 100 + 1;
-    let last = LAST.load(Relaxed);
+    let last = LAST_ALLOW_NEW_HEAP.load(Relaxed);
     if last >> 1 == tenth {
         return last & 1 != 0;
     }
     let allow = allow_new_texture_heap(crate::host::host().and_then(|h| h.video_memory()));
-    LAST.store((tenth << 1) | u64::from(allow), Relaxed);
+    LAST_ALLOW_NEW_HEAP.store((tenth << 1) | u64::from(allow), Relaxed);
     allow
 }
 
-/// Effective local VRAM usage: gives full credit to whole-empty blocks that
-/// can return to WDDM, bounds fragmented non-empty pool credit, and preserves
-/// raw physical pressure signals when approaching the VRAM budget.
+/// 供 `let_go_idle` 使用的非阻塞有效显存占用采样：避免被 `pool::TEXTURES` 持锁建堆阻塞。
 #[cfg(windows)]
 fn effective_vram_usage(memory: Option<[u64; 4]>) -> u64 {
-    vram_pressure_snapshot(memory).effective_used_bytes
+    vram_pressure_snapshot_with(memory, true).effective_used_bytes
 }
 
-/// Decides whether the texture queue may keep advancing given `snap`, `room_pct`,
-/// and whether an existing non-empty pool block has a reusable hole:
-/// - Under normal pressure: effective usage must stay below `room_pct`.
-/// - Under raw high pressure (`86 % -> 82 %` hysteresis) but still below the
-///   `88 %` raw buffer redline: allow zero-WDDM reuse of existing pool holes
-///   while [`allow_new_texture_heap_lately`] blocks new 64 MiB WDDM heaps.
+/// 判断纹理上传队列是否可继续推进：
+/// - 常规压力下：有效显存占用必须低于 `room_pct`；
+/// - 原始物理显存高压回差态下：新 64 MiB WDDM 堆已被 `allow_new_texture_heap_lately` 严格禁止，
+///   只要物理显存低于紧急空洞复用上限（95%）且既有非空块中存在现成空洞，
+///   即允许零 WDDM 增量的池内空洞复用，不再在 88% 缓冲红线处一刀切误杀。
 #[cfg(windows)]
 fn room_allows_with_pool_hole(
     snap: VramPressureSnapshot,
@@ -2159,7 +2186,7 @@ fn room_allows_with_pool_hole(
     if !snap.raw_high_pressure {
         return snap.effective_used_bytes < snap.budget_bytes / 100 * room_pct;
     }
-    snap.raw_used_bytes < snap.budget_bytes / 100 * RAW_BUFFER_REDLINE_PCT && has_pool_hole
+    snap.raw_used_bytes < snap.budget_bytes / 100 * RAW_HOLE_REUSE_REDLINE_PCT && has_pool_hole
 }
 
 /// Whether more host copies of textures the title fills may be made for
@@ -2238,7 +2265,9 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
             // room for them (`crate::shadow::ram_tight`).
             let percent = if crate::shadow::ram_tight() { room_percent().saturating_sub(3) } else { room_percent() };
             let snap = vram_pressure_snapshot(memory);
-            let has_pool_hole = snap.raw_high_pressure && crate::pool::has_reusable_hole(64 * 1024, 64 * 1024);
+            let has_pool_hole = snap.raw_high_pressure
+                && snap.raw_used_bytes < snap.budget_bytes / 100 * RAW_HOLE_REUSE_REDLINE_PCT
+                && crate::pool::has_reusable_hole(64 * 1024, 64 * 1024);
             room_allows_with_pool_hole(snap, percent, has_pool_hole)
         }
         None => filled < WITHOUT_BUDGET,
@@ -2705,7 +2734,8 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = if crate::host::emergency_pressure() {
+    let emergency = crate::host::emergency_pressure();
+    let (idle_ms, most) = if emergency {
         (250, 1 << 30)
     } else {
         match memory {
@@ -2736,7 +2766,23 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    let all = textures();
+    // 非紧急清扫使用 `try_lock`，避免被诊断全表统计（`census`/`targets_census`）长时间持锁阻塞。
+    let all = if emergency {
+        textures()
+    } else {
+        match TEXTURES.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let elapsed_us = began.elapsed().as_micros() as u64;
+                SWEPT_US[0].fetch_add(1, Relaxed);
+                SWEPT_US[1].fetch_add(elapsed_us, Relaxed);
+                SWEPT_US[2].fetch_max(elapsed_us, Relaxed);
+                return;
+            }
+        }
+    };
+    let lock_began = std::time::Instant::now();
     let full_len = all.len();
     let mut pressure_scanned = 0usize;
     // With a limit, scan a bounded rolling window (`PRESSURE_SWEEP_WINDOW`),
@@ -2747,6 +2793,12 @@ pub(crate) fn let_go_idle() {
         let window_cap = PRESSURE_SWEEP_WINDOW.min(full_len);
         let mut last_at = 0usize;
         for &at in all.range(start_from..).chain(all.iter()).take(window_cap) {
+            if pressure_scanned > 0
+                && (pressure_scanned & 63) == 0
+                && lock_began.elapsed().as_micros() as u64 >= SWEEP_LOCK_BUDGET_US
+            {
+                break;
+            }
             pressure_scanned += 1;
             last_at = at;
             // SAFETY: as below.
@@ -2792,7 +2844,7 @@ pub(crate) fn let_go_idle() {
         if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
             break;
         }
-        if looked > 0 && (looked & 63) == 0 && began.elapsed().as_micros() as u64 >= SWEEP_LOCK_BUDGET_US {
+        if looked > 0 && (looked & 63) == 0 && lock_began.elapsed().as_micros() as u64 >= SWEEP_LOCK_BUDGET_US {
             if part == PART {
                 FROM.store(at, Relaxed);
             }
@@ -3415,7 +3467,10 @@ impl OnDemand {
         let Some(tiled) = &self.0.tiled else {
             return false;
         };
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
+        // 原始显存高压态下仅允许池内空洞复用，不允许 `tiles` 经 `CreateHeap` 新开 WDDM 瓦片堆。
+        let memory_info = crate::host::host().and_then(|h| h.video_memory());
+        let can_grow = room(memory_info) && allow_new_texture_heap_lately();
+        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, can_grow);
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }
@@ -5794,19 +5849,31 @@ float4 lit() : SV_Target { return 1.0; }
         );
         assert!(snap_exit.allow_new_texture_heap);
 
-        // `room_allows_with_pool_hole`: below the 88% raw redline, allow zero-WDDM
-        // reuse of existing pool holes; refuse when no hole fits or raw >= 88%.
+        // `room_allows_with_pool_hole`: 原始高压态下只要低于紧急空洞复用红线（95%），
+        // 有现成空洞即放行零 WDDM 增量复用（含 90.7%），无空洞或达到 95% 紧急红线则拒绝。
         assert!(
             room_allows_with_pool_hole(snap_hold, DEFAULT_TEXTURE_ROOM_PCT, true),
-            "raw high pressure below 88% with a reusable hole should allow zero-WDDM reuse"
+            "raw high pressure below hole redline with a reusable hole should allow zero-WDDM reuse"
         );
         assert!(
             !room_allows_with_pool_hole(snap_hold, DEFAULT_TEXTURE_ROOM_PCT, false),
             "raw high pressure without a reusable hole must refuse admission"
         );
         assert!(
-            !room_allows_with_pool_hole(snap, DEFAULT_TEXTURE_ROOM_PCT, true),
-            "raw usage above 88% (90.7%) must refuse even when a pool hole exists"
+            room_allows_with_pool_hole(snap, DEFAULT_TEXTURE_ROOM_PCT, true),
+            "90.7% raw usage below 95% hole redline with a reusable hole should allow zero-WDDM reuse"
+        );
+        assert!(
+            !room_allows_with_pool_hole(snap, DEFAULT_TEXTURE_ROOM_PCT, false),
+            "90.7% raw usage without a reusable hole must refuse admission"
+        );
+        let used_95 = budget / 100 * RAW_HOLE_REUSE_REDLINE_PCT;
+        let snap_emergency = compute_vram_pressure(budget, used_95, 0, fragmented, 0, buf_reserve, 0, true);
+        assert!(snap_emergency.raw_high_pressure);
+        assert!(!snap_emergency.allow_new_texture_heap);
+        assert!(
+            !room_allows_with_pool_hole(snap_emergency, DEFAULT_TEXTURE_ROOM_PCT, true),
+            "raw usage at or above 95% emergency hole redline must refuse even when a pool hole exists"
         );
 
         // Under normal usage (72%), whole-empty blocks receive full credit while
@@ -6237,6 +6304,89 @@ float4 lit() : SV_Target { return 1.0; }
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_vram_hole_reuse_above_88_allows_holes_without_new_heaps_or_disabling_eviction() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        const {
+            assert!(crate::residency::VRAM_RAW_BUFFER_REDLINE_PCT == 88);
+            assert!(RAW_HOLE_REUSE_REDLINE_PCT > crate::residency::VRAM_RAW_BUFFER_REDLINE_PCT);
+            assert!(RAW_HOLE_REUSE_REDLINE_PCT < 100);
+        }
+
+        // 复现实测 16 GB 显卡场景：预算 13,413 MiB，88% = 11,803 MiB，池内存在 1,934 MiB 碎片空洞且无整块空闲堆。
+        let budget = 13_413 * MIB;
+        let fragmented = 1_934 * MIB;
+        let buf_reserve = 256 * MIB;
+        let (_, raw_exit) = crate::residency::raw_vram_bounds(budget);
+        let hole_redline = budget / 100 * RAW_HOLE_REUSE_REDLINE_PCT;
+        let raw_88_1 = 11_813 * MIB; // 88.07%，刚好踩过 88% 缓冲红线
+        let raw_just_below_hole_redline = hole_redline - 1;
+        let raw_at_hole_redline = hole_redline;
+        let raw_above_hole_redline = budget / 100 * 96;
+
+        // 88% <= raw_used < 95%：有洞允许、无洞拒绝、绝不新开 64 MiB 堆、驱逐护栏保持激活。
+        for raw in [raw_88_1, raw_just_below_hole_redline] {
+            let snap = compute_vram_pressure(budget, raw, 0, fragmented, 0, buf_reserve, 0, false);
+            assert!(snap.raw_high_pressure);
+            assert!(
+                !snap.allow_new_texture_heap,
+                "raw={} MiB must still forbid new 64 MiB WDDM heaps",
+                raw >> 20
+            );
+            for room_pct in [DEFAULT_TEXTURE_ROOM_PCT, 91, 94, 95] {
+                assert!(
+                    room_allows_with_pool_hole(snap, room_pct, true),
+                    "raw={} MiB room_pct={room_pct} with hole should allow zero-WDDM reuse",
+                    raw >> 20
+                );
+                assert!(
+                    !room_allows_with_pool_hole(snap, room_pct, false),
+                    "raw={} MiB room_pct={room_pct} without hole must refuse",
+                    raw >> 20
+                );
+            }
+            let ((idle_ms, evict), evict_active) = crate::residency::vram_keep_for_with_raw(
+                budget,
+                budget / 100 * 75,
+                91,
+                Some(8 * GIB),
+                Some(raw),
+                false,
+            );
+            assert!(evict_active, "eviction guardrail must stay active at raw={} MiB", raw >> 20);
+            assert_eq!(idle_ms, 5_000);
+            assert_eq!(evict, raw - raw_exit);
+        }
+
+        // raw_used >= 95% 紧急红线：即使有空洞也必须拒绝准入，且新堆保持禁止、驱逐保持激活。
+        for raw in [raw_at_hole_redline, raw_above_hole_redline] {
+            let snap = compute_vram_pressure(budget, raw, 0, fragmented, 0, buf_reserve, 0, true);
+            assert!(snap.raw_high_pressure);
+            assert!(!snap.allow_new_texture_heap);
+            for room_pct in [DEFAULT_TEXTURE_ROOM_PCT, 91, 94, 95] {
+                assert!(
+                    !room_allows_with_pool_hole(snap, room_pct, true),
+                    "raw={} MiB >= 95% must refuse even with a pool hole",
+                    raw >> 20
+                );
+                assert!(!room_allows_with_pool_hole(snap, room_pct, false));
+            }
+            let ((idle_ms, evict), evict_active) = crate::residency::vram_keep_for_with_raw(
+                budget,
+                budget / 100 * 75,
+                91,
+                Some(8 * GIB),
+                Some(raw),
+                true,
+            );
+            assert!(evict_active);
+            assert_eq!(idle_ms, 5_000);
+            assert_eq!(evict, raw - raw_exit);
         }
     }
 }

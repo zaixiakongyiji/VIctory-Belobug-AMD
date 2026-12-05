@@ -606,6 +606,10 @@ pub(crate) const VRAM_RAW_SOFT_ENTER_PCT: u64 = 86;
 pub(crate) const VRAM_RAW_SOFT_EXIT_PCT: u64 = 82;
 /// 独立卡上缓冲准入红线（% of budget）：`raw_used + margin >= 88%` 进入高压，`<= 85%` 且 `raw_used <= 82%` 退出。
 pub(crate) const VRAM_RAW_BUFFER_REDLINE_PCT: u64 = 88;
+/// 零 WDDM 增量池内空洞复用的原始物理显存紧急红线（% of budget）：
+/// 与 88% 新堆/缓冲红线解耦，88%..95% 内允许继续复用既有非空 64 MiB 块中的现成空洞，
+/// 达到或超过 95% 时暂停一切纹理准入以加速整块排空并防范 WDDM 分页抖动。
+pub(crate) const VRAM_RAW_HOLE_REUSE_REDLINE_PCT: u64 = 95;
 const VRAM_RAW_BUFFER_EXIT_PCT: u64 = VRAM_RAW_BUFFER_REDLINE_PCT - 3;
 
 static LAST_RAW_LOCAL: Mutex<(u64, u64)> = Mutex::new((0, 0));

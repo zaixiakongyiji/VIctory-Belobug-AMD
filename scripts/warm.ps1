@@ -15,6 +15,7 @@ param(
     [switch]$AllKnown,
     [switch]$Again,
     [switch]$SkipShaders,
+    [switch]$HdrClamp,
     [hashtable]$More = @{}
 )
 
@@ -26,6 +27,7 @@ if ($Safe) {
 } else {
     $settings.VICTORY_PORT_CBV = '1'
 }
+if ($HdrClamp) { $settings.VICTORY_HDR_CLAMP = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot '..\target' }

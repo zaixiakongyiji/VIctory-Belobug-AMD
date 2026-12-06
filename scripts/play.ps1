@@ -1,14 +1,22 @@
 # Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
-# -Safe         without the newer, faster ways (the first thing to try when something is wrong)
-# -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -Console      console profile: series-x (4K quality, default) or series-s (1080p, nearly 2x FPS on 8-core CPUs)
-# -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance): FSR 4.1.2 where AMD's SDK offers it for the card, FSR 3.1 otherwise
-# -FrameGen     FidelityFX frame generation (0=off, 1/3=FSR 3 analytical FG, 4=FSR 4 ML FG; requires PC FidelityFX)
-# -Build        target\diag (the default, the build all measurements are of) or target\release
-#               Light DRED is requested by default for diag and requires --features diagnostics.
-# -More         other settings: -More @{VICTORY_PANEL='1'}
+# -Safe           without the newer, faster ways (the first thing to try when something is wrong)
+# -RayTracing     the title's own ray-traced indirect light: lit interiors, about a third slower
+# -Console        console profile: series-x (4K quality, default) or series-s (1080p, nearly 2x FPS on 8-core CPUs)
+# -Fsr4K          PC FidelityFX at 3840x2160 (quality, balanced or performance; series-x only): FSR 4.1.2 where offered, FSR 3.1 otherwise
+# -FrameGen       FidelityFX frame generation (0=off, 1/3=FSR 3 analytical FG, 4=FSR 4 ML FG; enables Direct FG by default)
+# -ProxyFrameGen  use the legacy proxy swapchain FG path instead of Direct FG when -FrameGen is active
+# -Panel          enable the translucent blended on-screen stats panel (VICTORY_PANEL=1)
+# -NoFrameCap     unlock the title's 30/60 fps frame interval cap (VICTORY_FRAME_INTERVAL_MS=0)
+# -HdrClamp       clamp bright pixel outputs to console HDR range (VICTORY_HDR_CLAMP=1; re-translates shaders on first start)
+# -KeepShown      keep previous textures in waiting slots even under VRAM pressure (VICTORY_KEEP_SHOWN=3)
+# -SkipIntro      fast-forward startup Bink intro videos (VICTORY_SKIP_INTRO=1)
+# -Kbm            enable PC keyboard + mouse stand-in controls (VICTORY_KBM_PC=1)
+# -Build          target\diag (the default, the build all measurements are of) or target\release
+#                 Light DRED is requested by default for diag and requires --features diagnostics.
+# -More           other settings: -More @{VICTORY_PANEL_POS='top-left'}
 # Run `.\scripts\warm.ps1` once before playing so shaders & pipelines match `VICTORY_PORT_CBV=1`.
+# Run `cargo xtask agility` before building so `D3D12\D3D12Core.dll` (1.620.2) enables tight texture alignment.
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -17,6 +25,13 @@ param(
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('0', '1', '3', '4')][string]$FrameGen,
+    [switch]$ProxyFrameGen,
+    [switch]$Panel,
+    [switch]$NoFrameCap,
+    [switch]$HdrClamp,
+    [switch]$KeepShown,
+    [switch]$SkipIntro,
+    [switch]$Kbm,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
@@ -24,7 +39,7 @@ $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
+    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_ALPHA = '1'
     VICTORY_FILE_PHYSICAL = '0'; VICTORY_RESIDENCY = '1'; VICTORY_SEGMENT_TIGHT = '92'
     VICTORY_SWEEP_ASYNC = '1'; VICTORY_LIBRARY = '1'; VICTORY_LIBRARY_STORE_LATER = '1'; VICTORY_LIBRARY_SAVE_S = '60'
     VICTORY_SKIP_PIPELINES = '240cb516c1af0bc3'
@@ -36,6 +51,10 @@ $settings = @{
     VICTORY_WAIT_RESIDENT = 'textures'
     # Keep kernel section pool commit off by default (Win11 + RX 9070 XT leaks SharedCommittedPages on OpenExistingHeapFromFileMapping).
     VICTORY_POOL_COMMIT = '0'
+    # Enable 4 KiB small-texture fallback whenever Agility SDK tight alignment is unavailable (tight alignment runs automatically when present).
+    VICTORY_POOL_SMALL = '1'
+    # Allow tearing swapchain without VSync stalls (benefits native present and Direct FrameGen) and keep HUD-less FG active.
+    VICTORY_ALLOW_TEARING = '1'; VICTORY_VSYNC = '0'; VICTORY_FRAMEGEN_HUDLESS = '1'
 }
 if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'light' }
 if ($Safe) {
@@ -45,7 +64,7 @@ if ($Safe) {
     $settings.VICTORY_WC_NO_BACK = '0'; $settings.VICTORY_WC_KEEP_STORES = '0'
     $settings.VICTORY_CLOSED_PLAN = '0'
     $settings.VICTORY_THIN = '0'; $settings.VICTORY_UPLOAD_AHEAD = '0'; $settings.VICTORY_HELPER_PRIORITY = '0'
-    $settings.VICTORY_PICKED_WRITES = '0'; $settings.VICTORY_PLACED_ORDER = '0'
+    $settings.VICTORY_PICKED_WRITES = '0'; $settings.VICTORY_PLACED_ORDER = '0'; $settings.VICTORY_POOL_SMALL = '0'
 } else {
     # High-perf AMD RDNA4 ports + RX 9070 XT & 8C/16T (Ryzen 7 5700X/5800X) tuned defaults
     $settings.VICTORY_PORT_CONSTANTS = '1'; $settings.VICTORY_PORT_ALL = '1'; $settings.VICTORY_PORT_DESCRIPTORS = '1'
@@ -61,13 +80,28 @@ if ($Safe) {
     $settings.VICTORY_PICKED_WRITES = '1'; $settings.VICTORY_PLACED_ORDER = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
-if ($Fsr4K -and $Console -eq 'series-x') { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($Fsr4K) {
+    if ($Console -eq 'series-x') {
+        $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant()
+    } else {
+        Write-Host "Note: -Fsr4K only applies to -Console series-x; ignoring -Fsr4K for $Console."
+    }
+}
 if ($PSBoundParameters.ContainsKey('FrameGen')) {
     # fidelityfx.rs accepts '1' (FSR 3 analytical FG) and '4' (FSR 4 ML FG); map '3' alias to '1'.
     $fgMode = if ($FrameGen -eq '3') { '1' } else { $FrameGen }
     $settings.VICTORY_FIDELITYFX_FRAMEGEN = $fgMode
-    if ($fgMode -ne '0' -and -not $Fsr4K) { $settings.VICTORY_FSR_PC = '1' }
+    if ($fgMode -ne '0') {
+        if (-not $settings.ContainsKey('VICTORY_FSR_4K')) { $settings.VICTORY_FSR_PC = '1' }
+        $settings.VICTORY_FIDELITYFX_FRAMEGEN_DIRECT = if ($ProxyFrameGen) { '0' } else { '1' }
+    }
 }
+if ($Panel) { $settings.VICTORY_PANEL = '1' }
+if ($NoFrameCap) { $settings.VICTORY_FRAME_INTERVAL_MS = '0' }
+if ($HdrClamp) { $settings.VICTORY_HDR_CLAMP = '1' }
+if ($KeepShown) { $settings.VICTORY_KEEP_SHOWN = '3' }
+if ($SkipIntro) { $settings.VICTORY_SKIP_INTRO = '1' }
+if ($Kbm) { $settings.VICTORY_KBM_PC = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot '..\target' }
@@ -81,6 +115,10 @@ if (-not (Test-Path $victory)) {
         Write-Host "No victory.exe found (checked: $checked). Build it first (README.md)."
         exit 1
     }
+}
+$agilityDll = Join-Path (Split-Path $victory -Parent) 'D3D12\D3D12Core.dll'
+if (-not (Test-Path $agilityDll)) {
+    Write-Host "Note: $agilityDll not found; run 'cargo xtask agility' and rebuild to enable Agility SDK tight alignment."
 }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)

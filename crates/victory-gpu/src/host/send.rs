@@ -115,8 +115,171 @@ pub(super) struct Memory {
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
+impl Drop for Memory {
+    fn drop(&mut self) {
+        COUNTS[ALIVE].fetch_sub(1, Ordering::Relaxed);
+        COUNTS[ALIVE_BYTES].fetch_sub(self.size, Ordering::Relaxed);
+    }
+}
+
+/// About the memory, for the line ([`report`]): buffers alive and their
+/// bytes; of them the spare ones and their bytes (the others are with
+/// submissions in flight); the most bytes one submission asked for; the most
+/// in flight at once; buffers made since the start; and those let go, by the
+/// trim and for being over what is kept ([`kept`]).
+static COUNTS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+const ALIVE: usize = 0;
+const ALIVE_BYTES: usize = 1;
+const SPARE_NOW: usize = 2;
+const SPARE_BYTES: usize = 3;
+const LARGEST: usize = 4;
+const MOST_FLYING: usize = 5;
+const MADE: usize = 6;
+const TRIMMED: usize = 7;
+const OVER: usize = 8;
+
+/// The line about the memory submissions' sends come from.
+#[allow(dead_code)] // Wired into `host.rs` `Meter` during integration.
+pub(crate) fn report() -> String {
+    let c = COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let mb = |bytes: u64| bytes as f64 / f64::from(1u32 << 20);
+    format!(
+        "bytes submissions send up: {} buffers alive ({:.1} MB), {} in flight, {} spare ({:.1} MB), \
+         largest asked {} KB, most in flight at once {}, made {}, let go by the trim {}, \
+         let go over the {} MB kept {}",
+        c[ALIVE],
+        mb(c[ALIVE_BYTES]),
+        c[ALIVE].saturating_sub(c[SPARE_NOW]),
+        c[SPARE_NOW],
+        mb(c[SPARE_BYTES]),
+        c[LARGEST].div_ceil(1 << 10),
+        c[MOST_FLYING],
+        c[MADE],
+        c[TRIMMED],
+        kept() >> 20,
+        c[OVER],
+    )
+}
+
+/// The bytes of the buffers alive, for who adds up the upload buffers.
+#[allow(dead_code)] // Wired into `host.rs` `Meter` during integration.
+pub(crate) fn alive_bytes() -> u64 {
+    COUNTS[ALIVE_BYTES].load(Ordering::Relaxed)
+}
+
+/// The least a buffer is made with. (It was 8 MiB: every submission in
+/// flight at the busiest moment kept 8 MiB on the card, 71 buffers and
+/// 568 MB, for 0.1 MB sent a frame. Buffers under 2 MiB the layer below cuts
+/// from chunks of its own.)
+const LEAST: u64 = 64 << 10;
+
+/// The size a buffer for `asked` bytes is made with: by doubles, so that
+/// the next of about this size finds it (what submissions send differs from
+/// frame to frame).
+fn made_size(asked: u64) -> u64 {
+    asked.max(LEAST).next_power_of_two()
+}
+
+/// Things of some sizes that nothing holds now, with, for each size, the
+/// fewest there were since the last trim: that many nobody needed in all
+/// that time, whichever of them were taken and given back meanwhile.
+struct Kept<T> {
+    things: Vec<(T, u64)>,
+    /// By size. A size without an entry had none at the last trim: 0.
+    low: std::collections::BTreeMap<u64, usize>,
+}
+
+impl<T> Kept<T> {
+    const fn new() -> Self {
+        Kept {
+            things: Vec::new(),
+            low: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.things.iter().map(|(_, size)| size).sum()
+    }
+
+    /// One of `size` went: the fewest of that size since the last trim.
+    fn fewer(&mut self, size: u64) {
+        let now = self.things.iter().filter(|(_, s)| *s == size).count();
+        if let Some(low) = self.low.get_mut(&size) {
+            *low = (*low).min(now);
+        }
+    }
+
+    /// The smallest thing of at least `size` bytes, with its size.
+    fn take(&mut self, size: u64) -> Option<(T, u64)> {
+        let at = self
+            .things
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s))| *s >= size)
+            .min_by_key(|(_, (_, s))| *s)
+            .map(|(i, _)| i)?;
+        let taken = self.things.swap_remove(at);
+        self.fewer(taken.1);
+        Some(taken)
+    }
+
+    /// Evicts largest entries until kept bytes are at most `most`.
+    fn cap_bytes(&mut self, most: u64) -> Vec<(T, u64)> {
+        let mut over = Vec::new();
+        while self.bytes() > most {
+            let Some(at) = (0..self.things.len()).max_by_key(|&i| self.things[i].1) else {
+                break;
+            };
+            let gone = self.things.swap_remove(at);
+            self.fewer(gone.1);
+            over.push(gone);
+        }
+        over
+    }
+
+    /// Keeps `thing` (`size` bytes). What comes back is what goes for the
+    /// kept bytes being over `most`, the largest first.
+    fn give(&mut self, thing: T, size: u64, most: u64) -> Vec<(T, u64)> {
+        self.things.push((thing, size));
+        self.cap_bytes(most)
+    }
+
+    /// Removes and returns all kept entries, resetting idle watermarks.
+    fn drain_all(&mut self) -> Vec<(T, u64)> {
+        self.low.clear();
+        std::mem::take(&mut self.things)
+    }
+
+    /// What nobody needed since the last trim, taken out; the time until
+    /// the next begins.
+    fn trim(&mut self) -> Vec<(T, u64)> {
+        let mut out = Vec::new();
+        for (size, idle) in std::mem::take(&mut self.low) {
+            for _ in 0..idle {
+                let Some(at) = self.things.iter().position(|(_, s)| *s == size) else {
+                    break;
+                };
+                out.push(self.things.swap_remove(at));
+            }
+        }
+        for (_, size) in &self.things {
+            *self.low.entry(*size).or_insert(0) += 1;
+        }
+        out
+    }
+}
+
 /// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+static SPARE: Mutex<Kept<Memory>> = Mutex::new(Kept::new());
+
+/// Between two trims of the spare ones, milliseconds.
+const TRIM_EVERY: u64 = 10_000;
+
+/// The spare ones, for the line. Under their lock.
+fn note_spare(spare: &Kept<Memory>) {
+    COUNTS[SPARE_NOW].store(spare.things.len() as u64, Ordering::Relaxed);
+    COUNTS[SPARE_BYTES].store(spare.bytes(), Ordering::Relaxed);
+}
 
 /// At most this much is kept: 128 MiB on tight-RAM hosts (enough for two
 /// 64 MiB in-flight upload buffers without per-frame CreateCommittedResource
@@ -160,46 +323,81 @@ static ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 static DIRECT_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
+    COUNTS[LARGEST].fetch_max(size, Ordering::Relaxed);
+    let spare = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
-        }
-    }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame. At least 1 MiB (it was
-    // 8: a submission sends ~0.4 MB on average, and every one in the air
-    // held 8 MiB of shared memory, 434 of them = 3.4 GB in run t-trust3).
-    let size = size.max(1 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
+        let taken = spare.take(size);
+        note_spare(&spare);
+        taken
     };
-    ALLOCS.fetch_add(1, Ordering::Relaxed);
-    name(&buffer, || "bytes a submission sends up".into());
-    Some(Memory {
-        buffer,
-        data: data as usize,
-        size,
-    })
+    let memory = match spare {
+        Some((memory, _)) => memory,
+        None => {
+            let size = made_size(size);
+            let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+            let (buffer, data) = match mapped {
+                Some(made) => made,
+                None => host.upload_buffer(size)?,
+            };
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            name(&buffer, || "bytes a submission sends up".into());
+            COUNTS[ALIVE].fetch_add(1, Ordering::Relaxed);
+            COUNTS[ALIVE_BYTES].fetch_add(size, Ordering::Relaxed);
+            COUNTS[MADE].fetch_add(1, Ordering::Relaxed);
+            Memory {
+                buffer,
+                data: data as usize,
+                size,
+            }
+        }
+    };
+    let flying = COUNTS[ALIVE]
+        .load(Ordering::Relaxed)
+        .saturating_sub(COUNTS[SPARE_NOW].load(Ordering::Relaxed));
+    COUNTS[MOST_FLYING].fetch_max(flying, Ordering::Relaxed);
+    Some(memory)
 }
 
-/// The submission has run.
+/// The submission has run: its memory is kept for the next. What is over
+/// what is kept ([`kept`]) goes, and every [`TRIM_EVERY`] what no submission
+/// needed in that time. Those are spare, with no submission, and the ones
+/// they were with have run: retired outside the lock.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let mut gone = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let size = memory.size;
+        let over = spare.give(memory, size, kept());
+        COUNTS[OVER].fetch_add(over.len() as u64, Ordering::Relaxed);
+        gone.extend(over);
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = now_ms();
+        let last = LAST.load(Ordering::Relaxed);
+        if now >= last.saturating_add(TRIM_EVERY)
+            && LAST
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let idle = spare.trim();
+            COUNTS[TRIMMED].fetch_add(idle.len() as u64, Ordering::Relaxed);
+            gone.extend(idle);
+        }
+        note_spare(&spare);
+    }
+    // Let go outside the lock, and like every other object of the host's:
+    // once the submissions that could name it have long finished.
+    for (memory, _) in gone {
+        crate::host::retire(memory);
     }
 }
 
 pub(super) fn trim() {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     if crate::residency::critical_commit() {
-        let dropped = std::mem::take(&mut *spare);
+        let dropped = spare.drain_all();
+        COUNTS[TRIMMED].fetch_add(dropped.len() as u64, Ordering::Relaxed);
+        note_spare(&spare);
+        drop(spare);
         drop(dropped);
         return;
     }
@@ -207,13 +405,13 @@ pub(super) fn trim() {
     // buffers so active frames do not thrash `CreateCommittedResource` across
     // in-flight submissions.
     const WARM_CAP: u64 = 128 << 20;
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    let mut dropped = Vec::new();
-    while spare.iter().map(|m| m.size).sum::<u64>() > WARM_CAP {
-        dropped.push(spare.remove(0));
-    }
+    let dropped = spare.cap_bytes(WARM_CAP);
+    COUNTS[TRIMMED].fetch_add(dropped.len() as u64, Ordering::Relaxed);
+    note_spare(&spare);
     drop(spare);
-    drop(dropped);
+    for (memory, _) in dropped {
+        crate::host::retire(memory);
+    }
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -566,5 +764,138 @@ mod tests {
             assert_eq!(new_at, old_at);
         }
         assert_eq!(new_work, old_work);
+    }
+
+    fn sizes<T>(things: &[(T, u64)]) -> Vec<u64> {
+        let mut sizes: Vec<u64> = things.iter().map(|(_, s)| *s).collect();
+        sizes.sort_unstable();
+        sizes
+    }
+
+    /// A buffer is as large as what is asked, by doubles, and not under the
+    /// least: a submission that sends a few KB does not make 8 MiB.
+    #[test]
+    fn a_buffer_is_made_for_what_is_sent() {
+        assert_eq!(made_size(1), 64 << 10);
+        assert_eq!(made_size(4000), 64 << 10);
+        assert_eq!(made_size(64 << 10), 64 << 10);
+        assert_eq!(made_size((64 << 10) + 1), 128 << 10);
+        assert_eq!(made_size(100 << 10), 128 << 10);
+        assert_eq!(made_size(3 << 20), 4 << 20);
+        assert_eq!(made_size(9 << 20), 16 << 20);
+    }
+
+    /// The smallest that fits is taken, and nothing if none fits.
+    #[test]
+    fn the_smallest_that_fits_is_taken() {
+        let mut kept = Kept::new();
+        for (name, size) in [('a', 256), ('b', 64), ('c', 128)] {
+            assert!(kept.give(name, size, u64::MAX).is_empty());
+        }
+        assert_eq!(kept.take(100), Some(('c', 128)));
+        assert_eq!(kept.take(100), Some(('a', 256)));
+        assert_eq!(kept.take(100), None);
+        assert_eq!(kept.take(1), Some(('b', 64)));
+    }
+
+    /// Past the most kept, the largest go until the rest is under it.
+    #[test]
+    fn over_the_most_kept_the_largest_go() {
+        let mut kept = Kept::new();
+        assert!(kept.give('a', 64, 200).is_empty());
+        assert!(kept.give('b', 128, 200).is_empty());
+        assert_eq!(kept.give('c', 64, 200), vec![('b', 128)]);
+        assert_eq!(kept.bytes(), 128);
+        assert_eq!(kept.give('d', 512, 200), vec![('d', 512)]);
+        assert_eq!(sizes(&kept.things), [64, 64]);
+    }
+
+    /// Five of a size, of which at most two are out at once between two
+    /// trims: three go, whichever were taken. What came back since the last
+    /// trim stays one time more.
+    #[test]
+    fn the_trim_lets_go_what_was_never_needed() {
+        let mut kept = Kept::new();
+        for i in 0..5 {
+            kept.give(i, 64, u64::MAX);
+        }
+        kept.give(9, 1024, u64::MAX);
+        // All came since the last trim: none is known to be idle.
+        assert!(kept.trim().is_empty());
+        for _ in 0..3 {
+            let a = kept.take(10).unwrap();
+            let b = kept.take(10).unwrap();
+            kept.give(a.0, a.1, u64::MAX);
+            kept.give(b.0, b.1, u64::MAX);
+        }
+        // The large one was never taken; of the small ones three never
+        // were needed at once with the others.
+        assert_eq!(sizes(&kept.trim()), [64, 64, 64, 1024]);
+        assert_eq!(sizes(&kept.things), [64, 64]);
+        // The same use again: nothing more to let go.
+        let a = kept.take(10).unwrap();
+        let b = kept.take(10).unwrap();
+        assert_eq!(kept.take(10), None);
+        kept.give(a.0, a.1, u64::MAX);
+        kept.give(b.0, b.1, u64::MAX);
+        assert!(kept.trim().is_empty());
+        assert_eq!(sizes(&kept.things), [64, 64]);
+    }
+
+    /// A larger one that served a smaller asking was needed: it stays.
+    #[test]
+    fn a_larger_one_taken_for_want_of_a_smaller_stays() {
+        let mut kept = Kept::new();
+        kept.give('a', 64, u64::MAX);
+        kept.give('b', 256, u64::MAX);
+        assert!(kept.trim().is_empty());
+        let a = kept.take(10).unwrap();
+        let b = kept.take(10).unwrap();
+        assert_eq!((a.1, b.1), (64, 256));
+        kept.give(a.0, a.1, u64::MAX);
+        kept.give(b.0, b.1, u64::MAX);
+        assert!(kept.trim().is_empty());
+        assert_eq!(kept.things.len(), 2);
+    }
+
+    /// After one went for being over the most kept, the trim lets go the
+    /// idle one that is left, and not the one that came since.
+    #[test]
+    fn the_trim_after_one_went_over_the_most_kept() {
+        let mut kept = Kept::new();
+        kept.give('a', 128, u64::MAX);
+        kept.give('b', 128, u64::MAX);
+        assert!(kept.trim().is_empty());
+        // Now both count as idle; one goes for room.
+        assert_eq!(kept.give('c', 64, 200).len(), 1);
+        let out = kept.trim();
+        assert_eq!(sizes(&out), [128]);
+        assert_eq!(sizes(&kept.things), [64]);
+    }
+
+    /// Pressure trimming (`cap_bytes` and `drain_all`) keeps idle watermarks
+    /// consistent and drops largest buffers first.
+    #[test]
+    fn pressure_trim_caps_and_drains_cleanly() {
+        let mut kept = Kept::new();
+        kept.give('a', 64, u64::MAX);
+        kept.give('b', 256, u64::MAX);
+        kept.give('c', 128, u64::MAX);
+        assert!(kept.trim().is_empty());
+        let dropped = kept.cap_bytes(200);
+        assert_eq!(sizes(&dropped), [256]);
+        assert_eq!(kept.bytes(), 192);
+        // Remaining idle buffers still trim cleanly without stale watermark counts.
+        let drained = kept.drain_all();
+        assert_eq!(sizes(&drained), [64, 128]);
+        assert_eq!(kept.bytes(), 0);
+        assert!(kept.trim().is_empty());
+    }
+
+    #[test]
+    fn report_and_alive_bytes_format_cleanly() {
+        let line = report();
+        assert!(line.starts_with("bytes submissions send up:"));
+        let _ = alive_bytes();
     }
 }

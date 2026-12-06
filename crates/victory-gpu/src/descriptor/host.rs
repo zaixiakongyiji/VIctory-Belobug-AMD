@@ -534,6 +534,26 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
+/// Whether a slot that is let go, or whose view waits or could not be made,
+/// keeps a neutral grey stand-in resource handle (`VICTORY_GRAY_WAITING=1`;
+/// unset: off).
+fn gray_waiting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_GRAY_WAITING").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("slots let go or waiting show the neutral grey, not black (VICTORY_GRAY_WAITING)");
+        }
+        on
+    })
+}
+
+/// The slices [`neutral`] has, for a 2D array's view: one slice would leave
+/// every slice after the first reading zeros (a null), which colour transforms
+/// decode as green. More than any array resource observed; loads past it still
+/// return zero.
+const NEUTRAL_SLICES: u32 = 256;
+
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
@@ -560,7 +580,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                             Width: 1,
                             Height: 1,
-                            DepthOrArraySize: 1,
+                            DepthOrArraySize: NEUTRAL_SLICES as u16,
                             MipLevels: 1,
                             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -578,11 +598,6 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&made),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -598,7 +613,14 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                 };
-                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                for slice in 0..NEUTRAL_SLICES {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&made),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: slice },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                }
                 list.Close().ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
@@ -611,16 +633,44 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
-/// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
-/// view is a 2D texture's or an array's; else a null one of its kind.
-fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+/// Whether a view in `format` reads as colour, which [`neutral`]'s grey
+/// stands in for. Integer views read the grey bytes as an integer (a
+/// garbage value where a null gave zero, which a title may use as an index
+/// or a mask), and depth/stencil views are compared against a reference
+/// rather than sampled as colour (devices disagree on what a grey RGBA8
+/// comparison gives), so both keep their null.
+fn neutral_format(format: u32) -> bool {
+    use crate::resource::{DEPTH_FORMATS, pc_format};
+    let format = pc_format(format);
+    // The depth plane of 16-bit depth-stencil formats (118-120 become 45-47)
+    // and the R24G8 family's planes.
+    const DEPTH_VIEWS: [u32; 10] = [19, 20, 21, 22, 40, 44, 45, 46, 47, 55];
+    if DEPTH_FORMATS.iter().any(|&(typed, _)| typed == format) || DEPTH_VIEWS.contains(&format) {
+        return false;
+    }
+    // DXGI's *_UINT and *_SINT formats: 22 and 47 are stencil planes.
+    !matches!(
+        format,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 47 | 50 | 52
+            | 57 | 59 | 62 | 64
+    )
+}
+
+/// Binds [`neutral`] at `at` as a 2D texture's view or an array's, the
+/// dimensions it has, if `format` reads as colour (and it is not a depth
+/// texture's: `depth`); false: nothing is written.
+fn neutral_at(
+    format: u32,
+    dimension: u32,
+    array_size: u32,
+    depth: bool,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
-    };
+    if depth || !neutral_format(format) {
+        return false;
+    }
     let desc = match dimension {
         TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -635,21 +685,43 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MipLevels: 1,
+                    ArraySize: array_size.clamp(1, NEUTRAL_SLICES),
+                    ..Default::default()
+                },
             },
         },
-        _ => {
-            null_for(view, at);
-            return None;
-        }
+        _ => return false,
     };
     let (Some(texture), Some(host)) = (neutral(), host()) else {
-        null_for(view, at);
-        return None;
+        return false;
     };
     // SAFETY: a slot of our heap, a live texture.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
-    Some(texture.clone())
+    true
+}
+
+/// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
+/// view is a 2D colour texture's or an array's; else a null one of its kind.
+fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let (format, dimension, array_size, depth) = match view {
+        View::Shader(r, Some(desc)) => (
+            desc[0],
+            desc[1],
+            desc[7],
+            crate::resource::is_depth(*r as crate::object::This),
+        ),
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            (desc[0], desc[1], desc[7], resource[12] & 2 != 0)
+        }
+        _ => (0, 0, 0, false),
+    };
+    if neutral_at(format, dimension, array_size, depth, at) {
+        return neutral().cloned();
+    }
+    null_for(view, at);
+    None
 }
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
@@ -2627,10 +2699,7 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same | Kin::Moved | Kin::Sized => kin(&old, &view).kept(keep_shown()),
-                kin => crate::resource::room_lately() && kin.kept(keep_shown()),
-            });
+            let kept = old.is_some_and(|old| keeps_with(kin(&old, &view), keep_shown(), crate::resource::room_lately()));
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -2819,8 +2888,14 @@ impl HostHeap {
         }
     }
 
-    /// Makes host slot `index` null again, as it is before its view is
-    /// made: a null view of the kind it held. Under its lock ([`Made`]).
+    /// Makes host slot `index` read nothing again, as it is before its view
+    /// is made: the neutral texture for a 2D colour texture's view or an
+    /// array's (as the waiting paths show), a null view of the kind it held
+    /// for the others. Under its lock ([`Made`]).
+    ///
+    /// A null 2D view reads zeros, and a shader that unpacks normal channels
+    /// turns zeros into an invalid normal (neon green flashes while memory is
+    /// reclaimed). Grey yields a usable midpoint normal while streaming.
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
@@ -2830,18 +2905,29 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) if gray_waiting() => neutral_for(&view, self.at(index)),
+            Some(view) => {
+                null_for(&view, self.at(index));
+                None
+            }
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
+        if kept.is_some() {
+            UNMADE_NEUTRAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
-    /// what they were made from then, become null. None of their locks is
-    /// held here; one made from another record meanwhile is left as it is.
+    /// what they were made from then, are unmade ([`HostHeap::unmake`]).
+    /// None of their locks is held here; one made from another record
+    /// meanwhile is left as it is.
     fn unmake_stale(&self, index: u32, stale: Vec<(u32, u64)>) {
         for (slot, key) in stale {
             if slot == index || key == 0 {
@@ -3990,11 +4076,14 @@ impl HostHeap {
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
                 if is_texture_view(&old) {
-                    let eligible = kin.kept(keep_shown());
+                    let keep = keep_shown();
+                    let eligible = kin.kept(keep);
                     // Never drop an already-resident Same/Moved/Sized texture to NULL
-                    // (pitch-black) on a transient `!room_lately()` dip — keeping the
-                    // existing GPU texture costs zero extra VRAM.
-                    let room_ok = matches!(kin, Kin::Moved | Kin::Sized) || crate::resource::room_lately();
+                    // on a transient `!room_lately()` dip — keeping the existing GPU
+                    // texture costs zero extra VRAM. `VICTORY_KEEP_SHOWN=3` also keeps
+                    // `Other` regardless of room.
+                    let room_ok =
+                        matches!(kin, Kin::Moved | Kin::Sized) || keep >= 3 || crate::resource::room_lately();
                     let kept = room_ok && eligible;
                     if !room_ok && eligible {
                         TEX_HEALTH[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4026,13 +4115,8 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| {
-                    let k = kin(&old, &view);
-                    match k {
-                        Kin::Same | Kin::Moved | Kin::Sized => k.kept(keep_shown()),
-                        _ => crate::resource::room_lately() && k.kept(keep_shown()),
-                    }
-                });
+                let kept =
+                    old.is_some_and(|old| keeps_with(kin(&old, &view), keep_shown(), crate::resource::room_lately()));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -4062,14 +4146,21 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-            }
+            let stand_in = if kept.is_none() && !self.sampler {
+                if gray_waiting() {
+                    neutral_for(&view, self.at(index))
+                } else {
+                    null_for(&view, self.at(index));
+                    None
+                }
+            } else {
+                None
+            };
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(stand_in));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -5295,6 +5386,18 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, own_mips: u3
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Slots unmade because their memory was found to be another texture's or
+/// gone ([`HostHeap::unmake`]), since the start, that show the neutral
+/// texture until their new view is made (the others: a null of their kind).
+#[allow(dead_code)]
+pub(crate) static UNMADE_NEUTRAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Slots a null 2D texture view was written for ([`null_for`]) that show the
+/// neutral texture instead, since the start.
+#[allow(dead_code)]
+pub(crate) static NULL_NEUTRAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether a slot written with another view of the placed texture it
 /// shows keeps showing the old one until the new is made;
 /// `VICTORY_KEEP_VIEWS=0` makes it null at once, as before.
@@ -5367,16 +5470,34 @@ fn kin(old: &View, new: &View) -> Kin {
 
 /// Whether a slot that is written with a view of another texture goes on
 /// showing the one it shows until the new one is made and its upload has run
-/// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
-/// texture; 1: one of the same kind in another place or size; 2: any of the
-/// same dimension.
+/// (`VICTORY_KEEP_SHOWN`): 0: never, it falls back to the neutral texture /
+/// null; 1: one of the same kind in another place or size; 2: any of the
+/// same dimension while the card has room (Moved/Sized always kept); 3: as 2,
+/// and any of the same dimension even while short of room.
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
         return if on { 2 } else { 0 };
     }
     static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+    *KEEP.get_or_init(|| {
+        let keep = std::env::var("VICTORY_KEEP_SHOWN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|v| *v <= 3)
+            .unwrap_or(1);
+        if keep != 1 {
+            tracing::info!(keep, "slots written with another texture keep what they show (VICTORY_KEEP_SHOWN)");
+        }
+        keep
+    })
+}
+
+/// Whether `kin` is kept by `keep` and whether the card had room lately.
+fn keeps_with(kin: Kin, keep: u8, room: bool) -> bool {
+    // Same/Moved/Sized are always kept when eligible (zero extra VRAM for the
+    // already-resident texture); 3 also keeps Other regardless of room.
+    kin.kept(keep) && (room || keep >= 3 || matches!(kin, Kin::Same | Kin::Moved | Kin::Sized))
 }
 
 /// Slots that showed a texture and were written with a view of another,
@@ -5630,7 +5751,9 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
 
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
-/// view. Writes to it are dropped, reads give zeros.
+/// view. Writes to it are dropped; reads give zeros, save a 2D colour
+/// texture's view or an array's, which shows [`neutral`] ([`neutral_at`]):
+/// a null 2D view decodes as green in colour/normal unpacking shaders.
 fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -5650,9 +5773,22 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
-        // cubes), not always 2D.
-        View::Shader(_, Some(desc)) => return null_like(desc, at),
-        View::Placed(false, _, desc) => {
+        // cubes), not always 2D. One a shader reads as a 2D colour texture's
+        // (or an array's) is shown as the neutral texture instead: zeros
+        // decode as green in the title's own colour transforms.
+        View::Shader(r, Some(desc)) => {
+            let depth = crate::resource::is_depth(*r as crate::object::This);
+            if neutral_at(desc[0], desc[1], desc[7], depth, at) {
+                NULL_NEUTRAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            return null_like(desc, at);
+        }
+        View::Placed(false, resource, desc) => {
+            if neutral_at(desc[0], desc[1], desc[7], resource[12] & 2 != 0, at) {
+                NULL_NEUTRAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
@@ -5997,6 +6133,60 @@ mod tests {
             }
             buffer.Unmap(0, None);
         }
+    }
+
+    /// A null view of a 2D texture (or an array of them) is the neutral
+    /// texture instead: zeros decode as green in the title's own colour
+    /// transforms. Every other kind keeps its null.
+    #[test]
+    fn a_null_2d_texture_view_is_the_neutral_texture() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(host) = host() else { return };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        // Format, dimension, then mips, slices (64: an array's), plane.
+        let view = |format, dimension| {
+            View::Shader(0, Some([format, dimension, 5768, 0, 0, 1, 0, 64, 0, 0]))
+        };
+        let neutral = NULL_NEUTRAL.load(Relaxed);
+        null_for(&view(98, 4), heap.cpu(0));
+        null_for(&view(98, 5), heap.cpu(1));
+        assert_eq!(NULL_NEUTRAL.load(Relaxed), neutral + 2);
+        // (A 3D texture's and a cube's stay null; so do buffers'.)
+        null_for(&view(98, 8), heap.cpu(2));
+        null_for(&view(98, 9), heap.cpu(3));
+        null_for(&view(98, 1), heap.cpu(4));
+        assert_eq!(NULL_NEUTRAL.load(Relaxed), neutral + 2);
+        // An integer view reads the grey bytes as an integer, and a depth
+        // format's is compared, not sampled: both keep their null.
+        null_for(&view(42, 4), heap.cpu(5));
+        null_for(&view(40, 4), heap.cpu(6));
+        // A depth texture named by its resource, in a colour format's view.
+        let mut depth = [0u32; 14];
+        (depth[0], depth[12]) = (3, 2);
+        let placed = View::Placed(
+            false,
+            depth,
+            [98, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        null_for(&placed, heap.cpu(7));
+        assert_eq!(NULL_NEUTRAL.load(Relaxed), neutral + 2);
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn keep_shown_levels_respect_room_and_kind() {
+        assert!(!keeps_with(Kin::Moved, 0, true));
+        assert!(keeps_with(Kin::Moved, 1, true) && keeps_with(Kin::Moved, 1, false));
+        assert!(keeps_with(Kin::Sized, 1, false));
+        assert!(!keeps_with(Kin::Other, 1, true));
+        assert!(keeps_with(Kin::Moved, 2, false) && keeps_with(Kin::Sized, 2, false));
+        assert!(!keeps_with(Kin::Other, 2, false) && keeps_with(Kin::Other, 2, true));
+        assert!(!keeps_with(Kin::None, 2, true));
+        assert!(keeps_with(Kin::Other, 3, false) && keeps_with(Kin::Moved, 3, false));
+        assert!(!keeps_with(Kin::None, 3, false));
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.

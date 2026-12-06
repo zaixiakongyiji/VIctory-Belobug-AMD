@@ -5389,13 +5389,11 @@ pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// Slots unmade because their memory was found to be another texture's or
 /// gone ([`HostHeap::unmake`]), since the start, that show the neutral
 /// texture until their new view is made (the others: a null of their kind).
-#[allow(dead_code)]
 pub(crate) static UNMADE_NEUTRAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// Slots a null 2D texture view was written for ([`null_for`]) that show the
 /// neutral texture instead, since the start.
-#[allow(dead_code)]
 pub(crate) static NULL_NEUTRAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether a slot written with another view of the placed texture it

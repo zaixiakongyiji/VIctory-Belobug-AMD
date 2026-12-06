@@ -10611,6 +10611,11 @@ impl Meter {
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
                 );
+                tracing::info!(
+                    "texture slots shown the neutral texture while their view is not made, since the start: {} unmade (memory another texture's, or gone), {} whose null view the host would have written",
+                    crate::descriptor::host::UNMADE_NEUTRAL.load(Ordering::Relaxed),
+                    crate::descriptor::host::NULL_NEUTRAL.load(Ordering::Relaxed)
+                );
                 crate::tiles::status();
                 {
                     let [queued, due, away, partly, oldest] =
@@ -10726,6 +10731,27 @@ impl Meter {
                         per_frame(4) / 1e6,
                         per_frame(5),
                         per_frame(6) / 1e3
+                    );
+                }
+                tracing::info!("{}", send::report());
+                {
+                    // Alive is known only of the upload buffers whose holders
+                    // count them; the others are counted when made alone.
+                    let made = MADE.each_ref().map(|m| m.load(Ordering::Relaxed));
+                    tracing::info!(
+                        "host buffers by who makes them, since the start: {} upload buffers made ({} MB), of them alive now \
+                         {} MB of list scratch, {} MB of the lists' other uploads, {} MB of what submissions send up \
+                         (the rest is not counted alive); {} shared buffers made ({} MB) and {} card buffers made ({} MB), \
+                         neither counted alive",
+                        made[0],
+                        made[1] >> 20,
+                        ALIVE[2].load(Ordering::Relaxed) >> 20,
+                        ALIVE[7].load(Ordering::Relaxed) >> 20,
+                        send::alive_bytes() >> 20,
+                        made[2],
+                        made[3] >> 20,
+                        made[4],
+                        made[5] >> 20,
                     );
                 }
                 crate::wc::log(wc_sample);

@@ -139,7 +139,6 @@ const TRIMMED: usize = 7;
 const OVER: usize = 8;
 
 /// The line about the memory submissions' sends come from.
-#[allow(dead_code)] // Wired into `host.rs` `Meter` during integration.
 pub(crate) fn report() -> String {
     let c = COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let mb = |bytes: u64| bytes as f64 / f64::from(1u32 << 20);
@@ -162,7 +161,6 @@ pub(crate) fn report() -> String {
 }
 
 /// The bytes of the buffers alive, for who adds up the upload buffers.
-#[allow(dead_code)] // Wired into `host.rs` `Meter` during integration.
 pub(crate) fn alive_bytes() -> u64 {
     COUNTS[ALIVE_BYTES].load(Ordering::Relaxed)
 }

@@ -2688,9 +2688,19 @@ pub(crate) fn idle_census() -> [u64; 3] {
 const STALE_MS: u64 = 5_000;
 /// 单次 `let_go_idle` 持 `LIVE_TEXTURES` 锁期间最多执行的失活页查询次数（收敛 `VirtualQuery`/`K32QueryWorkingSetEx` 尖峰）。
 const STALE_CHECKS: usize = 128;
-/// 单次 `let_go_idle` 持有全局 `LIVE_TEXTURES` 锁的软时间预算（微秒），避免低优扫描线程长时间持锁引发优先级反转尖峰。
+/// 单次高压 `let_go_idle` 阶段一（候选扫描）的独立软时间预算（微秒），避免扫描阶段吞光阶段二驱逐预算。
+#[cfg(windows)]
+const SWEEP_SCAN_BUDGET_US: u64 = 1_500;
+/// 单次 `let_go_idle` 阶段二（真正执行驱逐 / 非压力清扫）的独立软时间预算（微秒），避免低优扫描线程长时间持锁。
 #[cfg(windows)]
 const SWEEP_LOCK_BUDGET_US: u64 = 4_000;
+
+/// 判断单阶段扫描或驱逐是否已用尽软时间预算（紧急显存压力下绝不因软预算提前截断）。
+#[cfg(windows)]
+#[inline]
+fn sweep_phase_budget_exceeded(elapsed_us: u64, budget_us: u64, emergency: bool) -> bool {
+    !emergency && elapsed_us >= budget_us
+}
 
 /// 从 `cursor` 起按地址升序环形遍历 `set`（到达尾部自动回绕到头部），最多返回 `limit.min(set.len())` 个互不重复的地址。
 #[cfg(windows)]
@@ -2737,10 +2747,13 @@ pub(crate) static STALE_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::
 /// resident bound-slot textures on the submit thread.
 #[cfg(windows)]
 const EMPTY_PRESSURE_SWEEP_COOLDOWN_MS: u64 = 2_000;
-/// Maximum number of `TEXTURES` entries scanned per pressured [`let_go_idle`]
-/// call (rolling window bounds per-call latency).
-#[cfg(windows)]
+/// Legacy full-table window constant retained for pressure-sweep streak unit tests.
+#[cfg(all(windows, test))]
 const PRESSURE_SWEEP_WINDOW: usize = 16_384;
+/// 面向 100% 全活 `LIVE_TEXTURES` 的单轮高压候选扫查窗口（密度较旧 `TEXTURES` 高 ~10×，
+/// 4,096 项活副本即覆盖相当于旧表 ~4 万项，同时控制候选排序与持锁时间在 1.5 ms 内）。
+#[cfg(windows)]
+const LIVE_PRESSURE_SWEEP_WINDOW: usize = 4_096;
 /// Maximum number of per-texture `made` mutex checks per pressured
 /// [`let_go_idle`] call, preventing lock storms over bound-slot textures.
 #[cfg(windows)]
@@ -2767,20 +2780,24 @@ fn skip_empty_pressure_sweep(
     now < last_empty_at.saturating_add(EMPTY_PRESSURE_SWEEP_COOLDOWN_MS)
 }
 
-/// Advances the rolling low-yield pressure-sweep streak:
-/// - Resets immediately if `most` is reached or at least
-///   [`MIN_PRESSURE_SWEEP_PROGRESS_BYTES`] was freed.
-/// - Enters cooldown once the cumulative scanned entries cover `full_len`.
+/// 推进低产出高压清扫累计计数（带 `evict_cut` 标记）：
+/// - 释放字节达到 `most` 或至少 [`MIN_PRESSURE_SWEEP_PROGRESS_BYTES`] 时立即清零；
+/// - 若阶段二因软时间预算或锁检查上限提前截断（仍有未评估候选），不计入空扫冷却，避免误触发 2 秒停摆；
+/// - 仅在完整扫过 `full_len` 且确实无足够可淘汰纹理时进入冷却。
 #[cfg(windows)]
-fn advance_pressure_sweep_streak(
+fn advance_pressure_sweep_streak_with_cut(
     full_len: usize,
     scanned: usize,
     freed_bytes: u64,
     most: u64,
     prev_streak: usize,
+    evict_cut: bool,
 ) -> (usize, bool) {
     if most == u64::MAX || freed_bytes >= most || freed_bytes >= MIN_PRESSURE_SWEEP_PROGRESS_BYTES {
         return (0, false);
+    }
+    if evict_cut {
+        return (prev_streak, false);
     }
     if full_len == 0 {
         return (0, true);
@@ -2791,6 +2808,21 @@ fn advance_pressure_sweep_streak(
     } else {
         (next, false)
     }
+}
+
+/// Advances the rolling low-yield pressure-sweep streak:
+/// - Resets immediately if `most` is reached or at least
+///   [`MIN_PRESSURE_SWEEP_PROGRESS_BYTES`] was freed.
+/// - Enters cooldown once the cumulative scanned entries cover `full_len`.
+#[cfg(all(windows, test))]
+fn advance_pressure_sweep_streak(
+    full_len: usize,
+    scanned: usize,
+    freed_bytes: u64,
+    most: u64,
+    prev_streak: usize,
+) -> (usize, bool) {
+    advance_pressure_sweep_streak_with_cut(full_len, scanned, freed_bytes, most, prev_streak, false)
 }
 
 /// Strict eviction eligibility guardrail: never evict render targets,
@@ -2868,9 +2900,10 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    // 仅遍历活副本索引 `LIVE_TEXTURES`（避开 90%+ `made.is_none()` 死壳与诊断 `TEXTURES` 锁竞争）；
-    // 非紧急清扫使用 `try_lock`，避免被并发创建/销毁短暂阻塞。
-    let mut live = if emergency {
+    // 仅遍历活副本索引 `LIVE_TEXTURES`（避开 90%+ `made.is_none()` 死壳与诊断 `TEXTURES` 长锁）；
+    // 紧急或高压态阻塞获取（`LIVE_TEXTURES` 仅由 ~100 ns 的插入/移除持有，绝不被 `census` 占用），
+    // 防止高压清扫被并发创建短暂碰撞而白白跳过一整拍；常规非压力态仍用 `try_lock`。
+    let mut live = if emergency || most != u64::MAX {
         live_textures()
     } else {
         match LIVE_TEXTURES.try_lock() {
@@ -2885,23 +2918,27 @@ pub(crate) fn let_go_idle() {
             }
         }
     };
-    let lock_began = std::time::Instant::now();
     let full_len = live.len();
     let mut pressure_scanned = 0usize;
     // 收集本轮驱逐或发现已变 `None` 的惰性残留，待迭代结束后在释放 `LIVE_TEXTURES` 前统一移除。
     let mut to_remove: Vec<usize> = Vec::new();
-    // With a limit, scan a bounded rolling window (`PRESSURE_SWEEP_WINDOW`),
-    // collecting idle candidates and sorting longest-idle first.
+    // 阶段一：在独立 `SWEEP_SCAN_BUDGET_US`（1.5 ms）预算内扫查有界活副本窗口并按最久未使用排序；
+    // 阶段一不获取 `HOST_WRITTEN` 互斥锁（留待阶段二二次核验），彻底避免扫表阶段饿死后续驱逐循环。
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
         if full_len > 0 {
+            let scan_began = std::time::Instant::now();
             let start_from = PRESSURE_FROM.load(Relaxed);
             let mut last_at = None;
             let mut broke_at = None;
-            for at in sweep_window(&live, start_from, PRESSURE_SWEEP_WINDOW) {
+            for at in sweep_window(&live, start_from, LIVE_PRESSURE_SWEEP_WINDOW) {
                 if pressure_scanned > 0
                     && (pressure_scanned & 63) == 0
-                    && lock_began.elapsed().as_micros() as u64 >= SWEEP_LOCK_BUDGET_US
+                    && sweep_phase_budget_exceeded(
+                        scan_began.elapsed().as_micros() as u64,
+                        SWEEP_SCAN_BUDGET_US,
+                        emergency,
+                    )
                 {
                     broke_at = Some(at);
                     break;
@@ -2918,7 +2955,6 @@ pub(crate) fn let_go_idle() {
                 if used != 0
                     && fills(&r.desc)
                     && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-                    && !crate::texture::host_wrote(at)
                 {
                     by_age.push((used & 0xffff_ffff, at));
                 }
@@ -2950,15 +2986,31 @@ pub(crate) fn let_go_idle() {
     let mut unpressured_broke = None;
     let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
+    // 阶段二独立计时：确保即使阶段一扫描与排序耗尽其预算，真正执行驱逐的循环仍完整享有 `SWEEP_LOCK_BUDGET_US`。
+    let evict_began = std::time::Instant::now();
+    let mut evict_cut = false;
     // 先收集待淘汰宿主纹理，待释放全局 `LIVE_TEXTURES` 锁后再统一 `retire`，避免持锁同步 Drop 争抢 D3D12/池锁。
     let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
     for at in sweep_window(&live, from, part).chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most || (!unpressured && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
+        if bytes >= most {
             break;
         }
-        if looked > 0 && (looked & 63) == 0 && lock_began.elapsed().as_micros() as u64 >= SWEEP_LOCK_BUDGET_US {
+        if !unpressured && lock_checks >= PRESSURE_MAX_LOCK_CHECKS {
+            evict_cut = true;
+            break;
+        }
+        if looked > 0
+            && (looked & 63) == 0
+            && sweep_phase_budget_exceeded(
+                evict_began.elapsed().as_micros() as u64,
+                SWEEP_LOCK_BUDGET_US,
+                emergency,
+            )
+        {
             if unpressured {
                 unpressured_broke = Some(at);
+            } else {
+                evict_cut = true;
             }
             break;
         }
@@ -3066,12 +3118,13 @@ pub(crate) fn let_go_idle() {
         crate::host::retire(host);
     }
     if most != u64::MAX {
-        let (next_streak, enter_cooldown) = advance_pressure_sweep_streak(
+        let (next_streak, enter_cooldown) = advance_pressure_sweep_streak_with_cut(
             full_len,
             pressure_scanned,
             bytes,
             most,
             EMPTY_STREAK.load(Relaxed),
+            evict_cut,
         );
         EMPTY_STREAK.store(next_streak, Relaxed);
         EMPTY_IDLE_MS.store(idle_ms, Relaxed);
@@ -6945,5 +6998,67 @@ float4 lit() : SV_Target { return 1.0; }
             }
         });
         drop(backing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sweep_phase_budgets_keep_eviction_independent_and_respect_emergency() {
+        // 阶段一扫描预算必须严格小于阶段二驱逐预算，且活副本窗口不应过大。
+        assert!(SWEEP_SCAN_BUDGET_US < SWEEP_LOCK_BUDGET_US);
+        assert!(LIVE_PRESSURE_SWEEP_WINDOW <= PRESSURE_SWEEP_WINDOW);
+        assert!(LIVE_PRESSURE_SWEEP_WINDOW >= 2_048);
+
+        // 常规态：独立计时各按各自预算触发截断。
+        assert!(!sweep_phase_budget_exceeded(SWEEP_SCAN_BUDGET_US - 1, SWEEP_SCAN_BUDGET_US, false));
+        assert!(sweep_phase_budget_exceeded(SWEEP_SCAN_BUDGET_US, SWEEP_SCAN_BUDGET_US, false));
+        // 即使阶段一用满 1.5 ms，阶段二独立计时从 0 起步仍有完整 4 ms 驱逐预算。
+        assert!(!sweep_phase_budget_exceeded(0, SWEEP_LOCK_BUDGET_US, false));
+        assert!(!sweep_phase_budget_exceeded(SWEEP_LOCK_BUDGET_US - 1, SWEEP_LOCK_BUDGET_US, false));
+        assert!(sweep_phase_budget_exceeded(SWEEP_LOCK_BUDGET_US, SWEEP_LOCK_BUDGET_US, false));
+
+        // 紧急显存压力态：两阶段均不得被软时间预算提前截断。
+        assert!(!sweep_phase_budget_exceeded(SWEEP_SCAN_BUDGET_US * 10, SWEEP_SCAN_BUDGET_US, true));
+        assert!(!sweep_phase_budget_exceeded(SWEEP_LOCK_BUDGET_US * 10, SWEEP_LOCK_BUDGET_US, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pressure_sweep_streak_skips_cooldown_when_eviction_was_budget_cut() {
+        let full_len = 8_000usize;
+        let most = 256 << 20;
+
+        // 阶段二因软时间预算或锁检查上限提前截断（仍有未评估候选）时，即使当轮释放 < 4 MiB
+        // 且 scanned >= full_len，也绝不可误触发 2 秒空扫冷却导致显存池饿死。
+        let (s_cut, cool_cut) = advance_pressure_sweep_streak_with_cut(
+            full_len,
+            full_len,
+            0,
+            most,
+            4_000,
+            true,
+        );
+        assert_eq!((s_cut, cool_cut), (4_000, false));
+
+        // 阶段二完整评估完所有候选且依然释放不足 4 MiB 时，才允许进入冷却。
+        let (s_done, cool_done) = advance_pressure_sweep_streak_with_cut(
+            full_len,
+            LIVE_PRESSURE_SWEEP_WINDOW,
+            0,
+            most,
+            s_cut,
+            false,
+        );
+        assert_eq!((s_done, cool_done), (0, true));
+
+        // 若阶段二在被截断前已释放 >= 4 MiB，则立即重置连续空扫计数。
+        let (s_ok, cool_ok) = advance_pressure_sweep_streak_with_cut(
+            full_len,
+            LIVE_PRESSURE_SWEEP_WINDOW,
+            MIN_PRESSURE_SWEEP_PROGRESS_BYTES,
+            most,
+            4_000,
+            true,
+        );
+        assert_eq!((s_ok, cool_ok), (0, false));
     }
 }

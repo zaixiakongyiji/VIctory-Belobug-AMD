@@ -114,13 +114,16 @@ fn blend_pipeline(host: &Host, code: &BlendCode, format: DXGI_FORMAT) -> Option<
         ..Default::default()
     };
     desc.RTVFormats[0] = format;
+    // Standard Porter-Duff Source-Over premultiplied alpha: keeps opaque back
+    // buffers at alpha=1 and writes valid premultiplied (rgb*a, a) onto a
+    // transparent UI plane for downstream premultiplied composition.
     desc.BlendState.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
         BlendEnable: true.into(),
         SrcBlend: D3D12_BLEND_SRC_ALPHA,
         DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
         BlendOp: D3D12_BLEND_OP_ADD,
-        SrcBlendAlpha: D3D12_BLEND_ZERO,
-        DestBlendAlpha: D3D12_BLEND_ONE,
+        SrcBlendAlpha: D3D12_BLEND_ONE,
+        DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
         BlendOpAlpha: D3D12_BLEND_OP_ADD,
         RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
         ..Default::default()

@@ -4619,6 +4619,15 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Clamps a pixel float colour output to the console's ±65024 range so no
+    /// finite value overflows a 16-bit float render target (`VICTORY_HDR_CLAMP=1`).
+    fn clamp_hdr(&mut self, r: V) -> V {
+        let min = self.s.m.f32((-HDR_MAX).to_bits());
+        let max = self.s.m.f32(HDR_MAX.to_bits());
+        let r = self.binary(35, r, min); // FMax
+        self.binary(36, r, max) // FMin
+    }
+
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     /// From upstream `77053a0` (the flush used by min, max and med3).
@@ -13450,7 +13459,9 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
+            let (kind, comp) = (el.kind, el.comp);
+            let target = !mesh && self.s.pixel && kind == 16 && comp == 9;
+            let (suffix, x) = match comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -13463,6 +13474,11 @@ impl<'a> Lower<'a> {
             };
             let x = if col < 3 && suffix == ".f32" {
                 self.particle_value(particle, x)
+            } else {
+                x
+            };
+            let x = if target && hdr_clamp() {
+                self.clamp_hdr(x)
             } else {
                 x
             };
@@ -14648,4 +14664,15 @@ mod tests {
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
     }
+}
+
+/// The console's largest pixel output magnitude ([`hdr_clamp`]).
+const HDR_MAX: f32 = 65024.0;
+
+/// `VICTORY_HDR_CLAMP=1` (off unless set to anything but `0`): a pixel program's float colour
+/// outputs are held to the console's ±65024, so no finite value overflows a 16-bit float
+/// target.
+pub fn hdr_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_some_and(|v| v != "0"))
 }

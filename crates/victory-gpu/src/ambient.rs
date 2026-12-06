@@ -33,6 +33,12 @@
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
+//!
+//! Transparent surfaces and particles take their light from a volume the
+//! title's rays fill (`CS_SpatialFilterAlpha`, 32x16x64): without them it
+//! holds the sky's light everywhere, and the dust and smoke of a room show
+//! as white specks and a pale veil. `VICTORY_AMBIENT_ALPHA` bounds that
+//! volume as the air's, right after the program that writes it.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -51,6 +57,10 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Filters the light transparent surfaces and particles get, a volume
+    /// before the eye (`CS_SpatialFilterAlpha`, the last program that writes
+    /// it; `VICTORY_AMBIENT_ALPHA`).
+    Alpha,
     /// Gives reflection rays that found nothing the sky probe's light
     /// (`sr_tracing:CS_RayMiss`). Without rays that is every reflection: the
     /// open sky at full strength in eyes and on wet or glossy surfaces even
@@ -67,6 +77,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if alpha() > 0.0 && has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if has(b"CS_RayMiss_de6b91a6") {
         Some(Role::Reflect)
     } else {
@@ -78,10 +90,20 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
-pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// The scene's depth: (0, 688), a view of format 21 (`R32_FLOAT_X8X24_TYPELESS`,
+/// the depth plane). (0, 464) of the same table is the stencil plane of the
+/// same texture (format 22, `X32_TYPELESS_G8X24_UINT`): reading it as depth
+/// placed every point by stencil bits.
+pub(crate) const DEPTH: (u8, u32) = (0, 688);
+/// The view formats the resolve's depth may have: the depth plane of a
+/// depth-stencil texture, or a plain 32-bit float.
+pub(crate) const DEPTH_FORMATS: [u32; 2] = [21, 41];
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where `CS_SpatialFilterAlpha` writes the light of transparent surfaces and
+/// particles (a volume of R11G11B10).
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
 /// Where the ray-miss program writes the light of missed reflection rays
 /// (float RGB; its only image store).
 pub(crate) const REFLECT: (u8, u32) = (1, 104);
@@ -126,6 +148,29 @@ pub(crate) fn on() -> bool {
     set() != Set::Off && (!crate::pipeline::builder_runs() || rt_cap().is_some())
 }
 
+/// The title's leftover diffuse light is kept at most `VICTORY_AMBIENT_MOST`
+/// (default 8.0) times the estimate when ray tracing is off. A tighter cap
+/// crushed daytime shade near black whenever shade filled the screen, driving
+/// auto-exposure up so sun, sky and reflections glared.
+fn most() -> f32 {
+    static MOST: OnceLock<f32> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_MOST")
+            .ok()
+            .map(|v| most_from(&v))
+            .unwrap_or(8.0)
+    })
+}
+
+/// [`most`] from its setting: a finite multiple >= 1.0, else default 8.0.
+fn most_from(set: &str) -> f32 {
+    set.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .unwrap_or(8.0)
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
@@ -134,6 +179,30 @@ fn air() -> f32 {
         let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
         set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
     })
+}
+
+/// The most light transparent surfaces and particles get from their volume,
+/// as a multiple of the light around (`VICTORY_AMBIENT_ALPHA=<multiple>`;
+/// unset: 1, on; 0: what the title has; [`Role::Alpha`]).
+///
+/// Without ray-tracing structures the alpha volume rays find the open sky from
+/// everywhere, lighting indoor dust and smoke as white specks and a pale veil.
+/// Outdoors the light around is already of the sky's order so the bound is neutral.
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_else(|_| "1".into());
+        alpha_from(&set)
+    })
+}
+
+/// [`alpha`] from its setting: a finite multiple over 0, else 0 (off).
+fn alpha_from(set: &str) -> f32 {
+    set.trim()
+        .parse()
+        .ok()
+        .filter(|v: &f32| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
 }
 
 /// The most a missed reflection ray brings, as a multiple of the light
@@ -149,13 +218,15 @@ fn reflect() -> f32 {
 
 /// How the slow mean of the light around follows the frames
 /// (`VICTORY_AMBIENT_SETTLE=<time constant in ms>[,<jump factor>[,<fresh
-/// seconds>]]`; unset: 250,3; 0: 0.04 of the way a frame, as before, which is 25
+/// seconds>]]`; unset: 250,0; 0: 0.04 of the way a frame, as before, which is 25
 /// frames: 0.8 s at the console's 30 frames a second, 2-4 s at 7-13). Set,
 /// it is the same share of the way a second whatever the frame rate, and a
-/// change by more than the jump factor (default 3; 0: none) is taken at
-/// once. Fresh seconds (default 0: none): for that long after such a jump
-/// the light the title's own resolve left is bounded by the estimate, not
-/// four times it, rising back to four times by the end.
+/// change by more than the jump factor (default 0: none) is taken at
+/// once. No jumps by default: indoors, turning from a window to a dark wall
+/// triggered >3x jumps that reset the slow mean to black and made exposure
+/// blind the window upon turning back. Fresh seconds (default 0: none): for
+/// that long after such a jump the light the title's own resolve left is
+/// bounded by the estimate, rising back to `most` times it by the end.
 #[derive(Clone, Copy)]
 struct Settle {
     ms: f32,
@@ -166,12 +237,11 @@ struct Settle {
 fn settle() -> Option<Settle> {
     static SET: OnceLock<Option<Settle>> = OnceLock::new();
     *SET.get_or_init(|| {
-        // Default on (250 ms, jump factor 3: reports/LIGHT-POPIN.md); `0`
-        // gives the old 0.04 of the way a frame.
-        let set = std::env::var("VICTORY_AMBIENT_SETTLE").unwrap_or_else(|_| "250,3".to_owned());
+        // Default on (250 ms; no jump, see above); `0` gives the old 0.04 of the way a frame.
+        let set = std::env::var("VICTORY_AMBIENT_SETTLE").unwrap_or_else(|_| "250,0".to_owned());
         let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok());
         let ms = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?;
-        let jump = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0);
+        let jump = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
         let fresh = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
         tracing::info!(
             ms,
@@ -617,6 +687,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
     if role == Role::Reflect && (constant > 0.0 || reflect() == 0.0) {
         return false;
     }
@@ -640,15 +713,19 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.size[0];
     words[7] = views.size[1];
     words[8] = follow(role).to_bits();
-    let most = if role == Role::Reflect {
+    let most_val = if role == Role::Reflect {
         reflect()
     } else if crate::pipeline::builder_runs() {
         rt_cap().unwrap_or(4.0)
     } else {
-        4.0
+        most()
     };
-    words[9] = most.to_bits();
-    words[10] = air().to_bits();
+    words[9] = most_val.to_bits();
+    let cap_val = match role {
+        Role::Alpha => alpha(),
+        _ => air(),
+    };
+    words[10] = cap_val.to_bits();
     words[11] = u32::from(crate::lightprobe::on());
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
@@ -679,7 +756,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
+            }
             Role::Reflect => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
                 if constant == 0.0 {
@@ -708,10 +787,37 @@ mod tests {
     }
 
     #[test]
+    fn alpha_setting() {
+        assert_eq!(alpha_from(""), 0.0);
+        assert_eq!(alpha_from("0"), 0.0);
+        assert_eq!(alpha_from("-1"), 0.0);
+        assert_eq!(alpha_from("nan"), 0.0);
+        assert_eq!(alpha_from("inf"), 0.0);
+        assert_eq!(alpha_from("off"), 0.0);
+        assert_eq!(alpha_from(" 1 "), 1.0);
+        assert_eq!(alpha_from("0.75"), 0.75);
+    }
+
+    #[test]
+    fn most_setting() {
+        assert_eq!(most_from(""), 8.0);
+        assert_eq!(most_from("0.5"), 8.0);
+        assert_eq!(most_from("nan"), 8.0);
+        assert_eq!(most_from("inf"), 8.0);
+        assert_eq!(most_from("1.0"), 1.0);
+        assert_eq!(most_from(" 4.5 "), 4.5);
+    }
+
+    #[test]
     fn roles_by_name() {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
+        assert_eq!(
+            role(b"..indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped.."),
+            Some(Role::Alpha)
+        );
+        assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 

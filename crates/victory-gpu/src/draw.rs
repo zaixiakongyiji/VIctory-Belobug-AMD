@@ -4594,7 +4594,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECT, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, REFLECT, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4603,6 +4603,7 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Alpha => ALPHA,
             Role::Reflect => REFLECT,
         };
         let Some((of, image)) = entry(ResourceType::Uav, at) else {
@@ -4610,6 +4611,13 @@ impl State {
             return false;
         };
         let depth = if role == Role::Resolve {
+            // Only a view of the depth plane: another slot's view (the
+            // stencil's) read as depth places every point wrong.
+            let format = self.table_view_format(t, DEPTH);
+            if format.is_some_and(|f| !crate::ambient::DEPTH_FORMATS.contains(&f)) {
+                once!(?format, "no stand-in for the indirect light: the depth slot holds another view");
+                return false;
+            }
             let Some((seen, depth)) = entry(ResourceType::Srv, DEPTH) else {
                 once!("no stand-in for the indirect light: no depth SRV");
                 return false;
@@ -4641,7 +4649,7 @@ impl State {
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || volume != (role == Role::Air) {
+        if of.Format.0 != format || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
@@ -4651,6 +4659,21 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
         })
+    }
+
+    /// The format of the shader-resource view at `slot` of the current
+    /// table, if it has a description of its own.
+    fn table_view_format(&self, t: &crate::pipeline::Translated, (slot, offset): (u8, u32)) -> Option<u32> {
+        t.used.iter().find(|u| {
+            u.kind == ResourceType::Srv && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        match crate::descriptor::view(table + u64::from(offset) * 4)? {
+            View::Shader(_, Some(desc)) => Some(desc[0]),
+            _ => None,
+        }
     }
 
     /// The view a shader of the bound pipeline reads through a table, at

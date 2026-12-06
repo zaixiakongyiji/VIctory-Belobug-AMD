@@ -381,6 +381,15 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
+    // The title's 16-bit range allocator: serialize +0xbc0380 and reject
+    // 0xffff in is_free_node (+0xad52e2) to prevent the long-session watchdog
+    // hang (+0x2215c35) and -1 link crash (+0xad533c, +0x2626911).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::range_allocator::apply(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

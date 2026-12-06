@@ -43,6 +43,8 @@ pub(crate) enum C {
     TexHot,
     /// Frames presented since the last line (what the line divides by).
     Frames,
+    /// Interpolated frames reported by successful FidelityFX callbacks or direct dispatches.
+    GeneratedFrames,
     /// Calls of list methods that record into a host list, and the
     /// nanoseconds they took, summed over the title's recording threads.
     RecordCalls,
@@ -133,6 +135,7 @@ pub(crate) enum C {
     IndirectBounded,
 }
 const COUNTERS: usize = 80;
+const _: () = assert!((C::IndirectBounded as usize) < COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1268,12 +1271,15 @@ fn page_faults() -> u64 {
 /// second or more: a 4 s frame after an unlogged 4 s frame showed two
 /// frames' counts as one's).
 pub(crate) fn log(frames: f64) {
-    let counted = taken(C::Frames as usize);
+    // 一次排空每个计数器，避免先读 Frames 再循环读时丢失两次读取之间的呈现计数。
+    let counts: [u64; COUNTERS] = std::array::from_fn(taken);
+    let counted = counts[C::Frames as usize];
+    let generated = counts[C::GeneratedFrames as usize];
     let frames = if counted > 0 { counted as f64 } else { frames };
     static FAULTS: AtomicU64 = AtomicU64::new(0);
     let faults = page_faults();
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);
-    let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
+    let c = counts.map(|n| n as f64 / frames);
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(
@@ -1364,6 +1370,8 @@ pub(crate) fn log(frames: f64) {
         (spent.0 as f64 / 1e3 / frames, spent.1 as f64 / 1e3 / frames)
     };
     tracing::info!(
+        rendered_frames = counted,
+        generated_frames = generated,
         "frame account per frame: after a present {:.1} ms until the first list call and {:.1} ms \
          until the first submission; {:.1} ms from the last submission to the present call; \
          lists reset in {:.1} ms; the process ran {user:.0} ms user + {kernel:.0} ms kernel on \

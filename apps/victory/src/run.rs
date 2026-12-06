@@ -168,7 +168,20 @@ pub fn run(
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
+        None => {
+            println!("build          unknown ({hash})");
+            // Another build's offsets differ, so fixed-offset patches are left
+            // out when their expected bytes do not match, and startup may fail.
+            tracing::warn!(
+                %hash,
+                "this is not the title's build 1.0.2.1 that this program is made for: \
+                 its fixes at fixed places are left out and it may not start; \
+                 use the 1.0.2.1 executable"
+            );
+            eprintln!(
+                "VIctory: this executable is not build 1.0.2.1 (blake3 {hash}); expect problems"
+            );
+        }
     }
 
     let images = cfg.cache_subdir("images")?;

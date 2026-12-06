@@ -48,6 +48,7 @@ const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
 const GET_RENDER_RESOLUTION: u64 = 0x1_0003;
+const JITTER_OFFSET: u64 = 0x1_0005;
 const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
 
 #[repr(C)]
@@ -142,6 +143,18 @@ struct OverrideVersion {
     header: Header,
     id: u64,
 }
+
+/// 相机抖动偏移查询结构：帧在相位序列中的索引与输出坐标指针。
+#[repr(C)]
+struct JitterOffset {
+    header: Header,
+    index: i32,
+    phases: i32,
+    x: *mut f32,
+    y: *mut f32,
+}
+
+const _: () = assert!(size_of::<JitterOffset>() == 0x28);
 
 type Create = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
 type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
@@ -604,6 +617,14 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: as above.
     let code = unsafe { (host.query)(context, desc) };
+    if kind == JITTER_OFFSET && code == OK {
+        // SAFETY: `desc` is a `JitterOffset` query by `kind`.
+        let q = unsafe { &*desc.cast::<JitterOffset>() };
+        if !q.x.is_null() && !q.y.is_null() {
+            // SAFETY: caller's output pointers, written by the host query above.
+            offset_census(q.index, q.phases, unsafe { [*q.x, *q.y] });
+        }
+    }
     if kind == GET_RENDER_RESOLUTION && code != OK {
         tracing::warn!(
             code,
@@ -611,6 +632,79 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         );
     }
     code
+}
+
+/// 统计缺失相机抖动（`jitter == [0.0, 0.0]`）的超分派发次数。
+struct JitterCensus {
+    all: std::sync::atomic::AtomicU64,
+    zeros: std::sync::atomic::AtomicU64,
+}
+
+impl JitterCensus {
+    const fn new() -> Self {
+        Self {
+            all: std::sync::atomic::AtomicU64::new(0),
+            zeros: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, jitter: [f32; 2]) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let zero = jitter[0] == 0.0 && jitter[1] == 0.0;
+        let zeros = if zero {
+            self.zeros.fetch_add(1, Relaxed) + 1
+        } else {
+            self.zeros.load(Relaxed)
+        };
+        let all = self.all.fetch_add(1, Relaxed) + 1;
+        all.is_multiple_of(600).then_some((all, zeros))
+    }
+}
+
+/// 每 600 次超分派发记录一次无相机抖动计数，用于定位画面整体发糊问题。
+fn jitter_census(jitter: [f32; 2]) {
+    static CENSUS: JitterCensus = JitterCensus::new();
+    if let Some((all, zeros)) = CENSUS.record(jitter) {
+        tracing::info!(
+            all,
+            zeros,
+            last = ?jitter,
+            "FidelityFX: upscalings without jitter"
+        );
+    }
+}
+
+/// 统计主机返回的抖动偏移采样（第 1、601、1201... 次查询）。
+struct OffsetCensus {
+    asked: std::sync::atomic::AtomicU64,
+}
+
+impl OffsetCensus {
+    const fn new() -> Self {
+        Self {
+            asked: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let asked = self.asked.fetch_add(1, Relaxed) + 1;
+        (asked % 600 == 1).then_some(asked)
+    }
+}
+
+/// 每 600 次（从第 1 次起）记录一次主机向标题返回的相机抖动偏移。
+fn offset_census(index: i32, phases: i32, offset: [f32; 2]) {
+    static CENSUS: OffsetCensus = OffsetCensus::new();
+    if let Some(asked) = CENSUS.record() {
+        tracing::info!(
+            asked,
+            index,
+            phases,
+            ?offset,
+            "FidelityFX: jitter offset the title asked for"
+        );
+    }
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -772,6 +866,7 @@ fn record_dispatch(
                 frame,
             );
         }
+        jitter_census(dispatch.jitter);
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
@@ -982,5 +1077,33 @@ mod tests {
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
         assert_eq!(host_state(0x14), None);
+    }
+
+    #[test]
+    fn jitter_census_counts_missing_camera_jitter_every_600_dispatches() {
+        let census = JitterCensus::new();
+        for i in 0..599 {
+            let jitter = if i % 3 == 0 { [0.0, 0.0] } else { [0.25, -0.125] };
+            assert_eq!(census.record(jitter), None);
+        }
+        // 第 600 次（索引 599，非 3 的倍数）触发汇报，前 599 次中有 200 次全零抖动。
+        assert_eq!(census.record([0.1, 0.2]), Some((600, 200)));
+        // 仅单轴为 0 不算无抖动；双轴同时为 0.0 才计数。
+        assert_eq!(census.record([0.0, 0.5]), None);
+        assert_eq!(census.record([-0.0, 0.0]), None);
+        for _ in 0..597 {
+            assert_eq!(census.record([0.1, 0.1]), None);
+        }
+        assert_eq!(census.record([0.0, 0.0]), Some((1200, 202)));
+    }
+
+    #[test]
+    fn offset_census_samples_first_and_every_600_queries() {
+        let census = OffsetCensus::new();
+        assert_eq!(census.record(), Some(1));
+        for _ in 2..=600 {
+            assert_eq!(census.record(), None);
+        }
+        assert_eq!(census.record(), Some(601));
     }
 }

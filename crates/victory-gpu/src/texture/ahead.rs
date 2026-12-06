@@ -394,9 +394,21 @@ impl Job {
 fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
     for job in &jobs {
         if ok {
-            job.staging.uploaded.store(true, Release);
-            job.staging.dirty.store(false, Release);
-            job.staging.note_held();
+            {
+                let staging = &job.staging;
+                let _last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+                // After `listed` gave up waiting (a second), a draw list may have kept this
+                // staging buffer and refreshed it (`once` false, set before its refresh under
+                // this lock): marking it clean now would drop that newer refresh, and the
+                // texture would show what it held before. Only an upload that is still the
+                // one-shot one is marked clean.
+                if staging.once.load(Relaxed) {
+                    staging.uploaded.store(true, Release);
+                    staging.dirty.store(false, Release);
+                    drop(_last);
+                    staging.note_held();
+                }
+            }
             job.copy.ahead.store(DONE, Release);
         } else {
             job.copy.ahead.store(LISTED, Release);
@@ -601,5 +613,25 @@ mod tests {
         assert!(job.staging.dirty.load(Acquire));
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!way.iter().any(|(serial, _)| *serial == copy.serial));
+    }
+
+    #[test]
+    fn stale_finish_does_not_clear_dirty_after_draw_list_refresh() {
+        let Some((texture, copy, _, _)) = placed_texture() else { return };
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        // Simulate a draw list taking ownership and marking the staging buffer
+        // for refresh after `listed` timed out while the early upload was in flight.
+        {
+            let _last = job.staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            job.staging.once.store(false, Relaxed);
+            job.staging.dirty.store(true, Release);
+        }
+        finish(vec![job.clone()], true);
+        assert_eq!(copy.ahead.load(Acquire), DONE);
+        assert!(!job.staging.uploaded.load(Acquire));
+        assert!(job.staging.dirty.load(Acquire));
     }
 }

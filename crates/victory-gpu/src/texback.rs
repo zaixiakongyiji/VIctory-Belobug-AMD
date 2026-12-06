@@ -19,6 +19,7 @@
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -109,13 +110,153 @@ struct Ticket {
     at: usize,
     end: usize,
     valid: AtomicBool,
+    /// Serializes `put` against `invalidate` for this allocation only, without
+    /// blocking on the global `MAPPING` rwlock during unrelated 4K remaps.
+    busy: Mutex<()>,
 }
 
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
+struct Kept {
+    entries: Vec<((usize, usize, usize), Vec<u8>)>,
+    bytes: usize,
+}
+
+impl Kept {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    fn take(&mut self, key: (usize, usize, usize), size: usize) -> Option<Vec<u8>> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(k, bytes)| *k == key && bytes.len() == size)?;
+        let (_, bytes) = self.entries.swap_remove(pos);
+        self.bytes = self.bytes.saturating_sub(bytes.len());
+        Some(bytes)
+    }
+
+    fn store(&mut self, key: (usize, usize, usize), bytes: Vec<u8>, cap: usize) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let old = self.entries.swap_remove(pos).1;
+            self.bytes = self.bytes.saturating_sub(old.len());
+        }
+        let len = bytes.len();
+        if len > cap {
+            return;
+        }
+        while self.bytes.saturating_add(len) > cap && !self.entries.is_empty() {
+            let evicted = self.entries.remove(0).1;
+            self.bytes = self.bytes.saturating_sub(evicted.len());
+        }
+        self.bytes = self.bytes.saturating_add(len);
+        self.entries.push((key, bytes));
+    }
+
+    fn retain_by(&mut self, mut keep: impl FnMut(usize, usize, usize) -> bool) {
+        self.entries.retain(|((owner, at, end), bytes)| {
+            let kept = keep(*owner, *at, *end);
+            if !kept {
+                self.bytes = self.bytes.saturating_sub(bytes.len());
+            }
+            kept
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+static KEPT: Mutex<Kept> = Mutex::new(Kept::new());
+
+struct Pool {
+    by_size: BTreeMap<u64, Vec<ID3D12Resource>>,
+    bytes: u64,
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool {
+    by_size: BTreeMap::new(),
+    bytes: 0,
+});
+
+fn pool_cap() -> u64 {
+    if crate::residency::limited_host_ram() {
+        8 << 20
+    } else {
+        32 << 20
+    }
+}
+
+fn kept_cap() -> usize {
+    if crate::residency::limited_host_ram() {
+        8 << 20
+    } else {
+        32 << 20
+    }
+}
+
+fn pooled(size: u64) -> bool {
+    (1..=1 << 20).contains(&size)
+}
+
+fn ready_buffer(size: u64) -> Option<ID3D12Resource> {
+    if !pooled(size) {
+        return None;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let group = pool.by_size.get_mut(&size)?;
+    let buffer = group.pop()?;
+    if group.is_empty() {
+        pool.by_size.remove(&size);
+    }
+    pool.bytes = pool.bytes.saturating_sub(size.next_multiple_of(65536));
+    Some(buffer)
+}
+
+fn recycle(size: u64, buffer: ID3D12Resource) {
+    if !pooled(size) {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let charge = size.next_multiple_of(65536);
+    if pool.bytes.saturating_add(charge) <= pool_cap() {
+        pool.bytes = pool.bytes.saturating_add(charge);
+        pool.by_size.entry(size).or_default().push(buffer);
+    }
+}
+
+static WAITING: Mutex<Vec<Back>> = Mutex::new(Vec::new());
+static WAITS: AtomicBool = AtomicBool::new(false);
+
+/// Releases cached readback buffers and tiled scratch buffers under host RAM pressure.
+pub(crate) fn trim() {
+    let dropped: Vec<ID3D12Resource> = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.bytes = 0;
+        std::mem::take(&mut pool.by_size)
+            .into_values()
+            .flatten()
+            .collect()
+    };
+    drop(dropped);
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+    let ticket = Arc::new(Ticket {
+        owner,
+        at,
+        end,
+        valid: AtomicBool::new(true),
+        busy: Mutex::new(()),
+    });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
@@ -123,30 +264,44 @@ fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     ticket
 }
 
-fn invalidate(matches: impl Fn(&Ticket) -> bool) {
+fn invalidate(matches: impl Fn(usize, usize, usize) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
-        let Some(ticket) = weak.upgrade() else { return false };
-        if matches(&ticket) {
-            ticket.valid.store(false, Ordering::Release);
-        }
-        true
-    });
+    let hit: Vec<Arc<Ticket>> = {
+        let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hit = Vec::new();
+        tickets.retain(|weak| {
+            let Some(ticket) = weak.upgrade() else {
+                return false;
+            };
+            if matches(ticket.owner, ticket.at, ticket.end) {
+                ticket.valid.store(false, Ordering::Release);
+                hit.push(ticket);
+            }
+            true
+        });
+        hit
+    };
+    KEPT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain_by(|owner, at, end| !matches(owner, at, end));
+    for ticket in hit {
+        drop(ticket.busy.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 pub(crate) fn released(owner: usize) {
-    invalidate(|ticket| ticket.owner == owner);
+    invalidate(|of, _, _| of == owner);
 }
 
 pub(crate) fn replaced(at: usize) {
-    invalidate(|ticket| ticket.at == at);
+    invalidate(|_, start, _| start == at);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
-    invalidate(|ticket| at < ticket.end && ticket.at < end);
+    invalidate(|_, start, stop| at < stop && start < end);
 }
 
 pub(crate) struct Target {
@@ -159,19 +314,21 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
-        let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
     }
 
-    pub(crate) fn owner(&self) -> usize { self.ticket.owner }
+    pub(crate) fn owner(&self) -> usize {
+        self.ticket.owner
+    }
 }
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    size: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -182,6 +339,10 @@ pub(crate) struct Back {
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
+    }
+
+    fn key(&self) -> (usize, usize, usize) {
+        (self.ticket.owner, self.ticket.at, self.ticket.end)
     }
 }
 
@@ -222,7 +383,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = ready_buffer(total).or_else(|| host.read_back_buffer(total))?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -239,17 +400,74 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back {
+        buffer,
+        size: total,
+        footprints,
+        rows,
+        mips,
+        layout: target.layout,
+        ticket: target.ticket,
+    })
+}
+
+/// Whether completed texture readbacks are waiting to be tiled into title memory.
+pub(crate) fn has_waiting() -> bool {
+    WAITS.load(Ordering::Acquire)
+}
+
+/// Queues completed readbacks, superseding older copies of the same texture
+/// allocation and recycling their readback buffers back to the pool.
+pub(crate) fn enqueue(backs: Vec<Back>) {
+    if backs.is_empty() {
+        return;
+    }
+    let mut superseded: Vec<(u64, ID3D12Resource)> = Vec::new();
+    {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        for back in backs {
+            let key = back.key();
+            if let Some(pos) = waiting.iter().position(|older| older.key() == key) {
+                let older = waiting.swap_remove(pos);
+                superseded.push((older.size, older.buffer));
+            }
+            waiting.push(back);
+        }
+        WAITS.store(true, Ordering::Release);
+    }
+    for (size, buffer) in superseded {
+        recycle(size, buffer);
+    }
+}
+
+/// Queues and immediately tiles completed readbacks into title memory.
+pub(crate) fn land(backs: Vec<Back>) {
+    enqueue(backs);
+    flush();
+}
+
+/// Tiles all queued completed readbacks into title memory and recycles their buffers.
+pub(crate) fn flush() {
+    if !WAITS.load(Ordering::Acquire) {
+        return;
+    }
+    let backs = {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        WAITS.store(false, Ordering::Release);
+        std::mem::take(&mut *waiting)
+    };
+    for back in backs {
+        put(&back);
+        recycle(back.size, back.buffer);
+    }
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
-pub(crate) fn land(back: &Back) {
+fn put(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
-    // The lock is held only to look at the ticket and while the bytes go into
-    // title memory, so backs can be tiled on several threads at once
-    // (`crate::host` lands a flight's backs side by side).
+    static UNTILED: AtomicU64 = AtomicU64::new(0);
+    let _busy = back.ticket.busy.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -259,11 +477,19 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return;
-    }
+    let key = back.key();
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take(key, size);
+    let mut tiled = match kept {
+        Some(tiled) => tiled,
+        None => {
+            let mut tiled = vec![0u8; size];
+            // Keep title bytes the subresources do not cover.
+            if !crate::host::read_into(at as *const u8, &mut tiled) {
+                return;
+            }
+            tiled
+        }
+    };
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
@@ -279,8 +505,21 @@ pub(crate) fn land(back: &Back) {
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
         if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            let failed = UNTILED.fetch_add(1, Ordering::Relaxed) + 1;
+            if failed.is_power_of_two() {
+                let d = &back.layout.desc;
+                tracing::warn!(
+                    ?e,
+                    failed,
+                    mip,
+                    slice,
+                    swizzle = d.swizzle.0,
+                    width = d.width,
+                    height = d.height,
+                    element_bytes = d.element_bytes,
+                    "a texture copied back could not be tiled; title memory keeps what it had"
+                );
+            }
             // SAFETY: mapped above.
             unsafe { back.buffer.Unmap(0, None) };
             return;
@@ -288,14 +527,23 @@ pub(crate) fn land(back: &Back) {
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !back.ticket.valid.load(Ordering::Acquire) {
-        return;
-    }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check validity under KEPT lock so concurrent invalidate() never leaves an orphan.
+        if back.ticket.valid.load(Ordering::Acquire) {
+            kept.store(key, tiled, kept_cap());
+        }
+    }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+        tracing::info!(
+            copied,
+            bytes = size,
+            swizzle = back.layout.desc.swizzle.0,
+            not_tiled = UNTILED.load(Ordering::Relaxed),
+            "texture readback landed"
+        );
     }
 }
 
@@ -354,5 +602,56 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn invalidate_waits_only_for_matching_ticket_busy_not_unrelated_ones() {
+        let water = track(191, 0x10_0000, 0x14_0000);
+        let other = track(192, 0x80_0000, 0x84_0000);
+        let busy = water.busy.lock().unwrap();
+
+        // Remapping an unrelated 4K texture range must not block on `water.busy`.
+        remapped(0x80_0000, 0x4_0000);
+        assert!(!other.valid.load(Ordering::Acquire));
+        assert!(water.valid.load(Ordering::Acquire));
+
+        // Remapping the overlapping water range must invalidate and wait until `busy` drops.
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
+        let handle = std::thread::spawn(move || {
+            remapped(0x11_0000, 0x1_0000);
+            done_bg.store(true, Ordering::Release);
+        });
+        while water.valid.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert!(!done.load(Ordering::Acquire));
+        drop(busy);
+        handle.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn kept_buffer_cache_replaces_and_caps_bytes() {
+        let mut kept = Kept::new();
+        kept.store((1, 0x1000, 0x1100), vec![1u8; 256], 512);
+        kept.store((2, 0x2000, 0x2100), vec![2u8; 256], 512);
+        assert_eq!(kept.bytes, 512);
+
+        // Storing a 3rd entry evicts the oldest one to stay within cap.
+        kept.store((3, 0x3000, 0x3100), vec![3u8; 256], 512);
+        assert_eq!(kept.bytes, 512);
+        assert!(kept.take((1, 0x1000, 0x1100), 256).is_none());
+
+        // Replacing an existing key updates bytes without duplicating.
+        kept.store((2, 0x2000, 0x2100), vec![9u8; 256], 512);
+        assert_eq!(kept.bytes, 512);
+        let got = kept.take((2, 0x2000, 0x2100), 256).unwrap();
+        assert_eq!(got[0], 9);
+        assert_eq!(kept.bytes, 256);
+
+        // Invalidating matching entries clears both entries and byte count.
+        kept.retain_by(|owner, _, _| owner != 3);
+        assert_eq!(kept.bytes, 0);
     }
 }

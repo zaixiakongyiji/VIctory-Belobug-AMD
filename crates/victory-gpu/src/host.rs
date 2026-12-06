@@ -887,6 +887,7 @@ fn sweep() {
         trim_upload_pool(upload_pool_budget());
         trim_preludes();
         send::trim();
+        crate::texback::trim();
         card_steps::trim();
         crate::shadow::trim_snapshots();
         crate::list::trim_idle(128);
@@ -5077,32 +5078,23 @@ pub(crate) fn walls_trace() -> bool {
 /// All of them took the landing thread 65 ms a frame while moving about
 /// (user's run 2026-11-29 02:17), the frames waiting.
 fn read_backs_of<'a>(lists: impl Iterator<Item = &'a HostList>) {
-    let lists: Vec<&HostList> = lists.collect();
-    let deferred: Vec<_> = lists.iter().map(|l| l.deferred()).collect();
-    let mut last: std::collections::HashMap<(usize, usize), &crate::texback::Back> = std::collections::HashMap::new();
-    for d in &deferred {
-        for back in &d.texture_backs {
-            last.insert(back.range(), back);
-        }
-    }
-    // One after another on this thread: the kept threads' pool takes one
-    // batch at a time, and the submitting thread's refreshes would wait.
-    for back in last.into_values() {
-        crate::texback::land(back);
-    }
-    drop(deferred);
+    let mut backs = Vec::new();
     for list in lists {
+        {
+            let mut deferred = list.deferred();
+            backs.append(&mut deferred.texture_backs);
+        }
         read_backs(list, false);
     }
+    crate::texback::enqueue(backs);
 }
 
 fn read_backs(list: &HostList, textures: bool) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     if textures {
-        for back in &list.deferred().texture_backs {
-            crate::texback::land(back);
-        }
+        let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
+        crate::texback::land(texture_backs);
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
@@ -5325,6 +5317,7 @@ impl Host {
         trim_batch_buffers();
         trim_upload_pool(0);
         send::trim();
+        crate::texback::trim();
         card_steps::trim();
         crate::shadow::trim_snapshots();
         if force_settle && let Ok(mut sub) = self.submitted.try_lock() {
@@ -6508,14 +6501,26 @@ impl Host {
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
+                    if crate::texback::has_waiting() {
+                        crate::texback::flush();
+                        telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
+                    }
                     what.write(at as *mut u8, bytes);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
+                    if crate::texback::has_waiting() {
+                        crate::texback::flush();
+                        telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
+                    }
                     crate::fence::set(fence as crate::object::This, value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        if crate::texback::has_waiting() {
+            crate::texback::flush();
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
@@ -7060,10 +7065,17 @@ impl Host {
                         }
                         landed.push((flight.lists, flight.order));
                     }
-                    Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Write(at, what, bytes) => {
+                        crate::texback::flush();
+                        what.write(at as *mut u8, bytes);
+                    }
+                    Late::Signal(fence, value) => {
+                        crate::texback::flush();
+                        crate::fence::set(fence as crate::object::This, value);
+                    }
                 }
             }
+            crate::texback::flush();
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
                 if crate::framegen::direct() {

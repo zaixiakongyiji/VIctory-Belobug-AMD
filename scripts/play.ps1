@@ -38,7 +38,7 @@ param(
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
-    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
+    VICTORY_INDIRECT_BATCH = '2'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_ALPHA = '1'
     VICTORY_FILE_PHYSICAL = '0'; VICTORY_RESIDENCY = '1'; VICTORY_SEGMENT_TIGHT = '92'
     VICTORY_SWEEP_ASYNC = '1'; VICTORY_LIBRARY = '1'; VICTORY_LIBRARY_STORE_LATER = '1'; VICTORY_LIBRARY_SAVE_S = '60'
@@ -65,8 +65,11 @@ if ($Safe) {
     $settings.VICTORY_CLOSED_PLAN = '0'
     $settings.VICTORY_THIN = '0'; $settings.VICTORY_UPLOAD_AHEAD = '0'; $settings.VICTORY_HELPER_PRIORITY = '0'
     $settings.VICTORY_PICKED_WRITES = '0'; $settings.VICTORY_PLACED_ORDER = '0'; $settings.VICTORY_POOL_SMALL = '0'
+    $settings.VICTORY_MAP_THREADS = '1'
 } else {
     # High-perf AMD RDNA4 ports + RX 9070 XT & 8C/16T (Ryzen 7 5700X/5800X) tuned defaults
+    # Use 4 map threads so xmem::change() + map_same_skip() stay active during 4K streaming without oversubscribing 6C/8C CPUs.
+    $settings.VICTORY_MAP_THREADS = '4'
     $settings.VICTORY_PORT_CONSTANTS = '1'; $settings.VICTORY_PORT_ALL = '1'; $settings.VICTORY_PORT_DESCRIPTORS = '1'
     $settings.VICTORY_PORT_CBV = '1'; $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_WC_NO_BACK = '1'; $settings.VICTORY_WC_KEEP_STORES = '1'

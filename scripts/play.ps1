@@ -68,8 +68,9 @@ if ($Safe) {
     $settings.VICTORY_MAP_THREADS = '1'
 } else {
     # High-perf AMD RDNA4 ports + RX 9070 XT & 8C/16T (Ryzen 7 5700X/5800X) tuned defaults
-    # Use 8 map threads (benchmark-optimal for VAD lock queue) so xmem::change() + map_same_skip() stay fast during 4K streaming.
-    $settings.VICTORY_MAP_THREADS = '8'
+    # Keep 1 map thread: xmem.rs now runs GROUP=64 batching + map_same_skip() inline without spawning 7 ABOVE_NORMAL threads
+    # that preempt title/thin/behind threads and contend on the Windows VAD lock (reduces tex_ref_kern and title_stall p90).
+    $settings.VICTORY_MAP_THREADS = '1'
     $settings.VICTORY_PORT_CONSTANTS = '1'; $settings.VICTORY_PORT_ALL = '1'; $settings.VICTORY_PORT_DESCRIPTORS = '1'
     $settings.VICTORY_PORT_CBV = '1'; $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_WC_NO_BACK = '1'; $settings.VICTORY_WC_KEEP_STORES = '1'

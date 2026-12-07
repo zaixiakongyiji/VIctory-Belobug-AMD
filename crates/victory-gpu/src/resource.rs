@@ -425,15 +425,6 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// The colour twin of title texture `this`, if it has one.
-#[cfg(windows)]
-pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
-    if this.is_null() {
-        return None;
-    }
-    hosted(this, true).and_then(|made| made.1)
-}
-
 /// The twin's texture, for the unordered access views of `this`.
 #[cfg(windows)]
 pub(crate) fn twin_resource<'a>(
@@ -1535,6 +1526,7 @@ pub(crate) fn want_level(this: This, first: u32) {
         if let Some(old) = made.take() {
             r.host.used.store(0, Relaxed);
             r.host.has_host.store(false, std::sync::atomic::Ordering::Release);
+            bump_tex_desc_epoch(this as usize);
             REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
             true
         } else {
@@ -1544,6 +1536,46 @@ pub(crate) fn want_level(this: This, first: u32) {
     if took {
         // 先释放 `r.host.made` 再同步 `LIVE_TEXTURES`，保证两把锁之间不存在 AB-BA 死锁环。
         sync_live_texture(this as usize, r);
+    }
+}
+
+/// 64 分片纹理描述符失效代计数（缓存行对齐，消除伪共享）：
+/// 纹理宿主副本创建、扩容替换、驱逐、销毁、瓦片首显层变更或预填充变更时递增，
+/// 供帧级 `ListViews` 在不解引用原始 `Resource` 指针的前提下零锁校验纹理视图是否失效。
+#[cfg(windows)]
+#[repr(align(64))]
+struct AlignedTexEpoch(std::sync::atomic::AtomicU64);
+
+#[cfg(windows)]
+static TEX_DESC_EPOCH: [AlignedTexEpoch; 64] =
+    [const { AlignedTexEpoch(std::sync::atomic::AtomicU64::new(1)) }; 64];
+
+#[cfg(windows)]
+#[inline]
+fn tex_desc_bucket(resource: usize) -> usize {
+    ((resource >> 6) ^ (resource >> 12)) & 63
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn tex_desc_epoch(resource: usize) -> u64 {
+    TEX_DESC_EPOCH[tex_desc_bucket(resource)]
+        .0
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn bump_tex_desc_epoch(resource: usize) {
+    TEX_DESC_EPOCH[tex_desc_bucket(resource)]
+        .0
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(windows)]
+pub(crate) fn bump_all_tex_desc_epochs() {
+    for e in &TEX_DESC_EPOCH {
+        e.0.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1994,6 +2026,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[6].fetch_add(1, Relaxed);
             *made = Some((std::sync::Arc::new(host), twin));
             r.host.has_host.store(true, std::sync::atomic::Ordering::Release);
+            bump_tex_desc_epoch(this as usize);
             created = true;
             // Slots the title wrote with views of it while it had no host copy
             // are made before the next submission runs.
@@ -3085,6 +3118,7 @@ pub(crate) fn let_go_idle() {
                     r.host.wanted.store(u32::MAX, Relaxed);
                     r.host.used.store(0, Relaxed);
                     r.host.has_host.store(false, std::sync::atomic::Ordering::Release);
+                    bump_tex_desc_epoch(at);
                     to_remove.push(at);
                     made.take()
                 } else {
@@ -3422,6 +3456,15 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// 一次加锁同时取回标题纹理的宿主副本与颜色孪生（供 `readable` 热路径消除 4~5 次重复 `r.host.made` 锁）。
+#[cfg(windows)]
+pub(crate) fn host_copy_and_twin(this: This) -> Option<Made> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, true)
+}
+
 /// A title texture's host copy if it is made; not made here.
 #[cfg(windows)]
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -3661,6 +3704,7 @@ impl OnDemand {
         let can_grow = room(memory_info) && allow_new_texture_heap_lately();
         let (changed, waiting) = tiled.uploaded(&self.0.texture, held, can_grow);
         if changed {
+            bump_all_tex_desc_epochs();
             crate::descriptor::host::levels_changed(memory);
         }
         if waiting {
@@ -3674,6 +3718,7 @@ impl OnDemand {
         if let Some(tiled) = &self.0.tiled
             && tiled.card_wrote(&self.0.texture, levels)
         {
+            bump_all_tex_desc_epochs();
             crate::descriptor::host::levels_changed(memory);
         }
     }
@@ -3790,6 +3835,7 @@ impl Drop for Resource {
             self.host
                 .has_host
                 .store(false, std::sync::atomic::Ordering::Release);
+            bump_tex_desc_epoch(address);
             textures().remove(&address);
             live_textures().remove(&address);
             if !fills(&self.desc) {
@@ -4201,10 +4247,10 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // filler diagnostics for each new description.
     type Entry = (u64, [u32; 14], usize);
     thread_local! {
-        static RECENT: [std::cell::Cell<Entry>; 64] =
-            const { [const { std::cell::Cell::new((0, [0; 14], 0)) }; 64] };
+        static RECENT: [std::cell::Cell<Entry>; 256] =
+            const { [const { std::cell::Cell::new((0, [0; 14], 0)) }; 256] };
     }
-    let slot = ((address >> 8) ^ (address >> 16) ^ (address >> 24)) as usize & 63;
+    let slot = ((address >> 8) ^ (address >> 16) ^ (address >> 24)) as usize & 255;
     let (old_address, old_desc, object) = RECENT.with(|cache| cache[slot].get());
     if address == old_address && *desc == old_desc {
         return Some(object as This);

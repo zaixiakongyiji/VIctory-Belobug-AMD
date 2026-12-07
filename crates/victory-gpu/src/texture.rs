@@ -633,13 +633,19 @@ pub(crate) fn let_go_idle() {
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// 是否至少存在一条 `HOST_WRITTEN` 记录（空集快速短路，避免读路径无谓加锁）。
+static HOST_WRITTEN_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     before_card_copy(resource);
     let new = {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
+        let inserted = set.get_or_insert_with(Default::default).insert(resource as usize);
+        if inserted {
+            HOST_WRITTEN_ANY.store(true, std::sync::atomic::Ordering::Release);
+        }
+        inserted
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
@@ -702,6 +708,9 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
+    if !HOST_WRITTEN_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -939,29 +948,50 @@ pub(crate) struct Digest(pub(crate) u128);
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
-    // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too.
-    if host_written {
-        return;
-    }
-    // Once a list for each first level; not again for one that the list's
-    // upload of larger ones held too.
+    // 先查列表级 `first_use` 去重，再查全局 `HOST_WRITTEN`，消除同列表重复绘制的全局锁争用。
     if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
         return;
     }
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
         return;
     }
+    if host_wrote(resource as usize) {
+        return;
+    }
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
-    ahead::listed(&copy);
-    let Some(staging) = staging(resource, &copy, first) else {
+    upload_from_inner(list, resource, &copy, first);
+}
+
+/// 已持有 `HostTexture` 副本时的 [`upload_from`] 快速入口，跳过二次 `resource::host_copy` 加锁。
+pub(crate) fn upload_from_with(
+    list: &HostList,
+    resource: This,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+    first: u32,
+) {
+    let first = if crate::resource::held_only() { first } else { 0 };
+    if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+        return;
+    }
+    if !list.first_use(resource as usize) && staged_from(resource) <= first {
+        return;
+    }
+    if host_wrote(resource as usize) {
+        return;
+    }
+    upload_from_inner(list, resource, copy, first);
+}
+
+fn upload_from_inner(
+    list: &HostList,
+    resource: This,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+    first: u32,
+) {
+    ahead::listed(copy);
+    let Some(staging) = staging(resource, copy, first) else {
         return;
     };
     use std::sync::atomic::Ordering::Relaxed;
@@ -1013,7 +1043,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
     list.defer_texture(PreludeUpload {
         staging,
-        copy,
+        copy: copy.clone(),
         resource: resource as usize,
         on_demand,
         list_rec: list.recording_id(),
@@ -1230,6 +1260,7 @@ fn prefill_levels(
         unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
     copy.prefilled.store(levels, Relaxed);
+    crate::resource::bump_all_tex_desc_epochs();
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
     true
 }

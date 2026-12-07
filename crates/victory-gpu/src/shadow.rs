@@ -7059,6 +7059,18 @@ fn for_each_loose_shard_read(mut f: impl FnMut(&BTreeMap<(u64, u64), Arc<Shadow>
     }
 }
 
+/// 读取指定标题地址所在分片的缓冲/窗口失效代计数 `(in_place_epoch, shard_epoch, loose_epoch)`，
+/// 供帧级描述符缓存（`ListViews`）零锁校验缓冲视图是否仍有效。
+#[inline]
+pub(crate) fn buffer_epochs(address: u64) -> (u64, u64, u64) {
+    let shard = chunk_shard(address >> BUFFER_CHUNK_SHIFT);
+    (
+        IN_PLACE_EPOCH.load(Ordering::Acquire),
+        SHARD_EPOCH[shard].0.load(Ordering::Acquire),
+        LOOSE_EPOCH[shard].0.load(Ordering::Acquire),
+    )
+}
+
 /// 记录窗口的活跃使用时间戳与访问边界（读优先原子更新，避免无变化时脏化共享缓存行）。
 #[inline]
 fn note_loose(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {

@@ -2760,6 +2760,89 @@ impl HostHeap {
         self.mirror(index, handle, true);
     }
 
+    /// `mirror_after` 的 `ListViews` 快速路径：
+    /// 1) 标题槽位已通过 `quick` 原子键匹配当前记录时零锁直接返回；
+    /// 2) 否则复用 `ListViews` 已构造好的 CPU 描述符句柄直拷标题堆，跳过二次 `view()`、`placed_texture()` 与 `make_twinned()`；
+    /// 3) 命中 `show_after` 或 `show_new_later` 时严格沿用原延迟翻页护栏。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mirror_listed_after(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        handle: u64,
+        words: [u32; 3],
+        views: &ListViews,
+    ) {
+        if index >= self.count || self.sampler {
+            return;
+        }
+        // 热路径：95%+ 标题槽位已镜像同一记录，单次 Acquire 原子读零锁返回。
+        if self.is_quick_made(index, words) {
+            return;
+        }
+        let Some(made) = views.made.get(&words) else {
+            self.mirror_after(list, index, handle);
+            return;
+        };
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        let resolved_texture = match made.resolved {
+            ResolvedTarget::Texture { resource, .. } => Some(resource),
+            _ => None,
+        };
+        if show_after()
+            && self.made.get(index).unwrap_or(0) != key
+            && let Some(res) = resolved_texture
+            && let Some(tex) = made.kept.as_ref()
+            && crate::pool::fresh(tex)
+            && !crate::texture::ahead::there(res as crate::object::This)
+        {
+            return self.texture_slot_show_after(list, index, handle);
+        }
+        let held = self.made.lock(index);
+        let shown = self.made.get(index).unwrap_or(0);
+        if shown == key {
+            return;
+        }
+        if record_key(handle) != key {
+            drop(held);
+            self.mirror(index, handle, true);
+            return;
+        }
+        // 保留 `show_new_later` 防并发飞行列表脏读护栏。
+        if show_new_later() && made.kept.as_ref().is_some_and(|t| crate::pool::begun_before(t).is_some()) {
+            drop(held);
+            self.mirror(index, handle, true);
+            return;
+        }
+        let stale = self.note_buffer(index, Some(&made.view), true);
+        #[cfg(feature = "diagnostics")]
+        note_before(index, shown, "at once (listed)");
+        self.quick_is(index, 0);
+        self.made.set(index, key);
+        let src_handle = views.slot_handle(made.at);
+        if let Some(host) = host() {
+            crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
+            // SAFETY: `self.cpu(index)` 为标题堆有效槽位，`src_handle` 为当前线程非着色器可见 `ListViews` 槽位。
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    self.cpu(index),
+                    src_handle,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.clear_twin(index);
+        self.keep_ref(index, made.kept.as_ref());
+        self.quick_is(index, key);
+        drop(held);
+        self.unmake_stale(index, stale);
+    }
+
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let asked = crate::host::now_ms();
@@ -3227,201 +3310,332 @@ impl HostHeap {
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). Appends the copy operations to `batch` so an entire
-    /// table flushes in 1–2 `CopyDescriptors` COM calls instead of `2 * n`.
-    /// Single-probe fast path on `ListViews::made` hits; also returns `Some(View)`
-    /// when the caller still needs `readable()` for this slot, avoiding a second
-    /// TLS borrow and HashMap lookup (`listed_view`).
+    /// 在已借用的帧级 [`ListViews`] 会话中构造或复用单个动态描述符槽，
+    /// 主槽、raw twin 与 `clear_twin` 空描述符统一入批（整表一次多段 `CopyDescriptors` 刷出）。
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn make_listed_into(
+    pub(crate) fn make_listed_slot(
         &self,
-        recording: u64,
+        views: &mut ListViews,
         words: [u32; 3],
         index: u32,
         epoch: u64,
         tested_depth: usize,
+        wgen: usize,
         kind_override: Option<victory_shader::native::ResourceType>,
         is_selected: bool,
         batch: &mut CopyBatch,
-    ) -> Option<(Listed, Option<View>)> {
+    ) -> ListedOutcome {
         if self.sampler {
-            return None;
+            return ListedOutcome::Fallback;
         }
-        LIST_VIEWS.with(|views| {
-            let mut views = views.borrow_mut();
-            if views.is_none() {
-                *views = Some(ListViews::new()?);
-            }
-            let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
-                views.made.clear();
-            }
-            let (v_start, v_step) = (views.start, views.step);
-            let slot_handle = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: v_start + at as usize * v_step,
-            };
-            let twins = self.twins.get(index as usize).is_some();
-            let made: &ListView = if let Some(existing) = views.made.get(&words) {
-                existing
-            } else {
-                let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
-                if at >= ListViews::SLOTS {
-                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_LISTVIEWS_FULL);
-                    return None;
+        let twins = self.twins.get(index as usize).is_some();
+        // 先校验帧级缓存条目是否仍有效（记录存活 + 缓冲分片代数/纹理分片代数 + Weak 缓冲未驱逐）。
+        let mut reuse_at: Option<u32> = None;
+        let hit_valid = if let Some(existing) = views.made.get(&words) {
+            let live = super::is_view_live(words[1], words[2])
+                && match existing.epoch {
+                    ListViewEpoch::None => true,
+                    ListViewEpoch::Buffer { address, epochs } => {
+                        crate::shadow::buffer_epochs(address) == epochs
+                    }
+                    ListViewEpoch::Texture { resource, epoch } => {
+                        crate::resource::tex_desc_epoch(resource) == epoch
+                    }
                 }
-                if let View::Constant(address, size) = view {
-                    if !crate::port_cbv::on() {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
-                        return None;
-                    }
-                    if !crate::port_cbv::in_place_on() {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PLACE_OFF);
-                        return None;
-                    }
-                    if !twins {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NO_TWINS);
-                        return None;
-                    }
-                    let smode = crate::port_cbv::shadow_mode();
-                    let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_FIND_NONE);
-                        return None;
-                    };
-                    let direct_kind = if shadow.in_place() {
-                        1u8
-                    } else if shadow.carded()
-                        && (smode == 1
-                            || (smode == 2 && !shadow.is_gpu_written_in(address, u64::from(size))))
-                    {
-                        2u8
+                && match &existing.resolved {
+                    ResolvedTarget::Buffer { shadow, .. } => shadow.strong_count() > 0,
+                    _ => true,
+                };
+            if live {
+                true
+            } else {
+                // 失效条目原位复用其 CPU 堆槽位；先刷空批次确保无未提交句柄指向旧槽位。
+                batch.flush(self);
+                reuse_at = views.made.remove(&words).map(|old| old.at);
+                false
+            }
+        } else {
+            false
+        };
+
+        if !hit_valid {
+            let Some(view) = super::view_at(words[1], words[2]) else {
+                return ListedOutcome::Fallback;
+            };
+            // 若 CPU 堆无剩余槽位，先安全刷空当前批次再整表回绕归零（绝不触发 `LISTVIEWS_FULL` 回退）。
+            if reuse_at.is_none() && views.next_slot + 2 > ListViews::SLOTS {
+                batch.flush(self);
+                views.made.clear();
+                views.next_slot = 0;
+            }
+            let at = reuse_at.unwrap_or(views.next_slot);
+            let h_main = views.slot_handle(at);
+            let h_twin = views.slot_handle(at + 1);
+            if let View::Constant(address, size) = view {
+                if !crate::port_cbv::on() {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
+                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
+                }
+                if !crate::port_cbv::in_place_on() {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PLACE_OFF);
+                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
+                }
+                if !twins {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NO_TWINS);
+                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
+                }
+                let smode = crate::port_cbv::shadow_mode();
+                let buf_epochs = crate::shadow::buffer_epochs(address);
+                let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_FIND_NONE);
+                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
+                };
+                let direct_kind = if shadow.in_place() {
+                    1u8
+                } else if shadow.carded()
+                    && (smode == 1
+                        || (smode == 2 && !shadow.is_gpu_written_in(address, u64::from(size))))
+                {
+                    2u8
+                } else {
+                    if smode == 0 {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_INPLACE_SM0);
+                    } else if !shadow.carded() {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_CARDED);
+                    } else if shadow.is_gpu_written_in(address, u64::from(size)) {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_GPU_WRITTEN);
                     } else {
-                        if smode == 0 {
-                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_INPLACE_SM0);
-                        } else if !shadow.carded() {
-                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_CARDED);
-                        } else if shadow.is_gpu_written_in(address, u64::from(size)) {
-                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_GPU_WRITTEN);
-                        } else {
-                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_WRITES_PENDING);
-                        }
-                        return None;
-                    };
-                    let offset = shadow.offset(address);
-                    let width = shadow.width();
-                    if offset >= width || !crate::port_cbv::raw_ok(offset) {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
-                        return None;
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_WRITES_PENDING);
                     }
-                    let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
-                    if bytes == 0 {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
-                        return None;
-                    }
-                    let host = host()?;
-                    let gpu = shadow.gpu(address);
-                    let cbv_size = if gpu.is_multiple_of(256) {
-                        constant_bytes(size).min(((width - offset) & !255) as u32)
-                    } else {
-                        0
-                    };
-                    let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: DXGI_FORMAT_R32_TYPELESS,
-                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Buffer: D3D12_BUFFER_SRV {
-                                FirstElement: offset / 4,
-                                NumElements: (bytes / 4) as u32,
-                                StructureByteStride: 0,
-                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                            },
+                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
+                };
+                let offset = shadow.offset(address);
+                let width = shadow.width();
+                if offset >= width || !crate::port_cbv::raw_ok(offset) {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
+                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
+                }
+                let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
+                if bytes == 0 {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
+                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
+                }
+                let Some(host) = host() else {
+                    return ListedOutcome::Fallback;
+                };
+                let gpu = shadow.gpu(address);
+                let cbv_size = if gpu.is_multiple_of(256) {
+                    constant_bytes(size).min(((width - offset) & !255) as u32)
+                } else {
+                    0
+                };
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: offset / 4,
+                            NumElements: (bytes / 4) as u32,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                         },
-                    };
-                    // SAFETY: slots in this thread's ListViews heap; live shadow buffer.
-                    crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_CBV);
-                    crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_SRV);
-                    unsafe {
-                        if cbv_size > 0 {
-                            let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                                BufferLocation: gpu,
-                                SizeInBytes: cbv_size,
-                            };
-                            host.device.CreateConstantBufferView(Some(&cbv), slot_handle(at));
-                        } else {
-                            let null_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
-                            host.device.CreateConstantBufferView(Some(&null_cbv), slot_handle(at));
-                        }
-                        host.device.CreateShaderResourceView(&shadow.buffer, Some(&raw), slot_handle(at + 1));
+                    },
+                };
+                // SAFETY: `h_main`/`h_twin` 位于本线程非着色器可见 `ListViews` 堆，`shadow.buffer` 存活。
+                crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_CBV);
+                crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_SRV);
+                unsafe {
+                    if cbv_size > 0 {
+                        let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                            BufferLocation: gpu,
+                            SizeInBytes: cbv_size,
+                        };
+                        host.device.CreateConstantBufferView(Some(&cbv), h_main);
+                    } else {
+                        let null_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+                        host.device.CreateConstantBufferView(Some(&null_cbv), h_main);
                     }
-                    let kept = Some(shadow.buffer.clone());
-                    let listed = Listed {
-                        kind: Some(victory_shader::native::ResourceType::Cbv),
-                        texture: false,
-                        cbv_direct: direct_kind,
-                        cbv_size: size,
-                        ready: (0, 0, false),
-                        tabled: None,
-                    };
-                    views.made.entry(words).or_insert(ListView {
+                    host.device.CreateShaderResourceView(&shadow.buffer, Some(&raw), h_twin);
+                }
+                let kept = Some(shadow.buffer.clone());
+                let resolved = ResolvedTarget::Buffer {
+                    shadow: std::sync::Arc::downgrade(&shadow),
+                    address,
+                    len: u64::from(size),
+                };
+                let listed = Listed {
+                    kind: Some(victory_shader::native::ResourceType::Cbv),
+                    texture: false,
+                    cbv_direct: direct_kind,
+                    cbv_size: size,
+                    ready: (0, 0, false),
+                    tabled: None,
+                };
+                if reuse_at.is_none() {
+                    views.next_slot = at + 2;
+                }
+                views.made.insert(
+                    words,
+                    ListView {
                         view,
                         at,
                         twin: true,
                         kept,
-                        cbv_shadow: (direct_kind == 2).then_some((shadow, address, size)),
+                        epoch: ListViewEpoch::Buffer { address, epochs: buf_epochs },
+                        resolved,
                         listed,
-                    })
+                    },
+                );
+            } else {
+                // 预解析一次 `placed_texture`，既供 `make_twinned` 直接使用（免二次解析），又捕获精确失效代数。
+                let placed = placed_texture(&view);
+                let resolved_view = placed.as_ref().unwrap_or(&view);
+                let (view_epoch, tex_target) = match resolved_view {
+                    View::Shader(res, desc)
+                        if crate::resource::buffer_bytes(*res as crate::object::This).is_none() =>
+                    {
+                        let first_mip = match (&placed, desc) {
+                            (Some(_), Some(d)) => crate::resource::first_mip(d),
+                            _ => 0,
+                        };
+                        (
+                            ListViewEpoch::Texture {
+                                resource: *res,
+                                epoch: crate::resource::tex_desc_epoch(*res),
+                            },
+                            Some((*res, first_mip, false)),
+                        )
+                    }
+                    View::Unordered(res, _, _)
+                        if crate::resource::buffer_bytes(*res as crate::object::This).is_none() =>
+                    {
+                        (
+                            ListViewEpoch::Texture {
+                                resource: *res,
+                                epoch: crate::resource::tex_desc_epoch(*res),
+                            },
+                            Some((*res, 0, true)),
+                        )
+                    }
+                    _ => {
+                        let ep = if let Some((address, len)) = buffer_range(resolved_view)
+                            && len > 0
+                        {
+                            let lookup_addr = if view_extent()
+                                && let Some((base, width)) = buffer_extent(resolved_view)
+                                && address >= base
+                                && address - base < width.max(1)
+                            {
+                                base
+                            } else {
+                                address
+                            };
+                            ListViewEpoch::Buffer {
+                                address: lookup_addr,
+                                epochs: crate::shadow::buffer_epochs(lookup_addr),
+                            }
+                        } else {
+                            ListViewEpoch::None
+                        };
+                        (ep, None)
+                    }
+                };
+                let twin = twinned(resolved_view);
+                let Some(kept) = make_twinned(resolved_view, h_main, Some(h_twin)) else {
+                    return ListedOutcome::Fallback;
+                };
+                let resolved = if let Some((resource, first_mip, unordered)) = tex_target {
+                    ResolvedTarget::Texture { resource, first_mip, unordered }
+                } else if let Some((shadow, address, len)) = buffer_copy(resolved_view) {
+                    ResolvedTarget::Buffer {
+                        shadow: std::sync::Arc::downgrade(&shadow),
+                        address,
+                        len,
+                    }
                 } else {
-                    let twin = twinned(&view);
-                    let kept = make_twinned(&view, slot_handle(at), Some(slot_handle(at + 1)))?;
-                    let listed = Listed {
-                        kind: crate::draw::view_kind(&view),
-                        texture: is_texture_view(&view),
-                        cbv_direct: 0,
-                        cbv_size: 0,
-                        ready: (0, 0, false),
-                        tabled: None,
-                    };
-                    views.made.entry(words).or_insert(ListView {
+                    ResolvedTarget::None
+                };
+                let listed = Listed {
+                    kind: crate::draw::view_kind(&view),
+                    texture: is_texture_view(&view),
+                    cbv_direct: 0,
+                    cbv_size: 0,
+                    ready: (0, 0, false),
+                    tabled: None,
+                };
+                if reuse_at.is_none() {
+                    views.next_slot = at + 2;
+                }
+                views.made.insert(
+                    words,
+                    ListView {
                         view,
                         at,
                         twin,
                         kept,
-                        cbv_shadow: None,
+                        epoch: view_epoch,
+                        resolved,
                         listed,
-                    })
+                    },
+                );
+            }
+        }
+
+        let Some(made) = views.made.get(&words) else {
+            return ListedOutcome::Fallback;
+        };
+        // `shadow_mode == 2` 下若缓存的 direct CBV 区间后续收到 GPU 写入，回退 scratch 拷贝路径。
+        if made.listed.cbv_direct == 2 && crate::port_cbv::shadow_mode() == 2 {
+            if let ResolvedTarget::Buffer { shadow, address, len } = &made.resolved {
+                let Some(sh) = shadow.upgrade() else {
+                    return ListedOutcome::ConstantCopy {
+                        address: *address,
+                        size: *len as u32,
+                        shadow_absent: true,
+                    };
+                };
+                if sh.is_gpu_written_in(*address, *len) {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_LISTED_RECHECK);
+                    return ListedOutcome::ConstantCopy {
+                        address: *address,
+                        size: *len as u32,
+                        shadow_absent: true,
+                    };
                 }
-            };
-            // In shadow_mode == 2, if this cached CBV range later acquired GPU
-            // writes, fall back to the normal CBV path for this draw.
-            if made.listed.cbv_direct == 2
-                && crate::port_cbv::shadow_mode() == 2
-                && made
-                    .cbv_shadow
-                    .as_ref()
-                    .is_some_and(|(s, addr, sz)| s.is_gpu_written_in(*addr, u64::from(*sz)))
-            {
-                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_LISTED_RECHECK);
-                return None;
             }
-            batch.push_main(self, index, slot_handle(made.at));
-            if made.twin && twins {
-                batch.push_twin(self, self.raw + index, slot_handle(made.at + 1));
-                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let src_main = views.slot_handle(made.at);
+        batch.push_main(self, index, src_main);
+        if made.twin && twins {
+            batch.push_twin(self, self.raw + index, views.slot_handle(made.at + 1));
+            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if let Some(flag) = self.twins.get(index as usize)
+            && flag.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(null_buf) = static_null_buffer_srv() {
+                batch.push_twin(self, self.raw + index, null_buf);
             } else {
-                self.clear_twin(index);
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
             }
-            self.keep_ref(index, made.kept.as_ref());
-            let effective_kind = kind_override.or_else(|| is_selected.then_some(()).and(made.listed.kind));
-            let need_view = made.listed.cbv_direct == 0
-                && effective_kind.is_some_and(|k| {
-                    !(k == victory_shader::native::ResourceType::Srv
-                        && made.listed.ready.0 == epoch
-                        && made.listed.ready.1 == tested_depth)
-                });
-            let view = need_view.then(|| made.view.clone());
-            Some((made.listed, view))
-        })
+        }
+        self.keep_ref(index, made.kept.as_ref());
+        let need_resolved = if made.listed.cbv_direct == 2 {
+            made.listed.ready.0 != epoch || made.listed.ready.1 != wgen
+        } else if made.listed.cbv_direct == 0 {
+            let effective_kind =
+                kind_override.or_else(|| is_selected.then_some(()).and(made.listed.kind));
+            effective_kind.is_some_and(|k| {
+                !(k == victory_shader::native::ResourceType::Srv
+                    && made.listed.ready.0 == epoch
+                    && made.listed.ready.1 == tested_depth)
+            })
+        } else {
+            false
+        };
+        let resolved = need_resolved.then(|| made.resolved.clone());
+        ListedOutcome::Hit { listed: made.listed, resolved }
     }
 
     /// Flushes any pending batched descriptor copies for a dynamic table.
@@ -3429,65 +3643,79 @@ impl HostHeap {
         batch.flush(self);
     }
 
-    /// Copies a slice of `(dst_slot, src_handle)` entries in sorted `dst_slot`
-    /// order using coalesced `CopyDescriptors` calls (1 COM call per contiguous
-    /// destination run).
-    fn copy_runs(&self, entries: &[(u32, D3D12_CPU_DESCRIPTOR_HANDLE)]) {
-        if entries.is_empty() {
+    /// 将主槽与 raw twin 槽的所有有序段合并为单次多段 `CopyDescriptors` COM 调用
+    ///（仅 1 条时走 `CopyDescriptorsSimple`），大幅削减零散 COM 拷贝调用数。
+    fn copy_combined(
+        &self,
+        a: &[(u32, D3D12_CPU_DESCRIPTOR_HANDLE)],
+        b: &[(u32, D3D12_CPU_DESCRIPTOR_HANDLE)],
+    ) {
+        let total = a.len() + b.len();
+        if total == 0 {
             return;
         }
         let Some(host) = host() else { return };
         #[cfg(feature = "diagnostics")]
         if !self.written.is_empty() {
             let now = crate::host::coarse_ms() as u32;
-            for &(to, _) in entries {
-                if let Some(written) = self.written.get(to as usize) {
-                    written.store(now, std::sync::atomic::Ordering::Relaxed);
+            for slice in [a, b] {
+                for &(to, _) in slice {
+                    if let Some(written) = self.written.get(to as usize) {
+                        written.store(now, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         }
-        let mut i = 0;
-        while i < entries.len() {
-            let dst0 = entries[i].0;
-            let mut end = i + 1;
-            while end < entries.len() && entries[end].0 == dst0 + (end - i) as u32 {
-                end += 1;
+        if total == 1 {
+            let (dst0, src0) = if !a.is_empty() { a[0] } else { b[0] };
+            crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
+            // SAFETY: 目标为本堆有效槽位，源为非着色器可见 `ListViews`/`StaticNulls` 堆槽位。
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    self.cpu(dst0),
+                    src0,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
             }
-            let run_len = end - i;
-            if run_len == 1 {
-                crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
-                // SAFETY: a slot of our heap, and one of this thread's ListViews heap.
-                unsafe {
-                    host.device.CopyDescriptorsSimple(
-                        1,
-                        self.cpu(dst0),
-                        entries[i].1,
-                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    );
+            return;
+        }
+        const MAX_BATCH: usize = CopyBatch::CAP * 2;
+        let mut dst_starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); MAX_BATCH];
+        let mut dst_sizes = [0u32; MAX_BATCH];
+        let mut srcs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); MAX_BATCH];
+        let mut num_dst = 0usize;
+        let mut num_src = 0usize;
+        for slice in [a, b] {
+            let mut i = 0;
+            while i < slice.len() {
+                let dst0 = slice[i].0;
+                let mut end = i + 1;
+                while end < slice.len() && slice[end].0 == dst0 + (end - i) as u32 {
+                    end += 1;
                 }
-            } else {
-                crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC);
-                let mut srcs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); CopyBatch::CAP];
-                for (k, &(_, src)) in entries[i..end].iter().enumerate() {
-                    srcs[k] = src;
+                dst_starts[num_dst] = self.cpu(dst0);
+                dst_sizes[num_dst] = (end - i) as u32;
+                num_dst += 1;
+                for &(_, src) in &slice[i..end] {
+                    srcs[num_src] = src;
+                    num_src += 1;
                 }
-                let dst_start = self.cpu(dst0);
-                let dst_size = run_len as u32;
-                // SAFETY: contiguous destination slots in our heap and valid source
-                // handles in this thread's non-shader-visible ListViews heap.
-                unsafe {
-                    host.device.CopyDescriptors(
-                        1,
-                        &dst_start,
-                        Some(&dst_size),
-                        dst_size,
-                        srcs.as_ptr(),
-                        None,
-                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    );
-                }
+                i = end;
             }
-            i = end;
+        }
+        crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC);
+        // SAFETY: 所有目标范围位于本堆且 `main` 与 `twins` 区域互不重叠，源句柄均有效且总数匹配。
+        unsafe {
+            host.device.CopyDescriptors(
+                num_dst as u32,
+                dst_starts.as_ptr(),
+                Some(dst_sizes.as_ptr()),
+                num_src as u32,
+                srcs.as_ptr(),
+                None,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
         }
     }
 
@@ -3525,8 +3753,23 @@ impl HostHeap {
         if let Some(made) = self.twins.get(index as usize)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            null_buffer_view(self.at(self.raw + index));
-            self.put(self.raw + index);
+            if let Some(src) = static_null_buffer_srv()
+                && let Some(host) = host()
+            {
+                crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
+                // SAFETY: 本堆有效 raw twin 槽位与预烘焙非着色器可见空缓冲 SRV 句柄。
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        self.cpu(self.raw + index),
+                        src,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
         }
     }
 
@@ -7183,8 +7426,53 @@ mod tests {
     }
 }
 
+/// 全局预烘焙只读非着色器可见空描述符堆（消除 `clear_twin` 等热路径重复 `CreateShaderResourceView`）。
+struct StaticNulls {
+    _heap: ID3D12DescriptorHeap,
+    raw_buf_srv: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+// SAFETY: 只读非着色器可见 CPU 描述符堆，一次性创建后内容不可变，跨线程拷贝源安全。
+unsafe impl Send for StaticNulls {}
+unsafe impl Sync for StaticNulls {}
+
+static STATIC_NULLS: std::sync::OnceLock<StaticNulls> = std::sync::OnceLock::new();
+
+fn static_nulls() -> Option<&'static StaticNulls> {
+    if let Some(n) = STATIC_NULLS.get() {
+        return Some(n);
+    }
+    let host = host()?;
+    // SAFETY: 静态非着色器可见 CPU 描述符堆。
+    let heap: ID3D12DescriptorHeap = unsafe {
+        host.device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                ..Default::default()
+            })
+            .ok()?
+    };
+    let step = unsafe {
+        host.device
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    } as usize;
+    let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
+    let tex2d_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start };
+    let raw_buf_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step };
+    null_view(tex2d_srv);
+    null_buffer_view(raw_buf_srv);
+    let _ = STATIC_NULLS.set(StaticNulls { _heap: heap, raw_buf_srv });
+    STATIC_NULLS.get()
+}
+
+#[inline]
+fn static_null_buffer_srv() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    static_nulls().map(|n| n.raw_buf_srv)
+}
+
 /// Stack-allocated batch of `(dst_slot, src_handle)` descriptor copies for a
-/// dynamic table, flushed as contiguous `CopyDescriptors` runs.
+/// dynamic table, flushed as one multi-range `CopyDescriptors` COM call.
 pub(crate) struct CopyBatch {
     main: [(u32, D3D12_CPU_DESCRIPTOR_HANDLE); Self::CAP],
     main_len: usize,
@@ -7207,8 +7495,7 @@ impl CopyBatch {
     #[inline]
     fn push_main(&mut self, heap: &HostHeap, dst: u32, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
         if self.main_len == Self::CAP {
-            heap.copy_runs(&self.main[..self.main_len]);
-            self.main_len = 0;
+            self.flush(heap);
         }
         self.main[self.main_len] = (dst, src);
         self.main_len += 1;
@@ -7217,27 +7504,69 @@ impl CopyBatch {
     #[inline]
     fn push_twin(&mut self, heap: &HostHeap, dst: u32, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
         if self.twin_len == Self::CAP {
-            heap.copy_runs(&self.twins[..self.twin_len]);
-            self.twin_len = 0;
+            self.flush(heap);
         }
         self.twins[self.twin_len] = (dst, src);
         self.twin_len += 1;
     }
 
     fn flush(&mut self, heap: &HostHeap) {
-        if self.main_len > 0 {
-            heap.copy_runs(&self.main[..self.main_len]);
+        if self.main_len > 0 || self.twin_len > 0 {
+            heap.copy_combined(&self.main[..self.main_len], &self.twins[..self.twin_len]);
             self.main_len = 0;
-        }
-        if self.twin_len > 0 {
-            heap.copy_runs(&self.twins[..self.twin_len]);
             self.twin_len = 0;
         }
     }
 }
 
-/// What is known of a record a list's tables hold, in that recording of the
-/// list ([`HostHeap::make_listed_into`]).
+/// 帧级 `ListViews` 条目的零锁失效校验凭证。
+#[derive(Clone, Copy)]
+enum ListViewEpoch {
+    None,
+    Buffer {
+        address: u64,
+        epochs: (u64, u64, u64),
+    },
+    Texture {
+        resource: usize,
+        epoch: u64,
+    },
+}
+
+/// `ListViews` 预解析后的底层目标，供 `draw.rs` 直接执行 `readable` / CBV 刷新 / UAV 收集，
+/// 彻底跳过二次 `placed_texture` / `buffer_copy` / `shadow::find`。
+#[derive(Clone)]
+pub(crate) enum ResolvedTarget {
+    None,
+    Buffer {
+        shadow: std::sync::Weak<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+    },
+    Texture {
+        resource: usize,
+        first_mip: u32,
+        unordered: bool,
+    },
+}
+
+/// [`HostHeap::make_listed_slot`] 返回结果。
+pub(crate) enum ListedOutcome {
+    Hit {
+        listed: Listed,
+        resolved: Option<ResolvedTarget>,
+    },
+    /// 常量缓冲不满足 direct CBV 条件（免二次 `view_from_words` / `shadow::find`）。
+    ConstantCopy {
+        address: u64,
+        size: u32,
+        shadow_absent: bool,
+    },
+    Fallback,
+}
+
+/// What is known of a record a list's tables hold, in the current frame
+/// ([`HostHeap::make_listed_slot`]).
 #[derive(Clone, Copy)]
 pub(crate) struct Listed {
     pub(crate) kind: Option<victory_shader::native::ResourceType>,
@@ -7246,11 +7575,10 @@ pub(crate) struct Listed {
     /// (needs page-coalesced refresh once per epoch/write-gen).
     pub(crate) cbv_direct: u8,
     pub(crate) cbv_size: u32,
-    /// Read at this epoch of the list ([`crate::host::HostList::epoch`]) with
-    /// this depth target tested: up to date; and whether it is that target's.
+    /// Read at this list's `write_epoch` with this tested depth (or `wgen` for `cbv_direct == 2`).
     pub(crate) ready: (u64, usize, bool),
-    /// The title's slot last noted for it, and whether the draw read it.
-    pub(crate) tabled: Option<(u32, bool)>,
+    /// 最近在本帧内为之标记/镜像的 `(heap_ptr, title_slot, used)`。
+    pub(crate) tabled: Option<(usize, u32, bool)>,
 }
 
 struct ListView {
@@ -7259,22 +7587,17 @@ struct ListView {
     at: u32,
     twin: bool,
     kept: Kept,
-    cbv_shadow: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u32)>,
+    epoch: ListViewEpoch,
+    resolved: ResolvedTarget,
     listed: Listed,
 }
 
-/// The descriptors a thread made for one recording of a list, by the record
-/// they were made from, in a heap the card does not see.
-///
-/// The title's culling and lighting dispatches each bind a table of their own
-/// that differs in one constant buffer, and the same thirty views beside it:
-/// each was found, checked, made and brought up to date anew for every
-/// dispatch, some 2,500 indirect dispatches in the one recording job the
-/// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
-/// view once, as it makes a table once (`crate::draw::State::tables`), and
-/// copies its descriptor.
-struct ListViews {
-    recording: u64,
+/// 帧级持久化线程局部 CPU 描述符缓存（每帧清空、紧急内存回收时立即清空、槽满前自动安全刷批回绕），
+/// 跨同帧多条命令列表持续复用已构造的描述符与底层目标解析结果。
+pub(crate) struct ListViews {
+    frame: u64,
+    reclaim_gen: u64,
+    next_slot: u32,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -7282,7 +7605,7 @@ struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 16384;
+    const SLOTS: u32 = 32768;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7299,23 +7622,69 @@ impl ListViews {
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             LIST_VIEWS_RANGE.with(|r| r.set((start, start + step * Self::SLOTS as usize)));
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews {
+                frame: 0,
+                reclaim_gen: 0,
+                next_slot: 0,
+                heap,
+                step,
+                start,
+                made: Default::default(),
+            })
         }
     }
 
-    #[allow(dead_code)]
-    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    #[inline]
+    fn slot_handle(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
+
+    #[inline]
+    pub(crate) fn update_listed(&mut self, words: [u32; 3], listed: Listed) {
+        if let Some(made) = self.made.get_mut(&words) {
+            made.listed = listed;
+        }
+    }
+}
+
+static LIST_VIEWS_RECLAIM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 紧急内存回收时推进全局代计数，促使各线程 `ListViews` 在下次访问时立刻释放持有的 `Kept` COM 引用。
+pub(crate) fn bump_list_views_reclaim() {
+    LIST_VIEWS_RECLAIM_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
     /// `(start, end)` CPU handle range of this thread's non-shader-visible `ListViews` heap,
     /// readable without borrowing `LIST_VIEWS` so `move_raw` can safely patch unaligned raw twins
-    /// built in `make_listed_into` instead of zeroing them to `null_buffer_view`.
+    /// built in `make_listed_slot` instead of zeroing them to `null_buffer_view`.
     static LIST_VIEWS_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// 整张动态描述符表循环外单次借用线程局部 `ListViews`，按帧号与回收代数自动维护生命周期。
+pub(crate) fn with_list_views<R>(enabled: bool, f: impl FnOnce(Option<&mut ListViews>) -> R) -> R {
+    if !enabled {
+        return f(None);
+    }
+    LIST_VIEWS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = ListViews::new();
+        }
+        if let Some(views) = guard.as_mut() {
+            let frame = crate::frame::current();
+            let reclaim = LIST_VIEWS_RECLAIM_GEN.load(std::sync::atomic::Ordering::Acquire);
+            if views.frame != frame || views.reclaim_gen != reclaim {
+                views.frame = frame;
+                views.reclaim_gen = reclaim;
+                views.made.clear();
+                views.next_slot = 0;
+            }
+        }
+        f(guard.as_mut())
+    })
 }
 
 /// True when `at` belongs to one of this thread's private CPU-only descriptor heaps
@@ -7327,36 +7696,6 @@ fn is_cpu_staged_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     }
     let (start, end) = LIST_VIEWS_RANGE.with(std::cell::Cell::get);
     start != 0 && at.ptr >= start && at.ptr < end
-}
-
-/// The view the record `words` names, as this thread made it for `recording`.
-#[allow(dead_code)]
-pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
-    LIST_VIEWS.with(|views| {
-        let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
-    })
-}
-
-/// The card-backed shadow for a cached direct CBV record in `recording`.
-pub(crate) fn listed_cbv_shadow(recording: u64, words: [u32; 3]) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u32)> {
-    LIST_VIEWS.with(|views| {
-        let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words)?.cbv_shadow.clone()
-    })
-}
-
-/// Notes what is known of the record `words` in `recording`.
-pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
-    LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
-        {
-            made.listed = listed;
-        }
-    });
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:

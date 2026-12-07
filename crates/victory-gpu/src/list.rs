@@ -992,6 +992,22 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     }
 }
 
+/// 已持有 `HostTexture` 副本时的 [`ensure_state`] 快速入口（免二次 `r.host.made` 锁）。
+#[cfg(windows)]
+pub(crate) fn ensure_state_with(
+    list: &crate::host::HostList,
+    copy: std::sync::Arc<crate::resource::HostTexture>,
+    state: u32,
+) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    if let Some((texture, before)) = list.transition_copy(copy, state) {
+        let state = crate::host::legal_state(texture, state);
+        let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+        // SAFETY: an open list and a live texture (the list's states hold it).
+        unsafe { list.list.barriers(&[barrier]) };
+    }
+}
+
 #[cfg(windows)]
 const COPY_DEST: u32 = 0x400;
 #[cfg(windows)]

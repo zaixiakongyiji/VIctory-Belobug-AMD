@@ -5328,6 +5328,7 @@ impl Host {
         crate::texback::trim();
         card_steps::trim();
         crate::shadow::trim_snapshots();
+        crate::descriptor::host::bump_list_views_reclaim();
         if force_settle && let Ok(mut sub) = self.submitted.try_lock() {
             self.settle(&mut sub, WHY_SYNC);
         }
@@ -8369,9 +8370,18 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
+        let copy = crate::resource::host_copy(resource)?;
+        self.transition_copy(copy, wanted)
+    }
+
+    /// 已持有 `HostTexture` 副本时的 [`HostList::transition`] 快速入口（免二次 `r.host.made` 锁）。
+    pub(crate) fn transition_copy(
+        &self,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<(&'static ID3D12Resource, u32)> {
         // DEPTH_READ (0x20) | NON_PIXEL_SHADER_RESOURCE (0x40) | PIXEL_SHADER_RESOURCE (0x80)
         const READ_ONLY_STATES: u32 = 0x20 | 0x40 | 0x80;
-        let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
@@ -8477,18 +8487,29 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
-        const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
-        let Some(twin) = crate::resource::twin(resource) else {
+        let Some((depth, twin)) = crate::resource::host_copy_and_twin(resource) else {
             return false;
         };
-        let Some(depth) = crate::resource::host_copy(resource) else {
+        self.twin_use_with(&depth, twin.as_ref(), colour, write)
+    }
+
+    /// 已持有 `(HostTexture, Option<Twin>)` 时的 [`HostList::twin_use`] 快速入口（无孪生时零锁返回）。
+    pub(crate) fn twin_use_with(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: Option<&std::sync::Arc<crate::resource::Twin>>,
+        colour: bool,
+        write: bool,
+    ) -> bool {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        let Some(twin) = twin else {
             return false;
         };
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
-            .entry(std::sync::Arc::as_ptr(&twin) as usize)
+            .entry(std::sync::Arc::as_ptr(twin) as usize)
             .or_insert_with(|| {
                 self.has_twins.store(true, Ordering::Release);
                 TwinUse {
@@ -8541,9 +8562,9 @@ impl HostList {
         }
         drop(twins);
         if copy {
-            self.twin_copy(&depth, &twin, colour);
+            self.twin_copy(depth, twin, colour);
             if flush_plane {
-                self.pass_plane(&depth, &twin);
+                self.pass_plane(depth, twin);
                 self.plane_clobbered.store(true, Ordering::Release);
             }
         } else if colour {
@@ -9060,7 +9081,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.changed_something();
+        // 仅推进 `epoch`（通知 VB/IB 与 `refresh_cbv_pages`），保留 `write_epoch` 稳定，
+        // 避免计算着色器缓冲 UAV 写入连带击穿同列表内静态 SRV / `FreshTable` 缓存。
+        self.changed_read_only();
         // Into write-combined title memory: the card keeps it, nothing is
         // declared (`VICTORY_WC_NO_BACK`).
         if crate::wc::skip_back(address, len, shadow.carded(), shadow.watched_known()) {

@@ -910,15 +910,20 @@ enum ResolvedRes {
 }
 
 /// 已发现保留区缓存（含写监视与非写监视负缓存，按 `first` 升序且互不重叠）。
-/// 在 `title_memory_freed` / `title_memory_unmapping` / `title_memory_remapped` 及
+/// 在 `title_memory_freed` / `title_memory_allocated` / `title_memory_unmapping` / `title_memory_remapped` 及
 /// `GetWriteWatch` 意外失败时精准失效。
 static WATCHED_RES: RwLock<Vec<ResEntry>> = RwLock::new(Vec::new());
+
+/// `WATCHED_RES` 失效代数：每次失效入口（早退前）递增，防护 `resolve_watched_reservations` 锁外探测回填 TOCTOU。
+static WATCHED_RES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 失效与页区间 `[first, last)` 重叠的 `WATCHED_RES` 缓存项（读锁快径避免视图重映射争写锁）。
 fn invalidate_watched_res_pages(first: usize, last: usize) {
     if first >= last {
         return;
     }
+    // 无论当前缓存是否已有重叠项均先递增代数，阻断并发锁外探测将刚被释放/重分配前的旧结果回填进缓存。
+    WATCHED_RES_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let has_overlap = {
         let cache = WATCHED_RES.read().unwrap_or_else(|e| e.into_inner());
         if cache.is_empty() {
@@ -1032,12 +1037,30 @@ fn query_reservation(first: usize, last: usize) -> Option<ResEntry> {
     if res_first >= res_last {
         return None;
     }
-    let watched = probe_write_watch(first);
+    // 始终探测保留区首整页 `res_first`（`res_first < res_last` 保证 `[res_first*PAGE, (res_first+1)*PAGE) ⊆ [alloc_base, end)`），
+    // 避免非 64 KiB 整倍保留区尾部越界踩到 `MEM_FREE` 将合法写监视区误标为 `Unwatched`。
+    let watched = probe_write_watch(res_first);
     Some(ResEntry {
         first: res_first,
         last: res_last,
         watched,
     })
+}
+
+/// 若探测期间未发生保留区失效（`WATCHED_RES_GEN == gen_before`），将锁外探测结果写入 `WATCHED_RES` 并返回 `true`；
+/// 否则放弃回填（防旧负缓存/正缓存覆盖并发释放或原地重分配），本次调用仍安全使用局部 `out`。
+fn commit_discovered_reservations(gen_before: u64, discovered: Vec<ResEntry>) -> bool {
+    if discovered.is_empty() {
+        return false;
+    }
+    let mut cache = WATCHED_RES.write().unwrap_or_else(|e| e.into_inner());
+    if WATCHED_RES_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen_before {
+        return false;
+    }
+    for r in discovered {
+        insert_res_entry(&mut cache, r);
+    }
+    true
 }
 
 /// 根据已知保留区 `r` 对页区间 `[first, last)` 分类：
@@ -1077,6 +1100,8 @@ fn resolve_watched_reservations(pieces: &[(usize, usize)]) -> Vec<(usize, usize,
     if misses.is_empty() {
         return out;
     }
+    // 探测前采样失效代数；若探测期间并发发生内存释放/重分配，回填写锁阶段自动跳过过时结果。
+    let gen_before = WATCHED_RES_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let mut discovered: Vec<ResEntry> = Vec::new();
     for idx in misses {
         let (first, last, _) = out[idx];
@@ -1091,12 +1116,7 @@ fn resolve_watched_reservations(pieces: &[(usize, usize)]) -> Vec<(usize, usize,
             discovered.push(r);
         }
     }
-    if !discovered.is_empty() {
-        let mut cache = WATCHED_RES.write().unwrap_or_else(|e| e.into_inner());
-        for r in discovered {
-            insert_res_entry(&mut cache, r);
-        }
-    }
+    commit_discovered_reservations(gen_before, discovered);
     out
 }
 
@@ -2677,6 +2697,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    invalidate_watched_res(at, len);
     forget_holes(at, len);
     if len == 0 || !known_holes() {
         return;
@@ -4886,6 +4907,30 @@ mod parts_tests {
         let again = resolve_watched_reservations(&[(plain / PAGE, plain / PAGE + 4)]);
         assert_eq!(again, vec![(plain / PAGE, plain / PAGE + 4, ResolvedRes::Unwatched)]);
         assert!(plan_watched_runs(&again).is_empty());
+
+        // 原地重分配入口 `title_memory_allocated` 必须精准失效 `Unwatched` 负缓存，防止残留负缓存永不自愈。
+        title_memory_allocated(plain, 4 * PAGE);
+        {
+            let cache = WATCHED_RES.read().unwrap_or_else(|e| e.into_inner());
+            assert!(cache.iter().all(|r| !(r.first <= plain / PAGE && plain / PAGE < r.last)));
+        }
+
+        // `WATCHED_RES_GEN` 防护锁外探测回填 TOCTOU：即使失效时缓存尚无重叠项，并发旧 `discovered` 也不得回填。
+        let stale_first = plain / PAGE;
+        let stale_entry = ResEntry { first: stale_first, last: stale_first + 4, watched: false };
+        let gen_before = WATCHED_RES_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        title_memory_allocated(plain, 4 * PAGE);
+        assert!(
+            !commit_discovered_reservations(gen_before, vec![stale_entry]),
+            "并发失效后过时探测结果不得写回 WATCHED_RES"
+        );
+        {
+            let cache = WATCHED_RES.read().unwrap_or_else(|e| e.into_inner());
+            assert!(cache.iter().all(|r| !(r.first <= stale_first && stale_first < r.last)));
+        }
+        // 代数未变时允许正常回填，并能被 `title_memory_freed` 再次精准清除。
+        let gen_now = WATCHED_RES_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(commit_discovered_reservations(gen_now, vec![stale_entry]));
 
         // 释放并确认正/负缓存项均精准失效。
         title_memory_freed(r1, 0);

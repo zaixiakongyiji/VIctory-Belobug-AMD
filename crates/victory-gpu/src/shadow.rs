@@ -120,6 +120,8 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     /// Self weak handle for O(dirty) enrollment into [`DIRTY_CARDED`].
     self_weak: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    /// 若 `buffer` 来自 `Host::take_shared_buffer` 分桶池则记录其精确分桶大小（0 表示不归还池）。
+    shared_alloc_size: u64,
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM.
@@ -3224,6 +3226,15 @@ impl Drop for Shadow {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
+        // 仅当独占且属于非 card/非 BAR/非 in-place 池化共享缓冲时归还至 GPU fence 门控池。
+        if self.shared_alloc_size > 0
+            && !self.mapped
+            && self.card.is_none()
+            && !self.data.is_null()
+            && crate::host::references(&self.buffer) == 1
+        {
+            crate::host::return_shared_buffer(self.buffer.clone(), self.data, self.shared_alloc_size);
+        }
     }
 }
 
@@ -3922,6 +3933,7 @@ impl Shadow {
             mapped: false,
             place: None,
             self_weak: std::sync::OnceLock::new(),
+            shared_alloc_size: 0,
         }
     }
 
@@ -6242,7 +6254,7 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `VICTORY_SEND_OWN` allows plain host-heap CPU backing: avoids
     // allocating a duplicate WDDM `NON_LOCAL` shared buffer and eliminates
     // 64 KiB padding on thousands of small card buffers.
-    let (buffer, data, card) = if card_cpu_heap_ok()
+    let (buffer, data, card, shared_alloc) = if card_cpu_heap_ok()
         && let Some(on_card) = card_for(size)
     {
         crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
@@ -6262,9 +6274,9 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
             touched: Default::default(),
             size,
         };
-        (on_card, data, Some(card))
+        (on_card, data, Some(card), 0)
     } else {
-        let (buffer, data) = host()?.shared_buffer(size)?;
+        let (buffer, data, alloc_size) = host()?.take_shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
@@ -6284,9 +6296,9 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
                     touched: Default::default(),
                     size,
                 };
-                (on_card, data, Some(card))
+                (on_card, data, Some(card), 0)
             }
-            None => (buffer, data, None),
+            None => (buffer, data, None, alloc_size),
         }
     };
     // SAFETY: a live buffer.
@@ -6306,6 +6318,7 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.card = card;
+    shadow.shared_alloc_size = shared_alloc;
     Some(Arc::new(shadow))
 }
 
@@ -6699,11 +6712,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         register_carded(&shadow);
         return finish(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let (buffer, data, alloc_size) = host()?.take_shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let (buffer, card, shared_alloc) = match window_card_for(len) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
@@ -6714,9 +6727,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 touched: Default::default(),
                 size: len,
             };
-            (on_card, Some(card))
+            (on_card, Some(card), 0)
         }
-        None => (buffer, None),
+        None => (buffer, None, alloc_size),
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -6728,6 +6741,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    shadow.shared_alloc_size = shared_alloc;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         register_carded(&shadow);
@@ -6797,32 +6811,57 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // lock every list thread takes here: done on every miss, with ~2,700
     // kept, it was a fifth of the list threads' time in CPU profiling.
     // Now only once the map has doubled since the last sweep.
+    // 淘汰条目先摘出表再在释放写锁后丢弃，避免在 `EXACT.write()` 内做上百次 COM Release / 池归还。
+    let mut evicted: Vec<Arc<Shadow>> = Vec::new();
     if map.len() >= EXACT_SWEEP_AT.load(Ordering::Relaxed).max(MANY) {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || used.load(Ordering::Relaxed) + LATELY > now
-        });
+        let stale_keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, (shadow, used))| {
+                Arc::strong_count(shadow) == 1
+                    && crate::host::references(&shadow.buffer) == 1
+                    && used.load(Ordering::Relaxed) + LATELY <= now
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        evicted.reserve(stale_keys.len());
+        for k in stale_keys {
+            if let Some((shadow, _)) = map.remove(&k) {
+                evicted.push(shadow);
+            }
+        }
         EXACT_SWEEP_AT.store((map.len() * 2).max(MANY), Ordering::Relaxed);
     }
     // The host buffer is made without the lock (a driver call), and the
     // map asked again after: a thread that made the same copy meanwhile wins.
     drop(map);
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    drop(evicted);
+    let (buffer, data, alloc_size) = host()?.take_shared_buffer(len.next_multiple_of(256))?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    let mut map = EXACT.write().unwrap_or_else(|e| e.into_inner());
-    if let Some((theirs, used)) = map.get(&(address, len)) {
-        used.store(now, Ordering::Relaxed);
-        theirs.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(theirs.clone());
-    }
-    map.insert((address, len), (shadow.clone(), AtomicU64::new(now)));
-    EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-    OWN_MADE.fetch_add(1, Ordering::Relaxed);
-    Some(shadow)
+    let mut shadow = Shadow::new(buffer, data, gpu, address, len);
+    shadow.shared_alloc_size = alloc_size;
+    let shadow = Arc::new(shadow);
+    let mut loser: Option<Arc<Shadow>> = None;
+    let chosen = {
+        let mut map = EXACT.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((theirs, used)) = map.get(&(address, len)) {
+            used.store(now, Ordering::Relaxed);
+            theirs.used.store(crate::host::moment(), Ordering::Relaxed);
+            loser = Some(shadow);
+            theirs.clone()
+        } else {
+            map.insert((address, len), (shadow.clone(), AtomicU64::new(now)));
+            EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+            OWN_MADE.fetch_add(1, Ordering::Relaxed);
+            shadow
+        }
+    };
+    // 并发落败的临时副本在写锁外丢弃并回收入池。
+    drop(loser);
+    Some(chosen)
 }
 
 /// Copies of single views' bytes made since the start.

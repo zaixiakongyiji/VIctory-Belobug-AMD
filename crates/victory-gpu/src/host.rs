@@ -282,7 +282,12 @@ static FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static IN_EMERGENCY: AtomicBool = AtomicBool::new(false);
 static CACHED_COMMIT_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
 static CACHED_SHARED_PCT: AtomicU32 = AtomicU32::new(0);
+static SHARED_TIGHT: AtomicBool = AtomicBool::new(false);
 static LAST_PRESSURE_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn is_shared_tight() -> bool {
+    SHARED_TIGHT.load(Ordering::Relaxed)
+}
 
 fn classify_pressure(commit_bytes: u64, shared_budget: u64, shared_used: u64) -> u8 {
     let shared_pct = if shared_budget > 0 {
@@ -906,6 +911,7 @@ fn sweep() {
     if let Some(commit) = available_commit_bytes() {
         CACHED_COMMIT_BYTES.store(commit, Ordering::Relaxed);
     }
+    shared_pool::tick();
     if current_pressure_level() >= 2
         && let Some(h) = host()
     {
@@ -1060,6 +1066,19 @@ fn bury_raw(finished: u64) {
         };
         drop(done);
     }
+    if emergency_pressure() || is_shared_tight() || crate::residency::critical_commit() {
+        let ready = if finished == u64::MAX {
+            u64::MAX
+        } else {
+            FINISHED.load(Ordering::Acquire)
+        };
+        shared_pool::promote_after_bury(ready);
+    }
+}
+
+/// 将独占的写回共享缓冲归还至 GPU fence 门控分桶池（供 `Shadow::drop` 调用）。
+pub(crate) fn return_shared_buffer(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64) {
+    shared_pool::give(buffer, data, alloc_size);
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
@@ -1861,6 +1880,25 @@ fn trim_batch_buffers() {
     drop(gone);
 }
 
+/// 借自 `shared_pool` 的 256 B 间接绘制预算缓冲，列表退役析构时自动归还。
+struct PooledBudget {
+    buffer: Option<ID3D12Resource>,
+    data: usize,
+    alloc_size: u64,
+}
+
+impl Drop for PooledBudget {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take()
+            && self.alloc_size > 0
+            && self.data != 0
+            && references(&buffer) == 1
+        {
+            shared_pool::give(buffer, self.data as *mut u8, self.alloc_size);
+        }
+    }
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
@@ -1892,7 +1930,7 @@ pub(crate) struct HostList {
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    budget: OnceLock<Option<PooledBudget>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -4913,6 +4951,7 @@ pub(crate) mod rec;
 mod refresh;
 use refresh::{Batch, ListFront, ahead_of_writes, closed_plan, list_front, refresh_front, wide_fills, wide_textures};
 mod send;
+mod shared_pool;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -5316,6 +5355,7 @@ impl Host {
         trim_spare_chunks_to(0);
         trim_batch_buffers();
         trim_upload_pool(0);
+        shared_pool::trim(0);
         send::trim();
         crate::texback::trim();
         card_steps::trim();
@@ -6777,9 +6817,8 @@ impl Host {
     /// at most every 100 ms; 0 disables). When tight, `send_late` trims idle
     /// lists/preludes and settles flights so command allocators never OOM.
     fn shared_tight(&self) -> bool {
-        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::atomic::AtomicU64;
         static TIGHT_PCT: OnceLock<u64> = OnceLock::new();
-        static TIGHT: AtomicBool = AtomicBool::new(false);
         static LOOKED: AtomicU64 = AtomicU64::new(0);
         let pct = *TIGHT_PCT.get_or_init(|| {
             std::env::var("VICTORY_SEGMENT_TIGHT")
@@ -6788,6 +6827,7 @@ impl Host {
                 .unwrap_or(92)
         });
         if pct == 0 {
+            SHARED_TIGHT.store(false, Ordering::Relaxed);
             return false;
         }
         let now = now_ms();
@@ -6797,10 +6837,10 @@ impl Host {
             && let Some([_, _, s_budget, s_used]) = self.video_memory()
             && s_budget > 0
         {
-            let was = TIGHT.load(Ordering::Relaxed);
+            let was = SHARED_TIGHT.load(Ordering::Relaxed);
             let line = if was { pct.saturating_sub(10) } else { pct };
             let tight = u128::from(s_used) * 100 > u128::from(s_budget) * u128::from(line);
-            if TIGHT.swap(tight, Ordering::Relaxed) != tight {
+            if SHARED_TIGHT.swap(tight, Ordering::Relaxed) != tight {
                 tracing::info!(
                     tight,
                     shared_mb = s_used >> 20,
@@ -6811,7 +6851,7 @@ impl Host {
                 );
             }
         }
-        TIGHT.load(Ordering::Relaxed)
+        SHARED_TIGHT.load(Ordering::Relaxed)
     }
 
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
@@ -6859,6 +6899,7 @@ impl Host {
         if tight {
             crate::list::trim_idle(128);
             trim_preludes();
+            shared_pool::trim(0);
         }
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
@@ -9129,13 +9170,19 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
+        let budget = self
             .budget
             .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
-                Some((b, d as usize))
+                let (b, d, alloc_size) = host()?.take_shared_buffer(256)?;
+                Some(PooledBudget {
+                    buffer: Some(b),
+                    data: d as usize,
+                    alloc_size,
+                })
             })
             .as_ref()?;
+        let buffer = budget.buffer.as_ref()?;
+        let data = &budget.data;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
@@ -9220,9 +9267,12 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
+        let (Some(Some(card)), Some(Some(budget))) =
             (self.card_budget.get(), self.budget.get())
         else {
+            return;
+        };
+        let Some(mapped) = budget.buffer.as_ref() else {
             return;
         };
         // SAFETY: an open list; both buffers are the list's own. The
@@ -12035,6 +12085,12 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// 从 GPU fence 门控分桶池获取写回共享缓冲（命中则清零复用，未命中或超限走 `shared_buffer`）。
+    #[track_caller]
+    pub(crate) fn take_shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+        shared_pool::take(self, size)
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU

@@ -243,7 +243,12 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 let mut asked = r.0 != r.1;
                 while !asked {
                     let _idle_p2 = crate::phase2_prof::span(crate::phase2_prof::t::HS_IDLE_WAIT);
-                    let Some(every) = sync_early().filter(|_| last.elapsed().as_millis() < 500) else {
+                    // `port_journal` 开启时由提交入口直接按需预约轮次，不再每 4 ms 空唤醒抢占正式提交轮次。
+                    let Some(every) = (!crate::port_journal::on())
+                        .then(sync_early)
+                        .flatten()
+                        .filter(|_| last.elapsed().as_millis() < 500)
+                    else {
                         r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
                         asked = r.0 != r.1;
                         continue;
@@ -268,7 +273,8 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 } else {
                     crate::phase2_prof::c::HS_EARLY_ROUNDS
                 });
-                let _ = std::panic::catch_unwind(sync_heaps);
+                let early = !asked;
+                let _ = std::panic::catch_unwind(move || sync_heaps_inner(early));
                 crate::phase2_prof::flush_tls();
             }
         });
@@ -386,6 +392,14 @@ impl Drop for SyncedHeaps {
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    sync_heaps_inner(false);
+}
+
+/// 区分正式提交轮次（`early == false`）与预扫描轮次（`early == true`）：
+/// 预扫描轮次跳过 `copied_before` 与 16 页 fallback 全扫，仅快速抽干 `port_descriptors` 待取标记，
+/// 避免阻塞紧随其后的正式提交同步。
+#[cfg(windows)]
+fn sync_heaps_inner(early: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
         return;
@@ -414,30 +428,26 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
-        // The records of some frames ago that no draw read through a table
-        // since: a shader may pick them by index.
-        let before = host.copied_before(frame);
-        let of_tables = std::sync::atomic::AtomicU64::new(0);
         let (pages_a_job, records_a_job) = sync_jobs();
         // 细粒度微批领块（32 槽），避免 port_descriptors 小轮次退化为单线程或 256 槽长尾拖慢提交等待。
         let make_grain = records_a_job.min(SYNC_MAKE_GRAIN).max(1);
-        if !before.is_empty() {
-            let phase = crate::timeline::span("the heaps' records: those that waited");
-            crate::land::each_view(true, before.len().div_ceil(make_grain), &|n| {
-                for &index in before.chunks(make_grain).nth(n).unwrap_or_default() {
-                    if host.copied_tabled(index, frame) {
-                        of_tables.fetch_add(1, Relaxed);
-                    } else {
+        if !early {
+            // The records of some frames ago that no draw read through a table
+            // since: a shader may pick them by index (`copied_before` 已前置过滤 `copied_tabled`)。
+            let (before, skipped_tabled) = host.copied_before(frame);
+            tabled += skipped_tabled;
+            if !before.is_empty() {
+                let phase = crate::timeline::span("the heaps' records: those that waited");
+                crate::land::each_view(true, before.len().div_ceil(make_grain), &|n| {
+                    for &index in before.chunks(make_grain).nth(n).unwrap_or_default() {
                         host.mirror(index, start + u64::from(index) * step, false);
                     }
-                }
-            });
-            phase.end();
+                });
+                phase.end();
+                mirrored += before.len() as u64;
+                kinds[4] += before.len() as u64;
+            }
         }
-        let of_tables = of_tables.into_inner();
-        tabled += of_tables;
-        mirrored += before.len() as u64 - of_tables;
-        kinds[4] += before.len() as u64 - of_tables;
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         let mut taken_in_check: Vec<(u32, u32)> = Vec::new();
@@ -455,17 +465,40 @@ pub(crate) fn sync_heaps() {
                 crate::port_descriptors::take(start).unwrap_or_default()
             };
             phase.end();
-            if crate::port_descriptors::ask_due(frame) {
-                let _p2_fa = crate::phase2_prof::span(crate::phase2_prof::t::HS_FALLBACK_ASK);
-                let began = std::time::Instant::now();
-                let phase = crate::timeline::span("the heaps' records: asking (renderer port 2's fallback)");
-                let taken = written.take(start as usize, end as usize);
-                phase.end();
-                spent[0] += since(began);
-                crate::port_descriptors::asked(&taken);
+            if early {
+                if runs.is_empty() {
+                    continue;
+                }
+                (parts, taken_in_check) = crate::port_descriptors::plan_parts(
+                    start,
+                    end,
+                    step,
+                    mirrored_count,
+                    &runs,
+                    &[],
+                    crate::watch::PAGE,
+                );
+            } else {
+                if crate::port_descriptors::ask_due(frame) {
+                    let _p2_fa = crate::phase2_prof::span(crate::phase2_prof::t::HS_FALLBACK_ASK);
+                    let began = std::time::Instant::now();
+                    let phase = crate::timeline::span("the heaps' records: asking (renderer port 2's fallback)");
+                    let taken = written.take(start as usize, end as usize);
+                    phase.end();
+                    spent[0] += since(began);
+                    crate::port_descriptors::asked(&taken);
+                }
+                let pages = crate::port_descriptors::to_check(frame);
+                (parts, taken_in_check) = crate::port_descriptors::plan_parts(
+                    start,
+                    end,
+                    step,
+                    mirrored_count,
+                    &runs,
+                    &pages,
+                    crate::watch::PAGE,
+                );
             }
-            let pages = crate::port_descriptors::to_check(frame);
-            (parts, taken_in_check) = crate::port_descriptors::plan_parts(start, end, step, mirrored_count, &runs, &pages, crate::watch::PAGE);
         } else {
             let _p2_fa = crate::phase2_prof::span(crate::phase2_prof::t::HS_FALLBACK_ASK);
             let began = std::time::Instant::now();

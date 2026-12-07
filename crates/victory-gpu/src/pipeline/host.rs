@@ -422,6 +422,8 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     /// Whether graphics draws need a compatible depth/stencil attachment.
     pub(crate) requires_depth_target: bool,
+    /// 是否包含装饰烘焙像素着色器（构建期预计算，免除每次绘制在 `early_textures` 中扫描字符串表）。
+    pub(crate) is_bake: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -735,6 +737,7 @@ impl HostPipeline {
                 compute: true,
                 mesh: false,
                 requires_depth_target: false,
+                is_bake: false,
                 pso,
                 root,
                 stages: bound,
@@ -785,10 +788,12 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let is_bake = bound.iter().any(|s| crate::draw::is_bake_shader(&s.shader.hash));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 requires_depth_target: g.requires_depth_target(),
+                is_bake,
                 pso,
                 root,
                 stages: bound,
@@ -913,10 +918,12 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        let is_bake = bound.iter().any(|s| crate::draw::is_bake_shader(&s.shader.hash));
         Some(HostPipeline {
             compute: false,
             mesh: false,
             requires_depth_target: g.requires_depth_target(),
+            is_bake,
             pso,
             root,
             stages: bound,

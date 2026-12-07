@@ -1,22 +1,23 @@
-//! 按提交共享的 prelude 命令分配器/列表池与可复用暂存区。
+//! 按提交共享的 prelude 命令分配器/列表池、同批过渡屏障合并与 `E_INVALIDARG` 隔离恢复。
 //!
 //! 同一 `submit_with` 中多个非空 prelude 顺序录制、彼此不重叠打开，满足 D3D12
 //! “同一 `ID3D12CommandAllocator` 任意时刻至多一个开放 `ID3D12GraphicsCommandList`”
-//! 约束；由此将每帧 `allocator.Reset()` 从按列表（~75 次/帧）收敛至按提交（~21 次/帧），
-//! 同时保留 16 GB RAM / `emergency_reclaim` 下的全量排空不变量。
+//! 约束；同时提供同资源屏障首尾合并、分步错误标签、限频诊断快照与毒化分配器隔离恢复，
+//! 避免偶发 `0x80070057` 触发 `TerminateProcess` 闪退。
 
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::E_OUTOFMEMORY;
+use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RESOURCE_BARRIER, ID3D12CommandAllocator,
-    ID3D12CommandList, ID3D12GraphicsCommandList,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+    D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12CommandList, ID3D12GraphicsCommandList,
+    ID3D12Resource,
 };
 use windows::core::Interface;
 
-use super::{ByCopy, Host, LISTS};
+use super::{ByCopy, Host, LISTS, legal_for, now_ms, transition};
 
 /// `(正常空闲上限, 内存承压上限)`：按提交共享分配器后 128 个已覆盖 ~6 帧飞行提交。
 const ALLOCS_MOST: (usize, usize) = (128, 32);
@@ -24,6 +25,50 @@ const ALLOCS_MOST: (usize, usize) = (128, 32);
 const LISTS_MOST: (usize, usize) = (512, 128);
 /// 暂存容器回池时的最大保留容量，避免偶发大提交长期占用堆内存。
 const MAX_SCRATCH_CAP: usize = 512;
+/// `E_INVALIDARG` 现场快照日志限频间隔（前 5 次立即输出，之后每 5 s 最多 1 次）。
+const SNAPSHOT_INTERVAL_MS: u64 = 5_000;
+/// 单次现场快照最多展开的过渡屏障条目数，防止日志刷屏。
+const SNAPSHOT_MAX_BARRIERS: usize = 16;
+
+/// `PreludeBatch` 单次录制中的精确子步骤标签，用于定位失败 API。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreludeStep {
+    AllocReset,
+    CreateCommandAllocator,
+    ListReset,
+    CreateCommandList,
+    ListClose,
+    ListCast,
+}
+
+impl PreludeStep {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::AllocReset => "alloc.Reset",
+            Self::CreateCommandAllocator => "CreateCommandAllocator",
+            Self::ListReset => "list.Reset",
+            Self::CreateCommandList => "CreateCommandList",
+            Self::ListClose => "list.Close",
+            Self::ListCast => "list.cast",
+        }
+    }
+}
+
+/// 携带精确步骤标签的 prelude 录制错误。
+pub(super) struct PreludeError {
+    pub(super) step: PreludeStep,
+    pub(super) error: windows::core::Error,
+}
+
+/// `PreludeBatch::record_with_recovery` 的执行结果。
+pub(super) enum RecordOutcome {
+    /// 正常或经隔离恢复成功录制并关闭的命令列表。
+    Recorded(ID3D12CommandList),
+    /// 遭遇 `E_INVALIDARG` 且降级恢复亦无法闭合，但设备仍健康；跳过该 prelude 保活进程。
+    SkippedAfterInvalidArg,
+    /// 不可恢复错误（设备移除、OOM 耗尽或底层对象创建失败），交由调用方走 `fail()`。
+    Fatal(PreludeError),
+}
 
 /// 与 D3D12 解耦的泛型分配器/列表池核心（所有丢弃对象由调用方在锁外释放）。
 struct PoolCore<A, L> {
@@ -64,6 +109,8 @@ impl<A, L> PoolCore<A, L> {
                 overflow_allocs.push(a);
             }
         }
+        // 发生过失败隔离的毒化分配器仅保活至 GPU 完成，绝不重新放回空闲池。
+        overflow_allocs.extend(batch.retired_allocators);
         for l in batch.lists {
             if self.lists.len() < self.lists_cap {
                 self.lists.push(l);
@@ -90,8 +137,10 @@ impl<A, L> PoolCore<A, L> {
 /// 单次提交内共享分配器与已关闭列表的泛型批状态。
 struct BatchCore<A, L> {
     allocator: Option<A>,
-    /// 本提交中途发生 OOM 并换用新分配器时，此前已录列表所依赖的旧分配器保留至此。
+    /// 本提交中途发生 OOM 并换用新分配器时，此前已录列表所依赖的旧分配器保留至此，GPU 完成后回池。
     extra_allocators: Vec<A>,
+    /// 挂着未成功 `Close()` 列表的毒化分配器：若批内已有已录列表则保活至 GPU 完成，随后直接销毁绝不复用。
+    retired_allocators: Vec<A>,
     lists: Vec<L>,
 }
 
@@ -100,6 +149,7 @@ impl<A, L> Default for BatchCore<A, L> {
         Self {
             allocator: None,
             extra_allocators: Vec::new(),
+            retired_allocators: Vec::new(),
             lists: Vec::new(),
         }
     }
@@ -107,7 +157,10 @@ impl<A, L> Default for BatchCore<A, L> {
 
 impl<A, L> BatchCore<A, L> {
     fn is_empty(&self) -> bool {
-        self.allocator.is_none() && self.extra_allocators.is_empty() && self.lists.is_empty()
+        self.allocator.is_none()
+            && self.extra_allocators.is_empty()
+            && self.retired_allocators.is_empty()
+            && self.lists.is_empty()
     }
 
     /// 切换掉当前分配器以准备 OOM 重试：若已有已录列表则保留旧分配器至 GPU 完成，否则直接丢弃。
@@ -120,6 +173,167 @@ impl<A, L> BatchCore<A, L> {
             Some(prev)
         }
     }
+
+    /// 隔离挂着未正常关闭列表的当前分配器，防止同分配器继续 `Reset` 下一列表或污染空闲池：
+    /// 批内已有已录列表时移入 `retired_allocators` 保活至 GPU 完成再销毁；否则立即释放。
+    fn isolate_failed_allocator(&mut self) -> Option<A> {
+        let prev = self.allocator.take()?;
+        if !self.lists.is_empty() {
+            self.retired_allocators.push(prev);
+            None
+        } else {
+            Some(prev)
+        }
+    }
+}
+
+/// O(1) 同批过渡屏障合并：过滤 `before == after`，对同 `key` 合并首尾状态，若首尾相消则剔除。
+#[allow(clippy::too_many_arguments)]
+fn push_coalesced<T>(
+    items: &mut Vec<T>,
+    index: &mut ByCopy<usize>,
+    key: usize,
+    before: u32,
+    after: u32,
+    make: impl FnOnce(u32, u32) -> T,
+    get_key: impl Fn(&T) -> usize,
+    get_before: impl Fn(&T) -> u32,
+    set_after: impl Fn(&mut T, u32),
+) {
+    if before == after {
+        return;
+    }
+    if let Some(&idx) = index.get(&key) {
+        if get_before(&items[idx]) == after {
+            index.remove(&key);
+            items.swap_remove(idx);
+            if idx < items.len() {
+                let moved_key = get_key(&items[idx]);
+                index.insert(moved_key, idx);
+            }
+        } else {
+            set_after(&mut items[idx], after);
+        }
+        return;
+    }
+    let idx = items.len();
+    items.push(make(before, after));
+    index.insert(key, idx);
+}
+
+#[inline]
+fn barrier_resource_key(b: &D3D12_RESOURCE_BARRIER) -> usize {
+    debug_assert_eq!(b.Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
+    // SAFETY: 仅用于本模块构造的 `TRANSITION` 屏障。
+    unsafe {
+        b.Anonymous
+            .Transition
+            .pResource
+            .as_ref()
+            .map_or(0, |r| r.as_raw() as usize)
+    }
+}
+
+#[inline]
+fn barrier_state_before(b: &D3D12_RESOURCE_BARRIER) -> u32 {
+    debug_assert_eq!(b.Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
+    // SAFETY: 仅用于本模块构造的 `TRANSITION` 屏障。
+    unsafe { b.Anonymous.Transition.StateBefore.0 as u32 }
+}
+
+#[inline]
+fn barrier_set_after(b: &mut D3D12_RESOURCE_BARRIER, after: u32) {
+    debug_assert_eq!(b.Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
+    // SAFETY: 仅用于本模块构造的 `TRANSITION` 屏障；`D3D12_RESOURCE_STATES` 为 `Copy`，无析构副作用。
+    unsafe {
+        (*b.Anonymous.Transition).StateAfter = D3D12_RESOURCE_STATES(after as i32);
+    }
+}
+
+/// 按资源实时 `GetDesc().Flags` 重新清洗并合并一组过渡屏障，剔除非法/无效项供恢复录制使用。
+pub(super) fn sanitize_transition_barriers(
+    barriers: &[D3D12_RESOURCE_BARRIER],
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let mut out: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(barriers.len());
+    let mut idx: ByCopy<usize> = ByCopy::default();
+    for b in barriers {
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            continue;
+        }
+        // SAFETY: `b` 为 `TRANSITION` 屏障，其借用资源由调用方 `states`/`syncs`/`uploads` 保活。
+        let (res, raw_before, raw_after) = unsafe {
+            let t = &b.Anonymous.Transition;
+            let Some(res) = t.pResource.as_ref() else {
+                continue;
+            };
+            (res, t.StateBefore.0 as u32, t.StateAfter.0 as u32)
+        };
+        // SAFETY: 存活的 D3D12 资源。
+        let flags = unsafe { res.GetDesc() }.Flags.0 as u32;
+        let before = legal_for(flags, raw_before);
+        let after = legal_for(flags, raw_after);
+        push_coalesced(
+            &mut out,
+            &mut idx,
+            res.as_raw() as usize,
+            before,
+            after,
+            |b_st, a_st| {
+                transition(
+                    res,
+                    D3D12_RESOURCE_STATES(b_st as i32),
+                    D3D12_RESOURCE_STATES(a_st as i32),
+                )
+            },
+            barrier_resource_key,
+            barrier_state_before,
+            barrier_set_after,
+        );
+    }
+    out
+}
+
+fn format_barriers_snapshot(barriers: &[D3D12_RESOURCE_BARRIER]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (i, b) in barriers.iter().take(SNAPSHOT_MAX_BARRIERS).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            let _ = write!(out, "type={}", b.Type.0);
+            continue;
+        }
+        // SAFETY: `b` 为 `TRANSITION` 屏障，资源存活。
+        unsafe {
+            let t = &b.Anonymous.Transition;
+            let before = t.StateBefore.0 as u32;
+            let after = t.StateAfter.0 as u32;
+            match t.pResource.as_ref() {
+                Some(res) => {
+                    let d = res.GetDesc();
+                    let _ = write!(
+                        out,
+                        "[{before:#x}->{after:#x} fmt={} flags={:#x} dim={} {}x{}x{} mips={}]",
+                        d.Format.0,
+                        d.Flags.0 as u32,
+                        d.Dimension.0,
+                        d.Width,
+                        d.Height,
+                        d.DepthOrArraySize,
+                        d.MipLevels
+                    );
+                }
+                None => {
+                    let _ = write!(out, "[{before:#x}->{after:#x} null]");
+                }
+            }
+        }
+    }
+    if barriers.len() > SNAPSHOT_MAX_BARRIERS {
+        let _ = write!(out, " ...(+{})", barriers.len() - SNAPSHOT_MAX_BARRIERS);
+    }
+    out
 }
 
 struct IdleAlloc(ID3D12CommandAllocator);
@@ -147,32 +361,117 @@ impl PreludeBatch {
         (!self.core.is_empty()).then_some(self)
     }
 
-    /// 在本提交共享分配器上顺序录制一个非空 prelude 列表并立即关闭。
-    ///
-    /// 若中途遭遇 `E_OUTOFMEMORY`，保留此前已录列表所依赖的旧分配器并执行一次 OOM 回收后重试。
-    pub(super) fn record_one(
+    /// 在本提交共享分配器上顺序录制一个非空 prelude 列表并立即关闭：
+    /// - 遭遇 `E_OUTOFMEMORY`：轮换分配器并执行 OOM 回收后重试一次；
+    /// - 遭遇 `list.Close` / `list.Reset` 返回 `E_INVALIDARG (0x80070057)`：输出限频诊断快照，
+    ///   立即隔离毒化分配器并换用新分配器执行降级恢复录制，避免单次异常秒杀游戏。
+    pub(super) fn record_with_recovery(
         &mut self,
         host: &Host,
-        record: impl Fn(&ID3D12GraphicsCommandList),
-    ) -> windows::core::Result<ID3D12CommandList> {
-        match self.try_record_once(host, &record) {
-            Ok(cmd) => Ok(cmd),
-            Err(e) if e.code() == E_OUTOFMEMORY => {
-                crate::residency::allocation_error(&e);
+        uploads_len: usize,
+        scratch: &PreludeScratch,
+        record_main: impl Fn(&ID3D12GraphicsCommandList),
+        record_sanitized: impl Fn(&ID3D12GraphicsCommandList, &[D3D12_RESOURCE_BARRIER], &[D3D12_RESOURCE_BARRIER]),
+        record_barriers_only: impl Fn(&ID3D12GraphicsCommandList, &[D3D12_RESOURCE_BARRIER]),
+    ) -> RecordOutcome {
+        let first_err = match self.try_record_once(host, &record_main) {
+            Ok(cmd) => return RecordOutcome::Recorded(cmd),
+            Err(e) if e.error.code() == E_OUTOFMEMORY => {
+                crate::residency::allocation_error(&e.error);
                 let dropped_alloc = self.core.rotate_allocator_on_oom();
                 drop(dropped_alloc);
                 host.reclaim_for_oom();
-                self.try_record_once(host, &record)
+                match self.try_record_once(host, &record_main) {
+                    Ok(cmd) => return RecordOutcome::Recorded(cmd),
+                    Err(e2) => e2,
+                }
             }
-            Err(e) => Err(e),
+            Err(e) => e,
+        };
+
+        if first_err.error.code() != E_INVALIDARG
+            || !matches!(
+                first_err.step,
+                PreludeStep::ListClose | PreludeStep::ListReset
+            )
+        {
+            return RecordOutcome::Fatal(first_err);
         }
+
+        scratch.log_invalid_arg_snapshot(first_err.step, &first_err.error, uploads_len);
+        // 严禁在挂着未成功 Close 列表的旧分配器上继续 Reset 下一列表：立即隔离。
+        let dropped_poisoned = self.core.isolate_failed_allocator();
+        drop(dropped_poisoned);
+        // SAFETY: 常规设备状态查询。
+        if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+            return RecordOutcome::Fatal(first_err);
+        }
+
+        let safe_to_copy = sanitize_transition_barriers(&scratch.to_copy);
+        let safe_barriers = sanitize_transition_barriers(&scratch.barriers);
+
+        // 恢复 1：在新分配器上跳过 aliasing / gpu_stamp，按实时清洗后的屏障重录拷贝与过渡。
+        match self.try_record_once(host, &|list| {
+            record_sanitized(list, &safe_to_copy, &safe_barriers);
+        }) {
+            Ok(cmd) => {
+                tracing::warn!(
+                    step = first_err.step.as_str(),
+                    to_copy = safe_to_copy.len(),
+                    barriers = safe_barriers.len(),
+                    "host state prelude recovered on fresh allocator after E_INVALIDARG"
+                );
+                return RecordOutcome::Recorded(cmd);
+            }
+            Err(rec_err) => {
+                let dropped = self.core.isolate_failed_allocator();
+                drop(dropped);
+                // SAFETY: 常规设备状态查询。
+                if unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+                    || rec_err.error.code() != E_INVALIDARG
+                {
+                    return RecordOutcome::Fatal(rec_err);
+                }
+            }
+        }
+
+        // 恢复 2：若拷贝命令自身被拒绝，再在新分配器上仅保留已清洗的状态过渡屏障以维系状态机。
+        if !safe_barriers.is_empty() {
+            match self.try_record_once(host, &|list| {
+                record_barriers_only(list, &safe_barriers);
+            }) {
+                Ok(cmd) => {
+                    tracing::warn!(
+                        barriers = safe_barriers.len(),
+                        "host state prelude recovered via barrier-only fallback after E_INVALIDARG"
+                    );
+                    return RecordOutcome::Recorded(cmd);
+                }
+                Err(rec_err2) => {
+                    let dropped = self.core.isolate_failed_allocator();
+                    drop(dropped);
+                    // SAFETY: 常规设备状态查询。
+                    if unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+                        || rec_err2.error.code() != E_INVALIDARG
+                    {
+                        return RecordOutcome::Fatal(rec_err2);
+                    }
+                }
+            }
+        }
+
+        tracing::error!(
+            step = first_err.step.as_str(),
+            "host state prelude skipped after E_INVALIDARG recovery failed (device healthy)"
+        );
+        RecordOutcome::SkippedAfterInvalidArg
     }
 
     fn try_record_once(
         &mut self,
         host: &Host,
         record: &impl Fn(&ID3D12GraphicsCommandList),
-    ) -> windows::core::Result<ID3D12CommandList> {
+    ) -> Result<ID3D12CommandList, PreludeError> {
         if self.core.allocator.is_none() {
             let idle = PRELUDE_POOL
                 .lock()
@@ -182,14 +481,21 @@ impl PreludeBatch {
                 Some(IdleAlloc(a)) => {
                     let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::PREL_RESET);
                     // SAFETY: 池中分配器仅在 GPU 完成其所有命令列表后才回池。
-                    unsafe { a.Reset()? };
+                    unsafe { a.Reset() }.map_err(|error| PreludeError {
+                        step: PreludeStep::AllocReset,
+                        error,
+                    })?;
                     a
                 }
                 None => {
                     let _p2_pm = crate::phase2_prof::span(crate::phase2_prof::t::PREL_MAKE);
                     host.maybe_emergency_reclaim("pre-prelude-alloc pressure");
                     // SAFETY: 新建命令分配器默认处于已重置态，可直接用于录制。
-                    unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)? }
+                    unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                        .map_err(|error| PreludeError {
+                            step: PreludeStep::CreateCommandAllocator,
+                            error,
+                        })?
                 }
             };
             self.core.allocator = Some(IdleAlloc(alloc));
@@ -204,7 +510,10 @@ impl PreludeBatch {
             Some(IdleList(l)) => {
                 let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::PREL_RESET);
                 // SAFETY: 池中列表均为已关闭态，且同一时刻仅此列表在 `allocator` 上打开。
-                unsafe { l.Reset(allocator, None)? };
+                unsafe { l.Reset(allocator, None) }.map_err(|error| PreludeError {
+                    step: PreludeStep::ListReset,
+                    error,
+                })?;
                 l
             }
             None => {
@@ -218,8 +527,12 @@ impl PreludeBatch {
                         D3D12_COMMAND_LIST_TYPE_DIRECT,
                         allocator,
                         None,
-                    )?
+                    )
                 }
+                .map_err(|error| PreludeError {
+                    step: PreludeStep::CreateCommandList,
+                    error,
+                })?
             }
         };
 
@@ -227,15 +540,21 @@ impl PreludeBatch {
         {
             let _p2_pc = crate::phase2_prof::span(crate::phase2_prof::t::PREL_CLOSE);
             // SAFETY: 列表处于开放录制态且所录制资源均存活。
-            unsafe { list.Close()? };
+            unsafe { list.Close() }.map_err(|error| PreludeError {
+                step: PreludeStep::ListClose,
+                error,
+            })?;
         }
-        let cmd: ID3D12CommandList = list.cast()?;
+        let cmd: ID3D12CommandList = list.cast().map_err(|error| PreludeError {
+            step: PreludeStep::ListCast,
+            error,
+        })?;
         self.core.lists.push(IdleList(list));
         Ok(cmd)
     }
 }
 
-/// GPU 完成对应提交后归还整批 prelude 分配器与已关闭列表（超上限对象在锁外释放）。
+/// GPU 完成对应提交后归还整批 prelude 分配器与已关闭列表（超上限与毒化分配器在锁外释放）。
 pub(super) fn give_batch(batch: PreludeBatch) {
     let mut overflow_allocs = Vec::new();
     let mut overflow_lists = Vec::new();
@@ -274,7 +593,9 @@ pub(super) struct PreludeScratch {
     )>,
     pub(super) aliasing: Vec<D3D12_RESOURCE_BARRIER>,
     pub(super) to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    to_copy_index: ByCopy<usize>,
     pub(super) barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    barriers_index: ByCopy<usize>,
     pub(super) copying: ByCopy<u32>,
 }
 
@@ -282,12 +603,167 @@ pub(super) struct PreludeScratch {
 unsafe impl Send for PreludeScratch {}
 
 impl PreludeScratch {
+    /// 为 `syncs` 中每组深度/颜色孪生拷贝生成 `to_copy` 与恢复过渡屏障（拆借字段避免借用冲突）。
+    pub(super) fn plan_syncs(&mut self, states_has: impl Fn(usize) -> bool) {
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        let Self {
+            syncs,
+            to_copy,
+            to_copy_index,
+            barriers,
+            barriers_index,
+            copying,
+            ..
+        } = self;
+        for (depth, twin, colour) in syncs.iter() {
+            let (from, to) = if *colour {
+                (depth, &twin.colour)
+            } else {
+                (&twin.colour, depth)
+            };
+            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                let key = Arc::as_ptr(texture) as usize;
+                let real = legal_for(texture.flags(), texture.state.load(Ordering::Relaxed));
+                copying.insert(key, state);
+                if real != state {
+                    push_coalesced(
+                        to_copy,
+                        to_copy_index,
+                        texture.texture.as_raw() as usize,
+                        real,
+                        state,
+                        |b, a| {
+                            transition(
+                                &texture.texture,
+                                D3D12_RESOURCE_STATES(b as i32),
+                                D3D12_RESOURCE_STATES(a as i32),
+                            )
+                        },
+                        barrier_resource_key,
+                        barrier_state_before,
+                        barrier_set_after,
+                    );
+                    if !states_has(key) {
+                        push_coalesced(
+                            barriers,
+                            barriers_index,
+                            texture.texture.as_raw() as usize,
+                            state,
+                            real,
+                            |b, a| {
+                                transition(
+                                    &texture.texture,
+                                    D3D12_RESOURCE_STATES(b as i32),
+                                    D3D12_RESOURCE_STATES(a as i32),
+                                )
+                            },
+                            barrier_resource_key,
+                            barrier_state_before,
+                            barrier_set_after,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// 推入 `to_copy` 过渡屏障：自动过滤 `before == after` 并按 `pResource` 合并首尾状态。
+    #[inline]
+    pub(super) fn push_to_copy(&mut self, resource: &ID3D12Resource, before: u32, after: u32) {
+        push_coalesced(
+            &mut self.to_copy,
+            &mut self.to_copy_index,
+            resource.as_raw() as usize,
+            before,
+            after,
+            |b, a| {
+                transition(
+                    resource,
+                    D3D12_RESOURCE_STATES(b as i32),
+                    D3D12_RESOURCE_STATES(a as i32),
+                )
+            },
+            barrier_resource_key,
+            barrier_state_before,
+            barrier_set_after,
+        );
+    }
+
+    /// 推入 `barriers` 过渡屏障：自动过滤 `before == after` 并按 `pResource` 合并首尾状态。
+    #[inline]
+    pub(super) fn push_barrier(&mut self, resource: &ID3D12Resource, before: u32, after: u32) {
+        push_coalesced(
+            &mut self.barriers,
+            &mut self.barriers_index,
+            resource.as_raw() as usize,
+            before,
+            after,
+            |b, a| {
+                transition(
+                    resource,
+                    D3D12_RESOURCE_STATES(b as i32),
+                    D3D12_RESOURCE_STATES(a as i32),
+                )
+            },
+            barrier_resource_key,
+            barrier_state_before,
+            barrier_set_after,
+        );
+    }
+
+    /// 输出限频的 `E_INVALIDARG` 现场快照，包含精确子步骤、各集合数量与过渡屏障明细。
+    pub(super) fn log_invalid_arg_snapshot(
+        &self,
+        step: PreludeStep,
+        error: &windows::core::Error,
+        uploads_len: usize,
+    ) {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        let total = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = now_ms();
+        let last = LAST_MS.load(Ordering::Relaxed);
+        let should_log = total <= 5
+            || (now.saturating_sub(last) >= SNAPSHOT_INTERVAL_MS
+                && LAST_MS
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok());
+        if !should_log {
+            return;
+        }
+        if total <= 5 {
+            LAST_MS.store(now, Ordering::Relaxed);
+        }
+        let to_copy_desc = format_barriers_snapshot(&self.to_copy);
+        let barriers_desc = format_barriers_snapshot(&self.barriers);
+        tracing::error!(
+            step = step.as_str(),
+            error = %error,
+            occurrences = total,
+            aliasing = self.aliasing.len(),
+            to_copy = self.to_copy.len(),
+            syncs = self.syncs.len(),
+            uploads = uploads_len,
+            barriers = self.barriers.len(),
+            to_copy_detail = %to_copy_desc,
+            barriers_detail = %barriers_desc,
+            "prelude E_INVALIDARG snapshot; isolating allocator and attempting sanitized recovery"
+        );
+    }
+
     /// 清空所有暂存集合并立即释放 `Arc` 引用，保留复用容量。
     pub(super) fn clear(&mut self) {
         self.syncs.clear();
         self.aliasing.clear();
         self.to_copy.clear();
+        if !self.to_copy_index.is_empty() {
+            self.to_copy_index.clear();
+        }
         self.barriers.clear();
+        if !self.barriers_index.is_empty() {
+            self.barriers_index.clear();
+        }
         if !self.copying.is_empty() {
             self.copying.clear();
         }
@@ -305,8 +781,14 @@ impl PreludeScratch {
         if self.to_copy.capacity() > MAX_SCRATCH_CAP {
             self.to_copy = Vec::new();
         }
+        if self.to_copy_index.capacity() > MAX_SCRATCH_CAP {
+            self.to_copy_index = ByCopy::default();
+        }
         if self.barriers.capacity() > MAX_SCRATCH_CAP {
             self.barriers = Vec::new();
+        }
+        if self.barriers_index.capacity() > MAX_SCRATCH_CAP {
+            self.barriers_index = ByCopy::default();
         }
         if self.copying.capacity() > MAX_SCRATCH_CAP {
             self.copying = ByCopy::default();
@@ -357,6 +839,7 @@ pub(super) fn take_scratch() -> ScratchGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::{legal_for, texture_state};
 
     #[test]
     fn single_allocator_is_shared_across_multiple_lists_and_returned_within_caps() {
@@ -409,6 +892,118 @@ mod tests {
         assert_eq!(pool.allocs, vec![21, 20]);
         assert_eq!(pool.lists, vec![1, 2, 3]);
         assert!(ov_a.is_empty() && ov_l.is_empty());
+    }
+
+    #[test]
+    fn invalid_arg_isolation_retires_poisoned_allocator_without_returning_to_pool() {
+        // 批为空时毒化分配器立即丢弃。
+        let mut empty: BatchCore<u32, u32> = BatchCore::default();
+        empty.allocator = Some(77);
+        assert_eq!(empty.isolate_failed_allocator(), Some(77));
+        assert!(empty.is_empty());
+
+        // 批内已有已录列表时，毒化分配器移入 retired_allocators 保活至 GPU 完成，回池时走 overflow 销毁绝不复用。
+        let mut active: BatchCore<u32, u32> = BatchCore::default();
+        active.allocator = Some(88);
+        active.lists.push(1);
+        assert_eq!(active.isolate_failed_allocator(), None);
+        assert!(active.allocator.is_none());
+        assert_eq!(active.retired_allocators, vec![88]);
+        assert!(!active.is_empty());
+
+        // 恢复分配器录制第 2 个列表。
+        active.allocator = Some(99);
+        active.lists.push(2);
+        let mut pool: PoolCore<u32, u32> = PoolCore::new(4, 4);
+        let (mut ov_a, mut ov_l) = (Vec::new(), Vec::new());
+        pool.give_batch(active, &mut ov_a, &mut ov_l);
+        assert_eq!(pool.allocs, vec![99]);
+        assert_eq!(ov_a, vec![88]);
+        assert_eq!(pool.lists, vec![1, 2]);
+        assert!(ov_l.is_empty());
+    }
+
+    #[test]
+    fn texture_state_and_legal_for_preserve_compound_reads_and_resolve_compound_writes() {
+        // 白名单剥离保留位、缓冲位、VIDEO_*、RAYTRACING_AS 及高 7 位压缩标志。
+        let dirty = 0xfe00_0000 | 0x0080_0000 | 0x0040_0000 | 0x0001_0000 | 0x8000 | 0x4000 | 0x303 | 0x80;
+        assert_eq!(texture_state(dirty), 0x80);
+        assert_eq!(texture_state(0), 0);
+
+        // 纯读态合法多位置位原样保留（含 DEPTH_READ | NON_PIXEL_SR | PIXEL_SR | COPY_SOURCE）。
+        let depth_flags = 0x2;
+        assert_eq!(legal_for(depth_flags, 0x20 | 0x40 | 0x80), 0x20 | 0x40 | 0x80);
+        assert_eq!(
+            legal_for(depth_flags, 0x20 | 0x40 | 0x80 | 0x800),
+            0x20 | 0x40 | 0x80 | 0x800
+        );
+
+        // 非法复合写态（写+读 或 写+写）强制消解为单一最高优先级写态。
+        assert_eq!(legal_for(depth_flags, 0x10 | 0x20), 0x10);
+        assert_eq!(legal_for(depth_flags, 0x10 | 0x40 | 0x80), 0x10);
+        assert_eq!(legal_for(0x1, 0x4 | 0x80), 0x4);
+        assert_eq!(legal_for(0x4, 0x8 | 0x400), 0x8);
+        assert_eq!(legal_for(0x0, 0x400 | 0x800), 0x400);
+        assert_eq!(legal_for(0x0, 0x1000 | 0x2000), 0x1000);
+
+        // 资源不支持的写位先被 FORBIDDEN 剥离，剩下的合法读态保持不变。
+        assert_eq!(legal_for(depth_flags, 0x8 | 0x80), 0x80);
+    }
+
+    #[test]
+    fn push_coalesced_merges_duplicate_resources_and_drops_noops() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Tr {
+            key: usize,
+            before: u32,
+            after: u32,
+        }
+        let mut items: Vec<Tr> = Vec::new();
+        let mut idx: ByCopy<usize> = ByCopy::default();
+        let push = |items: &mut Vec<Tr>, idx: &mut ByCopy<usize>, key: usize, b: u32, a: u32| {
+            push_coalesced(
+                items,
+                idx,
+                key,
+                b,
+                a,
+                |before, after| Tr { key, before, after },
+                |t| t.key,
+                |t| t.before,
+                |t, after| t.after = after,
+            );
+        };
+
+        // 同态 noop 直接忽略。
+        push(&mut items, &mut idx, 1, 0x80, 0x80);
+        assert!(items.is_empty());
+
+        // 同资源串联过渡合并首尾：0x80 -> 0x800 再 0x800 -> 0x400 合并为 0x80 -> 0x400。
+        push(&mut items, &mut idx, 1, 0x80, 0x800);
+        push(&mut items, &mut idx, 2, 0x10, 0x400);
+        push(&mut items, &mut idx, 1, 0x800, 0x400);
+        assert_eq!(
+            items,
+            vec![
+                Tr { key: 1, before: 0x80, after: 0x400 },
+                Tr { key: 2, before: 0x10, after: 0x400 },
+            ]
+        );
+
+        // 首尾相消：key 1 再从 0x400 回到 0x80，整条移除且 key 2 索引同步更新。
+        push(&mut items, &mut idx, 1, 0x400, 0x80);
+        assert_eq!(items, vec![Tr { key: 2, before: 0x10, after: 0x400 }]);
+        assert_eq!(idx.get(&1), None);
+        assert_eq!(idx.get(&2), Some(&0));
+
+        // 随后对 key 2 继续合并仍命中新索引 0。
+        push(&mut items, &mut idx, 2, 0x400, 0xC0);
+        assert_eq!(items, vec![Tr { key: 2, before: 0x10, after: 0xC0 }]);
+
+        // 再让 key 2 也首尾相消，表与索引均归空。
+        push(&mut items, &mut idx, 2, 0xC0, 0x10);
+        assert!(items.is_empty());
+        assert!(idx.is_empty());
     }
 
     #[test]

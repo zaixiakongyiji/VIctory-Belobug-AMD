@@ -1000,7 +1000,6 @@ extern "system" fn present(
     }
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
-        const COPY_SOURCE: u32 = 0x800;
         let base_res = if planes > 0
             // SAFETY: the title passes `planes` plane descriptions.
             && let Some(plane) = unsafe { plane_parameters.as_ref() }
@@ -1012,13 +1011,16 @@ extern "system" fn present(
         } else {
             None
         };
+        let thin_wanted = crate::list::thin::wanted();
         let take_copy = |resource: This| {
             crate::resource::host_copy(resource).map(|copy| {
-                let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
-                crate::resource::host_transition(resource, state);
-                // (Lists not translated yet leave it in no state yet: the
-                // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
+                // 异步 Present 路径禁止无锁改写 `copy.state`，避免与 `victory-behind`
+                // 线程的 `HostList::prelude` 发生状态竞态；`thin` 启用时直接传 `u32::MAX`。
+                let state = if thin_wanted {
+                    u32::MAX
+                } else {
+                    copy.state.load(std::sync::atomic::Ordering::Acquire)
+                };
                 (resource as usize, copy, state)
             })
         };

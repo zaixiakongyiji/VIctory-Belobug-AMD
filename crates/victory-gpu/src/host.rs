@@ -24,12 +24,12 @@ pub(crate) fn pc_state(state: u32) -> u32 {
     state & 0x01ff_ffff
 }
 
-/// A console state as a host texture state: PC bits only, and none of the
-/// buffer-only ones the console allows on textures (vertex, constant and
-/// index buffer, stream out, indirect arguments, as in "generic read").
+/// 仅保留 DIRECT 队列合法纹理状态位白名单（`0` 为 `COMMON`），剥离缓冲专用位、
+/// 保留位、`VIDEO_*`、`RAYTRACING_ACCELERATION_STRUCTURE` 及高 7 位主机压缩标志。
 pub(crate) fn texture_state(state: u32) -> u32 {
-    const BUFFER_ONLY: u32 = 0x1 | 0x2 | 0x100 | 0x200;
-    pc_state(state) & !BUFFER_ONLY
+    const DIRECT_TEXTURE_STATES: u32 =
+        0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x400 | 0x800 | 0x1000 | 0x2000;
+    pc_state(state) & DIRECT_TEXTURE_STATES
 }
 
 /// CPU-only descriptor slots held until their commands are recorded (#2844).
@@ -8784,8 +8784,6 @@ impl HostList {
             return None;
         }
         const COPY_DEST: u32 = 0x400;
-        const COPY_SOURCE: u32 = 0x800;
-        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         scratch.clear();
         // 仅当本列表记录过深度孪生时才加锁扫描 `twins`。
         if has_twins {
@@ -8807,31 +8805,8 @@ impl HostList {
         // `states` 守卫保留至本函数结束，确保 `scratch.barriers` 借用的纹理指针在录制期全程有效。
         let states = has_states.then(|| self.states.lock().unwrap_or_else(|e| e.into_inner()));
         let states_has = |key: usize| states.as_ref().is_some_and(|s| s.contains_key(&key));
-        for (depth, twin, colour) in &scratch.syncs {
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
-            } else {
-                (&twin.colour, depth)
-            };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
-                let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
-                scratch.copying.insert(key, state);
-                if real != state {
-                    scratch.to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states_has(key) {
-                        scratch.barriers.push(transition(
-                            &texture.texture,
-                            host_state(state),
-                            host_state(real),
-                        ));
-                    }
-                }
-            }
+        if !scratch.syncs.is_empty() {
+            scratch.plan_syncs(states_has);
         }
         for (upload, first_upload) in uploads {
             let copy = &upload.copy;
@@ -8855,56 +8830,41 @@ impl HostList {
                 .copying
                 .get(&key)
                 .copied()
-                .unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+                .unwrap_or_else(|| legal_for(copy.flags(), copy.state.load(Ordering::Relaxed)));
             if real != COPY_DEST {
-                scratch.to_copy.push(transition(
-                    &copy.texture,
-                    host_state(real),
-                    host_state(COPY_DEST),
-                ));
+                scratch.push_to_copy(&copy.texture, real, COPY_DEST);
                 scratch.copying.insert(key, COPY_DEST);
                 if !states_has(key) {
-                    scratch.barriers.push(transition(
-                        &copy.texture,
-                        host_state(COPY_DEST),
-                        host_state(real),
-                    ));
+                    scratch.push_barrier(&copy.texture, COPY_DEST, real);
                 }
             } else {
                 scratch.copying.insert(key, COPY_DEST);
             }
         }
-        // `HostTexture::state` 仅在 `Host::submitted` 串行锁下的此处更新；改用只读加载+有变才写，
-        // 消除只读 SRV 纹理上的无条件 `LOCK XCHG` 缓存行争用。
+        // 99%+ 只读 SRV 纹理 `real == *last`，先只读加载跳过无谓 `LOCK XCHG`；
+        // 仅当状态确有变化时用 `swap` 原子更新，避免与同步 Present 等路径产生丢更新风险。
         if let Some(states) = &states {
             if scratch.copying.is_empty() {
                 for (first, last, copy) in states.values() {
-                    let real = copy.state.load(Ordering::Relaxed);
+                    let mut real = copy.state.load(Ordering::Relaxed);
                     if real != *last {
-                        copy.state.store(*last, Ordering::Relaxed);
+                        real = copy.state.swap(*last, Ordering::Relaxed);
                     }
-                    if real != *first {
-                        scratch.barriers.push(transition(
-                            &copy.texture,
-                            host_state(real),
-                            host_state(*first),
-                        ));
-                    }
+                    let real = legal_for(copy.flags(), real);
+                    scratch.push_barrier(&copy.texture, real, *first);
                 }
             } else {
                 for (key, (first, last, copy)) in states.iter() {
-                    let real = copy.state.load(Ordering::Relaxed);
+                    let mut real = copy.state.load(Ordering::Relaxed);
                     if real != *last {
-                        copy.state.store(*last, Ordering::Relaxed);
+                        real = copy.state.swap(*last, Ordering::Relaxed);
                     }
-                    let real = scratch.copying.get(key).copied().unwrap_or(real);
-                    if real != *first {
-                        scratch.barriers.push(transition(
-                            &copy.texture,
-                            host_state(real),
-                            host_state(*first),
-                        ));
-                    }
+                    let real = scratch
+                        .copying
+                        .get(key)
+                        .copied()
+                        .unwrap_or_else(|| legal_for(copy.flags(), real));
+                    scratch.push_barrier(&copy.texture, real, *first);
                 }
             }
         }
@@ -8914,34 +8874,70 @@ impl HostList {
             return None;
         }
         crate::phase2_prof::inc(crate::phase2_prof::c::PREL_RECORDED);
-        let recorded = batch.record_one(host, |list| {
-            // SAFETY: 共享分配器与打开的列表归本次提交独占；所有纹理指针均由 `states`/`syncs`/`uploads` 保活。
-            unsafe {
-                crate::phase2_prof::gpu_stamp_frame_begin(&host.device, &host.queue, list);
-                if !scratch.aliasing.is_empty() {
-                    list.ResourceBarrier(&scratch.aliasing);
-                }
-                if !scratch.to_copy.is_empty() {
-                    list.ResourceBarrier(&scratch.to_copy);
-                }
-                for (depth, twin, colour) in &scratch.syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                if !uploads.is_empty() {
-                    let _p2_pu = crate::phase2_prof::span(crate::phase2_prof::t::PREL_UPLOADS);
-                    for (upload, _) in uploads {
-                        upload.record(self, list);
+        let recorded = batch.record_with_recovery(
+            host,
+            uploads.len(),
+            scratch,
+            |list| {
+                // SAFETY: 共享分配器与打开的列表归本次提交独占；所有纹理指针均由 `states`/`syncs`/`uploads` 保活。
+                unsafe {
+                    crate::phase2_prof::gpu_stamp_frame_begin(&host.device, &host.queue, list);
+                    if !scratch.aliasing.is_empty() {
+                        list.ResourceBarrier(&scratch.aliasing);
+                    }
+                    if !scratch.to_copy.is_empty() {
+                        list.ResourceBarrier(&scratch.to_copy);
+                    }
+                    for (depth, twin, colour) in &scratch.syncs {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
+                    if !uploads.is_empty() {
+                        let _p2_pu = crate::phase2_prof::span(crate::phase2_prof::t::PREL_UPLOADS);
+                        for (upload, _) in uploads {
+                            upload.record(self, list);
+                        }
+                    }
+                    if !scratch.barriers.is_empty() {
+                        list.ResourceBarrier(&scratch.barriers);
                     }
                 }
-                if !scratch.barriers.is_empty() {
-                    list.ResourceBarrier(&scratch.barriers);
+            },
+            |list, safe_to_copy, safe_barriers| {
+                // SAFETY: 隔离旧分配器后的新列表恢复录制，跳过 aliasing/gpu_stamp 并使用实时清洗后的屏障。
+                unsafe {
+                    if !safe_to_copy.is_empty() {
+                        list.ResourceBarrier(safe_to_copy);
+                    }
+                    for (depth, twin, colour) in &scratch.syncs {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
+                    if !uploads.is_empty() {
+                        let _p2_pu = crate::phase2_prof::span(crate::phase2_prof::t::PREL_UPLOADS);
+                        for (upload, _) in uploads {
+                            upload.record(self, list);
+                        }
+                    }
+                    if !safe_barriers.is_empty() {
+                        list.ResourceBarrier(safe_barriers);
+                    }
                 }
-            }
-        });
+            },
+            |list, safe_barriers| {
+                // SAFETY: 仅保留合法状态过渡屏障的降级恢复。
+                unsafe {
+                    list.ResourceBarrier(safe_barriers);
+                }
+            },
+        );
         scratch.clear();
         match recorded {
-            Ok(cmd) => Some(cmd),
-            Err(e) => fail(format_args!("a host state prelude did not record ({e})")),
+            prelude::RecordOutcome::Recorded(cmd) => Some(cmd),
+            prelude::RecordOutcome::SkippedAfterInvalidArg => None,
+            prelude::RecordOutcome::Fatal(err) => fail(format_args!(
+                "a host state prelude did not record at {} ({})",
+                err.step.as_str(),
+                err.error
+            )),
         }
     }
 
@@ -12002,10 +11998,28 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         (0x2, false, 0x10 | 0x20),
         (0x8, true, 0x40 | 0x80),
     ];
-    FORBIDDEN
+    // D3D12 写态互斥：任一写态位不得与任何其他位（读态或其他写态）并存；
+    // 纯读态合法多位置位（如 DEPTH_READ | *_SHADER_RESOURCE | COPY_SOURCE）保持原样。
+    const WRITE_PRIORITY: [u32; 5] = [
+        0x4,    // RENDER_TARGET
+        0x10,   // DEPTH_WRITE
+        0x8,    // UNORDERED_ACCESS
+        0x400,  // COPY_DEST
+        0x1000, // RESOLVE_DEST
+    ];
+    const WRITE_MASK: u32 = 0x4 | 0x10 | 0x8 | 0x400 | 0x1000;
+    let s = FORBIDDEN
         .iter()
         .filter(|&&(flag, deny, _)| (flags & flag != 0) == deny)
-        .fold(state, |s, &(_, _, bits)| s & !bits)
+        .fold(texture_state(state), |s, &(_, _, bits)| s & !bits);
+    if (s & WRITE_MASK) != 0 && (s & (s - 1)) != 0 {
+        for bit in WRITE_PRIORITY {
+            if s & bit != 0 {
+                return bit;
+            }
+        }
+    }
+    s
 }
 
 impl Host {

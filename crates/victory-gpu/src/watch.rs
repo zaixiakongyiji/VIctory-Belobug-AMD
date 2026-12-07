@@ -177,6 +177,7 @@ impl Notes {
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time, without
     /// heap allocation on the hot single- or multi-chunk path.
+    #[allow(dead_code)]
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
         if first >= last {
             return true;
@@ -203,6 +204,37 @@ impl Notes {
         }
         all.sort_unstable();
         all.into_iter().all(|(p, w)| each(p, w))
+    }
+
+    /// 遍历 `[first, last)` 内各分片已记录写页，并在持有当前分片读锁时将 `&Shard` 传入回调
+    /// （供 `nothing_new` 就地查询 `parts_since` 做 4 KiB 子页快筛，零额外锁与堆分配；不保证跨分片顺序）。
+    fn each_in_shard(&self, first: usize, last: usize, mut each: impl FnMut(&Shard, usize, u64) -> bool) -> bool {
+        if first >= last {
+            return true;
+        }
+        let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
+        if a == b {
+            let s = self.read(a % SHARDS);
+            return s.written.range(first..last).all(|(&p, &w)| each(&s, p, w));
+        }
+        if b - a < 4 * SHARDS {
+            for piece in a..=b {
+                let from = first.max(piece << SHARD_SHIFT);
+                let to = last.min((piece + 1) << SHARD_SHIFT);
+                let s = self.read(piece % SHARDS);
+                if !s.written.range(from..to).all(|(&p, &w)| each(&s, p, w)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        for shard in 0..SHARDS {
+            let s = self.read(shard);
+            if !s.written.range(first..last).all(|(&p, &w)| each(&s, p, w)) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The notes of pages `[first, last)` in page order. A part at a time.
@@ -475,6 +507,7 @@ impl Ahead {
         self.most.clear();
     }
 
+    #[cfg(test)]
     fn take(&mut self) -> Vec<(usize, usize)> {
         self.most.clear();
         std::mem::take(&mut self.ranges)
@@ -846,8 +879,257 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// 同保留区内允许跨冷间隙合并的最大间隔：128 MiB（2048 个 64 KiB 页）。
+const COLD_MERGE_GAP: usize = (128 << 20) / PAGE;
+/// 冷间隙判定的 2 MiB 热度块粒度（32 个 64 KiB 页）。
+const GAP_HEAT_PAGES: usize = (2 << 20) / PAGE;
+/// 2 MiB 块视为近期热点的窗口（`ask_once` 轮次）。
+const GAP_HEAT_TTL: u64 = 64;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// 单个 `VirtualAlloc` 私有保留区的 64 KiB 页边界 `[first, last)`。
+/// 仅用于 `ask_once` / `ask_ahead` 判定两个区间是否同属一个保留区，严禁跨保留区合并。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WatchedRes {
+    first: usize,
+    last: usize,
+}
+
+/// 已发现的私有保留区缓存（按 `first` 升序且互不重叠，全进程通常 < 32 项）。
+/// 在 `title_memory_freed` / `title_memory_unmapping` / `title_memory_remapped` 及
+/// `GetWriteWatch` 失败时精准失效。
+static WATCHED_RES: RwLock<Vec<WatchedRes>> = RwLock::new(Vec::new());
+
+/// 轻量 2 MiB 块写入热度表，用于判断同保留区 `8 MiB < gap <= 128 MiB` 的间隙是否冷态。
+struct GapHeat {
+    epoch: u64,
+    blocks: BTreeMap<usize, u64>,
+}
+
+impl GapHeat {
+    const fn new() -> Self {
+        Self { epoch: 0, blocks: BTreeMap::new() }
+    }
+
+    /// 间隙内 `[gap_lo, gap_hi)`（2 MiB 块号）在近 `GAP_HEAT_TTL` 轮内均无写入即判定为冷间隙。
+    fn gap_is_cold(&self, gap_lo: usize, gap_hi: usize) -> bool {
+        if gap_lo >= gap_hi {
+            return true;
+        }
+        !self
+            .blocks
+            .range(gap_lo..gap_hi)
+            .any(|(_, &last)| self.epoch.saturating_sub(last) <= GAP_HEAT_TTL)
+    }
+
+    fn note_written(&mut self, written: &[(usize, u16)]) {
+        self.epoch += 1;
+        let ep = self.epoch;
+        let mut prev_blk = usize::MAX;
+        for &(page, _) in written {
+            let blk = page / GAP_HEAT_PAGES;
+            if blk != prev_blk {
+                self.blocks.insert(blk, ep);
+                prev_blk = blk;
+            }
+        }
+        if ep.is_multiple_of(GAP_HEAT_TTL) {
+            self.blocks.retain(|_, &mut last| ep.saturating_sub(last) <= GAP_HEAT_TTL);
+        }
+    }
+}
+
+static GAP_HEAT: Mutex<GapHeat> = Mutex::new(GapHeat::new());
+
+/// 失效与页区间 `[first, last)` 重叠的 `WATCHED_RES` 缓存项（读锁快径避免视图重映射争写锁）。
+fn invalidate_watched_res_pages(first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    let has_overlap = {
+        let cache = WATCHED_RES.read().unwrap_or_else(|e| e.into_inner());
+        if cache.is_empty() {
+            return;
+        }
+        let idx = cache.partition_point(|r| r.last <= first);
+        cache.get(idx).is_some_and(|r| r.first < last)
+    };
+    if !has_overlap {
+        return;
+    }
+    let mut cache = WATCHED_RES.write().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|r| r.last <= first || r.first >= last);
+}
+
+/// 按客体字节区间 `[at, at + len)` 失效重叠的 `WATCHED_RES` 项；`len == 0` 视作释放 `at` 所在整块保留区。
+fn invalidate_watched_res(at: usize, len: usize) {
+    let first = at / PAGE;
+    let last = if len == 0 {
+        first.saturating_add(1)
+    } else {
+        at.saturating_add(len).div_ceil(PAGE).max(first.saturating_add(1))
+    };
+    invalidate_watched_res_pages(first, last);
+}
+
+/// 查询 `[first, last)` 所在的单个 `MEM_PRIVATE` 保留区完整边界；
+/// 非私有内存（如 `MEM_MAPPED` 物理页视图）或跨出保留区末尾时返回 `None`。
+fn query_watched_reservation(first: usize, last: usize) -> Option<WatchedRes> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if first >= last {
+        return None;
+    }
+    let addr = first.checked_mul(PAGE)?;
+    // SAFETY: `VirtualQuery` 仅写入栈上结构体。
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = unsafe { VirtualQuery(addr as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State == MEM_FREE || info.Type != MEM_PRIVATE {
+        return None;
+    }
+    let alloc_base = info.AllocationBase as usize;
+    if alloc_base == 0 || !alloc_base.is_multiple_of(PAGE) {
+        return None;
+    }
+    let mut end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    loop {
+        // SAFETY: 沿同一 `AllocationBase` 向前扫描完整保留区末尾。
+        let mut next_info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let m = unsafe { VirtualQuery(end as *const _, &mut next_info, size_of_val(&next_info)) };
+        if m == 0 || next_info.AllocationBase as usize != alloc_base {
+            break;
+        }
+        let next_end = (next_info.BaseAddress as usize).saturating_add(next_info.RegionSize);
+        if next_end <= end {
+            break;
+        }
+        end = next_end;
+    }
+    let res_first = alloc_base / PAGE;
+    let res_last = end / PAGE;
+    if res_first <= first && last <= res_last && res_first < res_last {
+        Some(WatchedRes { first: res_first, last: res_last })
+    } else {
+        None
+    }
+}
+
+/// 批量解析已排序去重页区间所属的保留区：稳态仅持一次 `WATCHED_RES` 读锁，零 `VirtualQuery`。
+fn resolve_watched_reservations(pieces: &[(usize, usize)]) -> Vec<(usize, usize, Option<WatchedRes>)> {
+    let mut out = Vec::with_capacity(pieces.len());
+    let mut misses: Vec<usize> = Vec::new();
+    {
+        let cache = WATCHED_RES.read().unwrap_or_else(|e| e.into_inner());
+        for (idx, &(first, last)) in pieces.iter().enumerate() {
+            let pos = cache.partition_point(|r| r.last <= first);
+            if let Some(&r) = cache.get(pos)
+                && r.first <= first
+                && last <= r.last
+            {
+                out.push((first, last, Some(r)));
+            } else {
+                out.push((first, last, None));
+                misses.push(idx);
+            }
+        }
+    }
+    if misses.is_empty() {
+        return out;
+    }
+    let mut discovered: Vec<WatchedRes> = Vec::new();
+    for idx in misses {
+        let (first, last, _) = out[idx];
+        if let Some(&r) = discovered.iter().find(|r| r.first <= first && last <= r.last) {
+            out[idx].2 = Some(r);
+            continue;
+        }
+        if let Some(r) = query_watched_reservation(first, last) {
+            out[idx].2 = Some(r);
+            discovered.push(r);
+        }
+    }
+    if !discovered.is_empty() {
+        let mut cache = WATCHED_RES.write().unwrap_or_else(|e| e.into_inner());
+        for r in discovered {
+            cache.retain(|old| old.last <= r.first || old.first >= r.last);
+            let pos = cache.partition_point(|old| old.first < r.first);
+            cache.insert(pos, r);
+        }
+    }
+    out
+}
+
+/// 按保留区边界与冷间隙策略规划 `GetWriteWatch` 批次：
+/// - 绝不跨不同 `WatchedRes` 边界合并，`res == None` 的区间永不合并；
+/// - 同保留区内 `gap <= 8 MiB` 无条件合并；
+/// - `8 MiB < gap <= 128 MiB` 仅在内部 2 MiB 块均无近期写入（冷间隙）且总跨度 `<= AHEAD_MAX` 时合并。
+fn plan_watched_runs(
+    pieces: &[(usize, usize, Option<WatchedRes>)],
+    heat: &GapHeat,
+    cold_merge: bool,
+) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let (first, mut last, res) = pieces[i];
+        let mut k = i + 1;
+        if let Some(r) = res {
+            while k < pieces.len() {
+                let (pf, pl, pr) = pieces[k];
+                if pr != Some(r) {
+                    break;
+                }
+                let new_last = last.max(pl);
+                if new_last - first > AHEAD_MAX {
+                    break;
+                }
+                let can_merge = if pf <= last.saturating_add(AHEAD_GAP) {
+                    true
+                } else if cold_merge && pf <= last.saturating_add(COLD_MERGE_GAP) {
+                    // 仅检验严格位于间隙内部的 2 MiB 块，避免相邻区间自身的热写误阻断合并。
+                    let gap_lo = last.div_ceil(GAP_HEAT_PAGES);
+                    let gap_hi = pf / GAP_HEAT_PAGES;
+                    heat.gap_is_cold(gap_lo, gap_hi)
+                } else {
+                    false
+                };
+                if !can_merge {
+                    break;
+                }
+                last = new_last;
+                k += 1;
+            }
+        }
+        runs.push(i..k);
+        i = k;
+    }
+    runs
+}
+
+/// 过滤、排序并去除被更宽区间完全包含的子区间（返回按起点升序、终点严格递增的 64 KiB 页区间）。
+fn collect_dedup_pages(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut raw: Vec<(usize, usize)> = ranges
+        .iter()
+        // Not view memory known by its bits: the kernel would refuse the
+        // asking (and, asked together with others, theirs).
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if raw.len() < 2 {
+        return raw;
+    }
+    raw.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut dedup: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    let mut max_end = 0usize;
+    for (first, last) in raw {
+        if last > max_end {
+            dedup.push((first, last));
+            max_end = last;
+        }
+    }
+    dedup
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -860,48 +1142,37 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
-    if pieces.len() < 2 {
+    let dedup = collect_dedup_pages(ranges);
+    if dedup.len() < 2 {
         return;
     }
-    pieces.sort_unstable();
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
     if journal().kept {
         return;
     }
     let _all = (!held).then(Asking::hold_all);
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        runs.push(i..k);
-        i = k;
+    let resolved = resolve_watched_reservations(&dedup);
+    let runs: Vec<std::ops::Range<usize>> = {
+        let heat = GAP_HEAT.lock().unwrap_or_else(|e| e.into_inner());
+        plan_watched_runs(&resolved, &heat, true)
+            .into_iter()
+            .filter(|r| r.len() >= 2)
+            .collect()
+    };
+    if runs.is_empty() {
+        return;
     }
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
     for (a, w) in spread_each(runs.len(), |r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
-        ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
+        ask_run(&resolved[runs[r].clone()], &mut a, &mut w);
         (a, w)
     }) {
         asked.extend(a);
         written.extend(w);
     }
+    GAP_HEAT.lock().unwrap_or_else(|e| e.into_inner()).note_written(&written);
     note_hot(&written);
     if port_journal() {
         // Renderer port #7: the pages noted shared, under their parts; then
@@ -1130,37 +1401,73 @@ pub(crate) fn once() -> bool {
 }
 
 /// With [`once`]: asks about `ranges` (everything a submission's lists
-/// refresh) as [`ask_ahead`] does, and lets that asking stand until
-/// [`ask_once_end`].
+/// refresh) in a single reservation-aware pass, and lets that asking stand
+/// until [`ask_once_end`].
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
-    let mut spent = crate::timeline::span("asking: ahead");
+    let _spent = crate::timeline::span("asking: ahead");
     ask_once_end();
-    // Both parts under one hold of everything: a second hold waited for the
-    // other threads' askings again (0.5 ms a time, run fills-ab3), and no
-    // other asking comes between the two parts.
+    let dedup = collect_dedup_pages(ranges);
+    if dedup.is_empty() {
+        return;
+    }
+    // 整趟持有一把 `Asking::hold_all()`，避免合并区间与单区间分两趟反复抢 `JOURNAL` 写锁。
     let _all = Asking::hold_all();
-    ask_ahead_held(ranges, true);
-    spent.next("asking: the rest");
-    ask_rest(ranges, true);
-    spent.end();
+    let resolved = resolve_watched_reservations(&dedup);
+    let runs = {
+        let heat = GAP_HEAT.lock().unwrap_or_else(|e| e.into_inner());
+        plan_watched_runs(&resolved, &heat, true)
+    };
+    let (mut asked, mut written) = (Vec::with_capacity(runs.len()), Vec::new());
+    let (mut alone_asked, mut alone_empty) = (0u64, 0u64);
+    for (a, w, aa, ae) in spread_each(runs.len(), |r| {
+        let (mut a, mut w) = (Vec::new(), Vec::new());
+        let (mut aa, mut ae) = (0u64, 0u64);
+        ask_run_unified(&resolved[runs[r].clone()], &mut a, &mut w, &mut aa, &mut ae);
+        (a, w, aa, ae)
+    }) {
+        asked.extend(a);
+        written.extend(w);
+        alone_asked += aa;
+        alone_empty += ae;
+    }
+    if alone_asked > 0 {
+        crate::phase2_prof::inc_by(crate::phase2_prof::c::WATCH_ALONE_ASKED, alone_asked);
+    }
+    if alone_empty > 0 {
+        crate::phase2_prof::inc_by(crate::phase2_prof::c::WATCH_ALONE_EMPTY, alone_empty);
+    }
+    GAP_HEAT.lock().unwrap_or_else(|e| e.into_inner()).note_written(&written);
+    note_hot(&written);
+    if port_journal() {
+        let now = note_shared(&written);
+        let mut j = journal_mut();
+        j.ahead_asked = now;
+        j.kept = !asked.is_empty();
+        j.ahead.set(asked);
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.notes.note(page, parts, now);
+    }
+    j.kept = !asked.is_empty();
+    j.ahead.set(asked);
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
+#[cfg(test)]
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
     let mut ahead = {
         let mut j = journal_mut();
         j.ahead.take()
     };
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (run 76: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
     let mut candidates: Vec<(usize, usize)> = Vec::new();
     let mut held_ahead = Ahead::new();
@@ -1174,9 +1481,6 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             candidates.push((first, last));
         }
     }
-    // Sort by start ascending, end descending so wider ranges drop narrower
-    // contained sub-ranges in O(N log N) without merging across separate
-    // VirtualAlloc allocations.
     candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     let mut alone_ranges: Vec<(usize, usize)> = Vec::with_capacity(candidates.len());
     let mut max_end = 0usize;
@@ -1196,27 +1500,14 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
         found
     });
-    crate::phase2_prof::inc_by(crate::phase2_prof::c::WATCH_ALONE_ASKED, alone_ranges.len() as u64);
-    let mut alone_empty = 0u64;
     for (&(first, last), found) in alone_ranges.iter().zip(answers) {
         if let Some(pages) = found {
-            if pages.is_empty() {
-                alone_empty += 1;
-            }
             written.extend(pages);
             ahead.push((first, last));
         }
     }
-    if alone_empty > 0 {
-        crate::phase2_prof::inc_by(crate::phase2_prof::c::WATCH_ALONE_EMPTY, alone_empty);
-    }
     note_hot(&written);
-    // A number of its own, and the one this asking stands under: between
-    // the two parts another thread may have asked about a range of the
-    // second, copied it, and the title written it since. Under the first
-    // part's number that write was older than the copy, and never copied.
     if port_journal() {
-        // Renderer port #7: noted shared first (see `ask_ahead_held`).
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
@@ -1332,7 +1623,7 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`]. Adds what was
 /// asked to `asked` and the pages found written to `written`.
-fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+fn ask_run(pieces: &[(usize, usize, Option<WatchedRes>)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
     if pieces.len() < 2 {
         return;
     }
@@ -1343,9 +1634,54 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
         asked.push((first, last));
         return;
     }
+    invalidate_watched_res_pages(first, last);
     let (a, b) = pieces.split_at(pieces.len() / 2);
     ask_run(a, asked, written);
     ask_run(b, asked, written);
+}
+
+/// 统一执行单个批次（含单区间与合并区间）的 `GetWriteWatch`；
+/// 合并查询若意外失败则立即失效对应保留区缓存并二分回退至单区间，保证零漏问。
+fn ask_run_unified(
+    pieces: &[(usize, usize, Option<WatchedRes>)],
+    asked: &mut Vec<(usize, usize)>,
+    written: &mut Vec<(usize, u16)>,
+    alone_asked: &mut u64,
+    alone_empty: &mut u64,
+) {
+    if pieces.is_empty() {
+        return;
+    }
+    if pieces.len() == 1 {
+        let (first, last, _) = pieces[0];
+        *alone_asked += 1;
+        #[cfg(feature = "diagnostics")]
+        let asking = std::time::Instant::now();
+        let found = kernel_written(first, last);
+        #[cfg(feature = "diagnostics")]
+        alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
+        if let Some(pages) = found {
+            if pages.is_empty() {
+                *alone_empty += 1;
+            }
+            written.extend(pages);
+            asked.push((first, last));
+        } else {
+            invalidate_watched_res_pages(first, last);
+        }
+        return;
+    }
+    let first = pieces[0].0;
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    if let Some(pages) = kernel_written(first, last) {
+        written.extend(pages);
+        asked.push((first, last));
+        return;
+    }
+    invalidate_watched_res_pages(first, last);
+    let (a, b) = pieces.split_at(pieces.len() / 2);
+    ask_run_unified(a, asked, written, alone_asked, alone_empty);
+    ask_run_unified(b, asked, written, alone_asked, alone_empty);
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -1446,7 +1782,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     };
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
-        return Some(fresh());
+        let answer = fresh();
+        if guards_asked && light() && !published(first * PAGE, last * PAGE) {
+            // `guard()` 返回空集时若块已处于 clean/held 但尚未置位 `PUBLISHED`，在此补齐发布位，
+            // 避免后续帧因位图未置位反复跌回 `Asking::hold` 与 `guard()`。
+            publish_missing_range(first, last);
+        }
+        return Some(answer);
     }
     let answer = if port_journal() {
         // Renderer port #7: shared, the range's parts held for writing (the
@@ -1476,6 +1818,25 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// 计算 `[start, end)` 与 64 KiB 页 `page` 相交的 4 KiB 子页 16-bit 掩码。
+#[inline]
+fn page_parts_mask(page: usize, start: usize, end: usize) -> u16 {
+    let page_start = page * PAGE;
+    let a = start.max(page_start);
+    let b = end.min(page_start.saturating_add(PAGE));
+    if a >= b {
+        return 0;
+    }
+    let lo = (a - page_start) / KERNEL_PAGE;
+    let hi = (b - page_start).div_ceil(KERNEL_PAGE);
+    let count = hi - lo;
+    if count >= PARTS {
+        WHOLE
+    } else {
+        (((1u32 << count) - 1) << lo) as u16
+    }
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
@@ -1497,8 +1858,22 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    if ranged == 0 && !taken.iter().all(|&at| at != 0) {
+        return false;
+    }
+    let use_parts = parts_on();
+    j.notes.each_in_shard(first, last, |shard, page, write| {
+        let taken_at = taken[page - first].max(ranged);
+        if write <= taken_at {
+            return true;
+        }
+        if !use_parts {
+            return false;
+        }
+        // 同 64 KiB 页被邻近对象写脏时，按 4 KiB 子页掩码精准放行无关子页，消除零字节白扫。
+        let mask = page_parts_mask(page, start, end);
+        shard.parts_since(page, taken_at) & mask == 0
+    })
 }
 
 impl Tracked {
@@ -2178,6 +2553,40 @@ fn publish_iter(pages: impl IntoIterator<Item = usize>) {
 #[allow(dead_code)]
 fn publish(pages: &[usize]) {
     publish_iter(pages.iter().copied());
+}
+
+/// 按 64 块位图补齐 `[first, last)` 中已 `clean`/`held` 却尚未置位 `PUBLISHED` 的块，
+/// 跳过已发布与非 `clean`/`held` 块以避免大范围重复争抢单块 `Claims`。
+fn publish_missing_range(first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    let g = guards_shared();
+    let use_port = port_guard();
+    for word in first / 64..last.div_ceil(64) {
+        let mask = in_word(word * 64, first, last);
+        let ready = (g.clean.word(word) | g.held.word(word)) & !PUBLISHED.word(word) & !BESIDE.word(word) & mask;
+        if ready == 0 {
+            continue;
+        }
+        for bit in BitsOf(ready) {
+            let page = word * 64 + bit;
+            if use_port {
+                let _claim = Claims::wait_one(page);
+                if g.clean.contains(page) || g.held.contains(page) {
+                    PUBLISHED.set(page);
+                    if BESIDE.any(page, page + 1) {
+                        PUBLISHED.clear(page);
+                    }
+                }
+            } else if g.clean.contains(page) || g.held.contains(page) {
+                PUBLISHED.set(page);
+                if BESIDE.any(page, page + 1) {
+                    PUBLISHED.clear(page);
+                }
+            }
+        }
+    }
 }
 
 /// Whether placeholders are known for what they are (`VICTORY_KNOWN_HOLES=0`:
@@ -3934,6 +4343,7 @@ fn bump_remap_epoch() {
 }
 
 pub fn title_memory_remapped(at: usize, len: usize) {
+    invalidate_watched_res(at, len);
     bump_remap_epoch();
     crate::host::card_steps::invalidate_mapped_range(at, len);
     forget_holes(at, len);
@@ -3947,6 +4357,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    invalidate_watched_res(at, len);
     bump_remap_epoch();
     crate::host::card_steps::invalidate_mapped_range(at, len);
     forget_holes(at, len);
@@ -3975,6 +4386,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    invalidate_watched_res(at, len);
     bump_remap_epoch();
     crate::host::card_steps::invalidate_mapped_range(at, len);
     if len != 0 {
@@ -4278,6 +4690,163 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+
+    #[test]
+    fn page_parts_mask_and_nothing_new_filter_4k_subpages() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+        // 1. 掩码边界核验：整页、单子页、跨子页边界、末子页。
+        let p0 = 100usize;
+        let base = p0 * PAGE;
+        assert_eq!(page_parts_mask(p0, base, base + PAGE), WHOLE);
+        assert_eq!(page_parts_mask(p0, base, base + 1), 0b0001);
+        assert_eq!(page_parts_mask(p0, base + 4095, base + 4097), 0b0011);
+        assert_eq!(page_parts_mask(p0, base + 4096, base + 8192), 0b0010);
+        assert_eq!(page_parts_mask(p0, base + 15 * KERNEL_PAGE, base + PAGE), 0x8000);
+        assert_eq!(page_parts_mask(p0, base + KERNEL_PAGE, base + PAGE), 0xFFFE);
+
+        // 2. 真实写监视内存：同 64 KiB 页内不同 4 KiB 子页被邻近对象写脏时 `nothing_new` 仍为真。
+        // SAFETY: 独立申请并释放的写监视测试内存。
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert!(p != 0 && p.is_multiple_of(PAGE));
+        let (sub_a_start, sub_a_end) = (p + 256, p + 2048); // 子页 0
+        // 初始写入并建立基线。
+        // SAFETY: 已提交测试内存。
+        unsafe { (sub_a_start as *mut u8).write_volatile(1) };
+        let (baseline, _) = writes(p, p + 2 * PAGE, false).expect("watched");
+        let copied = [baseline, baseline];
+
+        // 仅改写同 64 KiB 页的子页 2（[8 KiB, 12 KiB)），与 sub_a 无交集。
+        // SAFETY: 已提交测试内存。
+        unsafe { ((p + 2 * KERNEL_PAGE + 64) as *mut u8).write_volatile(2) };
+        ask_once(&[(p, p + 2 * PAGE)]);
+        assert!(
+            nothing_new(sub_a_start, sub_a_end, p / PAGE, &copied, 0),
+            "同 64 KiB 页中其他 4 KiB 子页写入不应误判 sub_a 为脏"
+        );
+        // 与 sub_a 重叠的子页 0 改写后应立即判脏。
+        // SAFETY: 已提交测试内存。
+        unsafe { ((p + 512) as *mut u8).write_volatile(3) };
+        ask_once(&[(p, p + 2 * PAGE)]);
+        assert!(
+            !nothing_new(sub_a_start, sub_a_end, p / PAGE, &copied, 0),
+            "重叠 4 KiB 子页写入必须触发刷新"
+        );
+        // 全页写入（`wrote`）即使走子页掩码也必须判脏。
+        let (after_a, _) = writes(p, p + 2 * PAGE, false).expect("watched");
+        let copied2 = [after_a, after_a];
+        ask_once(&[(p, p + 2 * PAGE)]);
+        wrote(p + 3 * KERNEL_PAGE, 64);
+        assert!(
+            !nothing_new(sub_a_start, sub_a_end, p / PAGE, &copied2, 0),
+            "整页标记（WHOLE）必须触发刷新"
+        );
+        ask_once_end();
+        title_memory_freed(p, 0);
+        // SAFETY: 释放测试分配。
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn plan_watched_runs_never_merges_across_reservations_and_respects_cold_vs_hot_gaps() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+        // 1. 纯逻辑规划校验：零间隙相邻保留区绝不合并。
+        let res_a = WatchedRes { first: 1000, last: 4000 };
+        let res_b = WatchedRes { first: 4000, last: 8000 };
+        let mut heat = GapHeat::new();
+        let adjacent = [
+            (3990, 4000, Some(res_a)),
+            (4000, 4010, Some(res_b)),
+        ];
+        assert_eq!(plan_watched_runs(&adjacent, &heat, true), vec![0..1, 1..2]);
+
+        // 2. 同保留区：gap <= 8 MiB（128 页）必合并；8 MiB < gap <= 128 MiB 冷态合并、热态拆开；> 128 MiB 拆开。
+        let big = WatchedRes { first: 10_000, last: 20_000 };
+        let cold_pieces = [
+            (10_000, 10_010, Some(big)),
+            (10_100, 10_110, Some(big)), // gap = 90 <= 128（必合并）
+            (11_000, 11_010, Some(big)), // gap = 890 <= 2048（冷间隙 -> 合并）
+            (14_000, 14_010, Some(big)), // gap = 2990 > 2048（超上限 -> 拆开）
+            (14_020, 14_030, None),      // 无保留区归属 -> 永不合并
+        ];
+        assert_eq!(plan_watched_runs(&cold_pieces, &heat, true), vec![0..3, 3..4, 4..5]);
+
+        // 仅在端点自身所在 2 MiB 块写热不应误阻断中间冷间隙合并。
+        heat.note_written(&[(10_105, 1), (11_005, 1)]);
+        assert_eq!(plan_watched_runs(&cold_pieces[..3], &heat, true), vec![0..3]);
+
+        // 在间隙内部 2 MiB 块写入后（10_500 严格在 10_110..11_000 内），应拆开。
+        heat.note_written(&[(10_500, 1)]);
+        assert_eq!(plan_watched_runs(&cold_pieces[..3], &heat, true), vec![0..2, 2..3]);
+
+        // 超过 GAP_HEAT_TTL 轮冷却后重新允许合并。
+        for _ in 0..=GAP_HEAT_TTL {
+            heat.note_written(&[]);
+        }
+        assert_eq!(plan_watched_runs(&cold_pieces[..3], &heat, true), vec![0..3]);
+
+        // 3. 真实 Windows 双保留区 + 单保留区含未提交空洞的 `ask_once` 端到端校验。
+        // SAFETY: 独立测试分配并在末尾释放。
+        let r1 = unsafe {
+            VirtualAlloc(std::ptr::null(), 32 * PAGE, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        let r2 = unsafe {
+            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert!(r1 != 0 && r2 != 0);
+        // 仅提交 r1 的首 2 页与尾 2 页，中间 28 页保持未提交 MEM_RESERVE 空洞。
+        // SAFETY: 在 r1 保留区内按页提交。
+        let c1 = unsafe { VirtualAlloc(r1 as *const _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        let c2 = unsafe { VirtualAlloc((r1 + 30 * PAGE) as *const _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!c1.is_null() && !c2.is_null());
+
+        let _ = writes(r1, r1 + 2 * PAGE, false).expect("r1 head watched");
+        let _ = writes(r1 + 30 * PAGE, r1 + 32 * PAGE, false).expect("r1 tail watched");
+        let (b2, _) = writes(r2, r2 + 4 * PAGE, false).expect("r2 watched");
+        // SAFETY: 已提交内存。
+        unsafe {
+            ((r1 + 16) as *mut u8).write_volatile(0xA1);
+            ((r1 + 30 * PAGE + 16) as *mut u8).write_volatile(0xA2);
+            ((r2 + PAGE + 16) as *mut u8).write_volatile(0xB1);
+        }
+        ask_once(&[
+            (r1, r1 + 2 * PAGE),
+            (r1 + 30 * PAGE, r1 + 32 * PAGE),
+            (r2, r2 + 4 * PAGE),
+        ]);
+        // 三段均已被 `ask_once` 覆盖且脏页完整落盘。
+        let (a_head, w_head) = asked(r1, r1 + 2 * PAGE).expect("r1 head covered");
+        let (a_tail, w_tail) = asked(r1 + 30 * PAGE, r1 + 32 * PAGE).expect("r1 tail covered");
+        let (a_r2, w_r2) = asked(r2, r2 + 4 * PAGE).expect("r2 covered");
+        assert_eq!(a_head, a_tail);
+        assert_eq!(a_head, a_r2);
+        assert!(w_head.iter().any(|&(p, w)| p == r1 / PAGE && w == a_head));
+        assert!(w_tail.iter().any(|&(p, w)| p == r1 / PAGE + 30 && w == a_tail));
+        assert!(w_r2.iter().any(|&(p, w)| p == r2 / PAGE + 1 && w > b2));
+        ask_once_end();
+
+        // 释放并确认 `WATCHED_RES` 精准失效。
+        title_memory_freed(r1, 0);
+        title_memory_freed(r2, 0);
+        {
+            let cache = WATCHED_RES.read().unwrap_or_else(|e| e.into_inner());
+            assert!(cache.iter().all(|r| r.first != r1 / PAGE && r.first != r2 / PAGE));
+        }
+        // SAFETY: 释放测试分配。
+        unsafe {
+            VirtualFree(r1 as *mut _, 0, MEM_RELEASE);
+            VirtualFree(r2 as *mut _, 0, MEM_RELEASE);
+        }
     }
 }
 

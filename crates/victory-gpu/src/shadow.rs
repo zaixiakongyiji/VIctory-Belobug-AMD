@@ -24,6 +24,64 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// `Shadow::ranged` 缓存槽位数：槽 0 固定保留最宽非整页区间，槽 `1..16` 循环替换。
+const RANGED_SLOTS: usize = 16;
+
+/// 记录含非整页边界的最近刷新区间，供 `Shadow::nothing_new` 与 `Shadow::copy_stale` 复用；
+/// 整页对齐区间已完整写入 `Shadow::copied`，不占此缓存。
+struct RangedCache {
+    slots: [(usize, usize, u64); RANGED_SLOTS],
+    next: usize,
+}
+
+impl Default for RangedCache {
+    fn default() -> Self {
+        Self {
+            slots: [(0, 0, 0); RANGED_SLOTS],
+            next: 1,
+        }
+    }
+}
+
+impl RangedCache {
+    fn get(&self, from: usize, to: usize) -> u64 {
+        self.slots
+            .iter()
+            .filter(|r| r.2 != 0 && r.0 <= from && to <= r.1)
+            .map(|r| r.2)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn record(&mut self, from: usize, to: usize, now: u64) {
+        if from >= to || now == 0 {
+            return;
+        }
+        for slot in &mut self.slots {
+            if slot.2 != 0 && slot.0 == from && slot.1 == to {
+                slot.2 = slot.2.max(now);
+                return;
+            }
+        }
+        let len = to - from;
+        let widest = self.slots[0].1.saturating_sub(self.slots[0].0);
+        if self.slots[0].2 == 0 || len >= widest {
+            let displaced = self.slots[0];
+            self.slots[0] = (from, to, now);
+            // 旧最宽区间未被新区间包含时降级保留至循环槽，避免零星宽刷新挤丢另一处非整页热点。
+            if displaced.2 != 0 && !(from <= displaced.0 && displaced.1 <= to) {
+                let idx = self.next;
+                self.slots[idx] = displaced;
+                self.next = if idx + 1 >= RANGED_SLOTS { 1 } else { idx + 1 };
+            }
+            return;
+        }
+        let idx = self.next;
+        self.slots[idx] = (from, to, now);
+        self.next = if idx + 1 >= RANGED_SLOTS { 1 } else { idx + 1 };
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -43,11 +101,9 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// 最多 16 个含非整页边界的已拷贝区间（槽 0 固定最宽、其余循环替换），
+    /// 供 `Shadow::nothing_new` / `Shadow::copy_stale` 复用；仅在持有 `copied` 锁时加锁。
+    ranged: Mutex<RangedCache>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -4904,19 +4960,74 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
-        // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending_count.load(Ordering::Acquire) != 0
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
-        {
-            return false;
+        // 着色器正在写入的 `pending` 区间在 `Shadow::update` 中会被跳过：
+        // 先求补集空隙并释放 `pending` 锁（严守释放 `pending` 后再取 `copied` 的锁序），
+        // 全覆盖直接判干净，<= 4 段空隙逐段快筛，> 4 段回退常规更新。
+        const MAX_PENDING_GAPS: usize = 4;
+        let mut gaps = [(0usize, 0usize); MAX_PENDING_GAPS];
+        let gap_count = if self.pending_count.load(Ordering::Acquire) == 0 {
+            gaps[0] = (from, to);
+            1
+        } else {
+            let mut busy: Vec<(usize, usize)> = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect();
+            if busy.is_empty() {
+                gaps[0] = (from, to);
+                1
+            } else {
+                busy.sort_unstable();
+                let mut at = from;
+                let mut n = 0usize;
+                for (a, e) in busy {
+                    if a > at {
+                        if n == MAX_PENDING_GAPS {
+                            return false;
+                        }
+                        gaps[n] = (at, a);
+                        n += 1;
+                    }
+                    at = at.max(e);
+                    if at >= to {
+                        break;
+                    }
+                }
+                if at < to {
+                    if n == MAX_PENDING_GAPS {
+                        return false;
+                    }
+                    gaps[n] = (at, to);
+                    n += 1;
+                }
+                n
+            }
+        };
+        if gap_count == 0 {
+            return true;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let gap_ranged = {
+            let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = [0u64; MAX_PENDING_GAPS];
+            for i in 0..gap_count {
+                out[i] = ranged.get(gaps[i].0, gaps[i].1);
+            }
+            out
+        };
+        let base = start / PAGE;
+        let same = (0..gap_count)
+            .all(|i| crate::watch::nothing_new(gaps[i].0, gaps[i].1, base, &copied, gap_ranged[i]));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
-            add(C::Checked, (to - from) as u64);
-            add(C::Unchanged, (to - from) as u64);
+            let checked: usize = gaps[..gap_count].iter().map(|&(a, b)| b - a).sum();
+            add(C::Checked, checked as u64);
+            add(C::Unchanged, checked as u64);
         }
         same
     }
@@ -4924,8 +5035,7 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        self.ranged.lock().unwrap_or_else(|e| e.into_inner()).get(from, to)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -5071,13 +5181,9 @@ impl Shadow {
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
-        if crate::watch::light() {
-            // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+        if crate::watch::light() && (from % PAGE != 0 || to % PAGE != 0) {
+            // 仅对存在非整页边界的区间记入 `ranged`；整页区间已完整记录到 `copied`，不挤占槽位。
+            self.ranged.lock().unwrap_or_else(|e| e.into_inner()).record(from, to, now);
         }
         bytes
     }
@@ -8119,6 +8225,103 @@ mod sharded_buffer_tests {
         assert_eq!(pair.count_ones(), 2);
         let huge = touched_shard_mask(0, 70 * chunk);
         assert_eq!(huge, u64::MAX);
+    }
+
+    /// 验证 16 槽 `RangedCache` 保留最宽槽、整页刷新不挤占槽位，以及 `Shadow::nothing_new`
+    /// 对 `pending` 重叠区间做补集空隙快筛的正确性。
+    #[test]
+    fn ranged_cache_16_slots_whole_page_skip_and_pending_gap_nothing_new() {
+        use super::{Ordering, PAGE, RangedCache, Shadow};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+        // 1. 纯 `RangedCache`：16 个非整页子区间全部保留，同区间原地更新不重复占槽。
+        let mut cache = RangedCache::default();
+        cache.record(100, 100 + 20_000, 10); // 最宽 -> 槽 0
+        for i in 0..15 {
+            let a = 100_000 + i * 4096 + 64;
+            cache.record(a, a + 512, 20 + i as u64);
+        }
+        assert_eq!(cache.get(100, 100 + 20_000), 10);
+        for i in 0..15 {
+            let a = 100_000 + i * 4096 + 64;
+            assert_eq!(cache.get(a, a + 512), 20 + i as u64, "slot {i} evicted unexpectedly");
+        }
+        // 原地更新已有区间，不挤出其他槽。
+        cache.record(100_000 + 64, 100_000 + 64 + 512, 99);
+        assert_eq!(cache.get(100_000 + 64, 100_000 + 64 + 512), 99);
+        assert_eq!(cache.get(100_000 + 14 * 4096 + 64, 100_000 + 14 * 4096 + 64 + 512), 34);
+
+        // 2. 端到端 `Shadow::copy_stale` + `nothing_new`：整页刷新不挤占 `ranged`，且 `pending` 空隙精准快筛。
+        const TOTAL_PAGES: usize = 20;
+        // SAFETY: 测试独立分配并释放。
+        let region = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                TOTAL_PAGES * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(region != 0 && region.is_multiple_of(PAGE));
+        // Windows 写监视页首次缺页读会置位脏标志，先写入使物理页全部提交到位（同 `refresh_tests`）。
+        // SAFETY: 测试独立分配的已提交内存。
+        unsafe { std::ptr::write_bytes(region as *mut u8, 1, TOTAL_PAGES * PAGE) };
+        let mut backing = vec![0u8; TOTAL_PAGES * PAGE];
+        let shadow = Shadow::unbacked(region as u64, backing.as_mut_ptr(), (TOTAL_PAGES * PAGE) as u64, false);
+
+        // 16 个非整页子区间全部刷新，随后再对整页区间做 20 次刷新，均不得挤丢任何子页槽位。
+        let mut subs = Vec::new();
+        for i in 0..16 {
+            let a = region + i * PAGE + 256;
+            subs.push((a, 1024usize));
+            assert_eq!(shadow.update(a, 1024), 1024);
+        }
+        for p in 16..TOTAL_PAGES {
+            assert_eq!(shadow.update(region + p * PAGE, PAGE), PAGE);
+        }
+        crate::watch::ask_once(&[(region, region + TOTAL_PAGES * PAGE)]);
+        for &(a, l) in &subs {
+            assert!(shadow.nothing_new(a, l), "整页刷新不得挤占非整页 ranged 槽位");
+        }
+        // `pending` 全覆盖 `[region + 16*PAGE, region + 18*PAGE)`：即使不锁 copied 也应直接判干净。
+        {
+            let mut p = shadow.pending.lock().unwrap();
+            p.push((region + 16 * PAGE, region + 18 * PAGE));
+            shadow.pending_count.store(p.len(), Ordering::Release);
+        }
+        assert!(shadow.nothing_new(region + 16 * PAGE, 2 * PAGE));
+        // `pending` 仅覆盖中间 `[region + 17*PAGE, region + 18*PAGE)`，两侧空隙均已干净 -> `nothing_new == true`。
+        {
+            let mut p = shadow.pending.lock().unwrap();
+            p.clear();
+            p.push((region + 17 * PAGE, region + 18 * PAGE));
+            shadow.pending_count.store(p.len(), Ordering::Release);
+        }
+        assert!(shadow.nothing_new(region + 16 * PAGE, 3 * PAGE));
+        // 写脏右侧空隙 `region + 18*PAGE` 后，空隙检测到脏页 -> `nothing_new == false`。
+        // SAFETY: 已提交测试内存。
+        unsafe { ((region + 18 * PAGE + 16) as *mut u8).write_volatile(0x5A) };
+        crate::watch::ask_once(&[(region, region + TOTAL_PAGES * PAGE)]);
+        assert!(!shadow.nothing_new(region + 16 * PAGE, 3 * PAGE));
+        // 超过 4 个空隙（5 段空隙）保守回退返回 `false`。
+        {
+            let mut p = shadow.pending.lock().unwrap();
+            p.clear();
+            for k in 0..4 {
+                let s = region + 16 * PAGE + (k * 2 + 1) * 4096;
+                p.push((s, s + 1024));
+            }
+            shadow.pending_count.store(p.len(), Ordering::Release);
+        }
+        assert!(!shadow.nothing_new(region + 16 * PAGE, PAGE));
+
+        crate::watch::ask_once_end();
+        crate::watch::title_memory_freed(region, 0);
+        // SAFETY: 释放测试分配。
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
     }
 }
 

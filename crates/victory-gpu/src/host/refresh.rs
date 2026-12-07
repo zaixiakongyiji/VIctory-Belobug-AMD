@@ -258,8 +258,9 @@ pub(super) struct ListFront {
     /// by shaders (empty if none) and whether it writes it: what [`join_keys`]
     /// takes.
     copies: Vec<ListFrontCopy>,
-    /// A copy the list refreshes, by address.
-    shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)>,
+    /// 该列表内全部非 `in_place` 副本的折叠刷新区间（含 `Step::GpuWrite` 之后的刷新），
+    /// 供 `Host::submit_with`（`SUB_WATCH_ONCE`）与 `stale_under_flights` 复用，免去提交线程重扫全量 `Step`。
+    pub(super) all_refreshes: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     /// The textures to bring up to date, in order.
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
@@ -267,19 +268,28 @@ pub(super) struct ListFront {
 /// A list's steps as [`front_spans`] takes them, folded per copy
 /// ([`ListFront`]).
 pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
-    let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
+    let mut all_refreshes: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
-    let mut refreshed: ByCopy<()> = ByCopy::default();
+    let mut at_all: ByCopy<usize> = ByCopy::default();
+    let mut last_all = usize::MAX;
     let touches = steps.iter().filter_map(|step| match step {
         Step::Refresh(shadow, from, len) => {
             if shadow.in_place() || *len == 0 {
                 return None;
             }
             let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if refreshed.insert(key, ()).is_none() {
-                shadows.push((key, shadow.clone()));
-            }
-            Some(Touch::Refresh(key, *from, *from + *len))
+            let to = *from + *len;
+            let idx = if all_refreshes.get(last_all).is_some_and(|e| e.0 == key) {
+                last_all
+            } else {
+                *at_all.entry(key).or_insert_with(|| {
+                    all_refreshes.push((key, shadow.clone(), Vec::new()));
+                    all_refreshes.len() - 1
+                })
+            };
+            last_all = idx;
+            insert_refresh_span(&mut all_refreshes[idx].2, *from, to);
+            Some(Touch::Refresh(key, *from, to))
         }
         Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
         Step::Texture(upload) if textures => {
@@ -289,7 +299,7 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
         _ => None,
     });
     let copies = fold_touches(touches);
-    ListFront { copies, shadows, textures: staged }
+    ListFront { copies, all_refreshes, textures: staged }
 }
 
 /// Touches of one list, per copy in the order of their first touch: the
@@ -371,7 +381,7 @@ fn join_fronts<F: std::borrow::Borrow<ListFront>>(
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
     for front in fronts {
-        for (key, shadow) in &front.borrow().shadows {
+        for (key, shadow, _) in &front.borrow().all_refreshes {
             shadows.entry(*key).or_insert_with(|| shadow.clone());
         }
     }
@@ -474,6 +484,34 @@ mod front_tests {
             let got = join_keys(folds.iter().map(|f| f.as_slice()), &parts);
             assert_eq!(got, want, "parts {parts:?}");
         }
+    }
+
+    /// 验证 `list_front::all_refreshes` 完整保留 `Step::GpuWrite` 前后的全部刷新区间，
+    /// 而 `copies` 仍仅包含首次着色器写之前的前置刷新。
+    #[test]
+    fn list_front_all_refreshes_includes_post_gpu_write_spans() {
+        let mut backing = vec![0u8; 4 * crate::watch::PAGE];
+        let base = 0x1000_0000usize;
+        let shadow = crate::shadow::Shadow::unbacked(base as u64, backing.as_mut_ptr(), backing.len() as u64, false);
+        let key = std::sync::Arc::as_ptr(&shadow) as usize;
+        let steps = [
+            super::Step::Refresh(shadow.clone(), base + 0x100, 0x200),
+            super::Step::GpuWrite(shadow.clone(), base + 0x100, 0x200),
+            super::Step::Refresh(shadow.clone(), base + 0x2000, 0x400),
+            // 超过 `REFRESH_GAP_BYTES`（256 KiB）的远端刷新应拆为独立子区间。
+            super::Step::Refresh(shadow.clone(), base + 0x10_0000, 0x100),
+        ];
+        let front = super::list_front(&steps, false);
+        assert_eq!(front.copies.len(), 1);
+        assert_eq!(front.copies[0].0, key);
+        assert_eq!(front.copies[0].1, vec![(base + 0x100, base + 0x300)]);
+        assert!(front.copies[0].2);
+        assert_eq!(front.all_refreshes.len(), 1);
+        assert_eq!(front.all_refreshes[0].0, key);
+        assert_eq!(
+            front.all_refreshes[0].2,
+            vec![(base + 0x100, base + 0x2400), (base + 0x10_0000, base + 0x10_0100)]
+        );
     }
 }
 

@@ -4200,7 +4200,26 @@ fn stale_under_flights(
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
     let scanning = std::time::Instant::now();
     for list in runs {
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        if closed_plan()
+            && let Some(front) = deferred.closed_front.as_ref()
+        {
+            for (key, shadow, spans) in &front.all_refreshes {
+                let place = places.entry(*key).or_insert_with(|| {
+                    shadow.writes_pending().then(|| {
+                        groups.push((shadow.clone(), Vec::new()));
+                        groups.len() - 1
+                    })
+                });
+                if let Some(i) = *place {
+                    for &(from, to) in spans {
+                        insert_refresh_span(&mut groups[i].1, from, to);
+                    }
+                }
+            }
+            continue;
+        }
+        for step in &deferred.copies {
             if let Step::Refresh(shadow, address, len) = step
                 && *len > 0
             {
@@ -7317,8 +7336,45 @@ impl Host {
                 let _p2_wonce = crate::phase2_prof::span(crate::phase2_prof::t::SUB_WATCH_ONCE);
                 let mut seen: ByCopy<(Option<usize>, Option<usize>)> = ByCopy::default();
                 let mut last: (usize, Option<usize>, Option<usize>) = (0, None, None);
+                let use_closed = closed_plan();
                 for list in runs {
-                    for step in &list.deferred().copies {
+                    let deferred = list.deferred();
+                    if use_closed
+                        && let Some(front) = deferred.closed_front.as_ref()
+                    {
+                        // 复用录制线程在 `HostList::close()` 中已折叠好的 `all_refreshes`，免去提交线程重扫全量 `Step`。
+                        for (key, shadow, spans) in &front.all_refreshes {
+                            let (ask_i, stale_i) = if *key == last.0 {
+                                (last.1, last.2)
+                            } else {
+                                let entry = *seen.entry(*key).or_insert_with(|| {
+                                    let a = shadow.asked_ahead().then(|| {
+                                        ask_groups.push(Vec::new());
+                                        ask_groups.len() - 1
+                                    });
+                                    let s = (behind && shadow.writes_pending()).then(|| {
+                                        stale_groups.push((shadow.clone(), Vec::new()));
+                                        stale_groups.len() - 1
+                                    });
+                                    (a, s)
+                                });
+                                last = (*key, entry.0, entry.1);
+                                entry
+                            };
+                            if let Some(i) = ask_i {
+                                for &(from, to) in spans {
+                                    insert_refresh_span(&mut ask_groups[i], from, to);
+                                }
+                            }
+                            if let Some(i) = stale_i {
+                                for &(from, to) in spans {
+                                    insert_refresh_span(&mut stale_groups[i].1, from, to);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    for step in &deferred.copies {
                         if let Step::Refresh(shadow, address, len) = step
                             && *len > 0
                         {

@@ -1401,8 +1401,8 @@ pub(crate) static MADE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::
 pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// About host lists, for the memory line: lists made by the host since the
-/// start; preludes made (a list's second allocator and list, made when it
-/// first needs one, [`lazy_prelude`]); and, in diagnostics builds, the
+/// start; preludes made (an allocator and list, created on pool miss); and,
+/// in diagnostics builds, the
 /// bytes the process's private memory grew by while lists were being made
 /// (what a list costs: host objects with the driver's command memory; 631
 /// lists were alive in run 65, each with a prelude it may never use).
@@ -1919,9 +1919,10 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<ByCopy<TwinUse>>,
-    /// The list that runs those transitions just before this one, taken from
-    /// [`PRELUDES`] when needed at submission and returned at [`HostList::reset`].
-    prelude: Mutex<Option<Prelude>>,
+    /// 是否已记录纹理状态转换（无锁快判 `states` 非空）。
+    has_states: AtomicBool,
+    /// 是否已记录深度纹理孪生使用（无锁快判 `twins` 非空）。
+    has_twins: AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1974,48 +1975,21 @@ pub(crate) struct HostList {
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
 }
 
-/// A list's prelude: an allocator and a closed list.
+/// A list's prelude: an allocator and a closed list (used by card-work / relay fetch).
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
-struct IdlePrelude(Prelude);
-
-// SAFETY: D3D12 objects are free-threaded and untouched while idle in the pool.
-unsafe impl Send for IdlePrelude {}
-
-/// Pool of idle preludes returned on [`HostList::reset`] so command allocators
-/// are shared across lists instead of pinned permanently per list.
-static PRELUDES: Mutex<Vec<IdlePrelude>> = Mutex::new(Vec::new());
-
-/// `(max_idle, max_under_pressure)` preludes kept pooled.
-/// Open World submits ~225 lists/frame across 2–3 in-flight frames; keeping 256
-/// idle avoids per-frame `CreateCommandAllocator`/`CreateCommandList` thrashing.
-const PRELUDES_MOST: (usize, usize) = (512, 128);
-
-fn take_prelude() -> Option<Prelude> {
-    let idle = PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop();
-    idle.map(|IdlePrelude(p)| p).or_else(|| host().and_then(|h| h.make_prelude()))
-}
-
-fn give_prelude(prelude: Prelude) {
-    let mut idle = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-    if idle.len() < PRELUDES_MOST.0 {
-        idle.push(IdlePrelude(prelude));
+/// 按下限裁剪闲置 prelude 分配器与列表以释放 NON_LOCAL 命令内存（`0` 为全量排空）。
+fn trim_preludes_to(keep: usize) {
+    if keep == 0 {
+        prelude::trim_to(0, 0);
+    } else {
+        prelude::trim_to(keep, keep);
     }
 }
 
-/// Drops idle preludes past `keep` to free NON_LOCAL command memory.
-fn trim_preludes_to(keep: usize) {
-    let gone: Vec<IdlePrelude> = {
-        let mut idle = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        let keep = idle.len().min(keep);
-        idle.split_off(keep)
-    };
-    drop(gone);
-}
-
-/// Drops idle preludes past the tight budget to free NON_LOCAL command memory.
+/// 承压状态下按低水位裁剪 prelude 池以释放 NON_LOCAL 命令内存。
 pub(crate) fn trim_preludes() {
-    trim_preludes_to(PRELUDES_MOST.1);
+    prelude::trim_pressure();
 }
 
 /// Resources a landed host list kept alive for its commands; retired through
@@ -2025,17 +1999,6 @@ pub(crate) struct Held {
     _states: States,
     _twins: ByCopy<TwinUse>,
     _coming: Option<(usize, std::sync::Arc<aside::Coming>)>,
-}
-
-/// Whether a host list's prelude is made when the list first needs one. A
-/// prelude runs the texture transitions and twin copies a list needs before
-/// it; lists that name no texture never have one, and every host list was
-/// made with one all the same: twice the host objects per list, for the
-/// title's 630 lists and for every list made anew.
-/// `VICTORY_LAZY_PRELUDE=0`: made with the list, as before.
-fn lazy_prelude() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -3719,6 +3682,8 @@ struct Sent {
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
+    /// 本次提交按提交共享分配器录制的 prelude 列表批（GPU 完成后回池）。
+    preludes: Option<prelude::PreludeBatch>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
@@ -3738,6 +3703,8 @@ struct Flight {
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
+    /// 本次提交共享分配器录制的 prelude 批，随提交落地后归还至 prelude 池。
+    preludes: Option<prelude::PreludeBatch>,
     texture_back_ranges: Vec<(usize, usize)>,
 }
 
@@ -4947,6 +4914,7 @@ mod fetchguard;
 pub(crate) mod indirects;
 mod panel;
 mod place;
+mod prelude;
 pub(crate) mod rec;
 mod refresh;
 use refresh::{Batch, ListFront, ahead_of_writes, closed_plan, list_front, refresh_front, wide_fills, wide_textures};
@@ -5464,7 +5432,6 @@ impl Host {
             }
             Err(e) => return Err(e),
         };
-        let prelude = Mutex::new(if lazy_prelude() { None } else { self.make_prelude() });
         #[cfg(feature = "diagnostics")]
         let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
         let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
@@ -5495,7 +5462,8 @@ impl Host {
             scratch: Mutex::default(),
             states: Mutex::default(),
             twins: Mutex::default(),
-            prelude,
+            has_states: AtomicBool::new(false),
+            has_twins: AtomicBool::new(false),
             pipelines,
             #[cfg(feature = "diagnostics")]
             indirects,
@@ -6534,6 +6502,9 @@ impl Host {
                     if let Some(own) = flight.own {
                         own.landed();
                     }
+                    if let Some(preludes) = flight.preludes {
+                        prelude::give_batch(preludes);
+                    }
                     for detached in &mut flight.lists {
                         detached.release_tables();
                     }
@@ -6887,6 +6858,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
+                preludes: sent.preludes,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -6954,6 +6926,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
+                preludes: sent.preludes,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -7100,6 +7073,9 @@ impl Host {
                         read_backs_of(flight.order.iter().map(|&i| flight.lists[i].host()));
                         if let Some(card) = flight.card {
                             self.card_done(card);
+                        }
+                        if let Some(preludes) = flight.preludes {
+                            prelude::give_batch(preludes);
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
@@ -7434,6 +7410,8 @@ impl Host {
             }
         }
         stage.next("submit: the lists' steps");
+        let mut prelude_batch = prelude::PreludeBatch::default();
+        let mut prelude_scratch = prelude::take_scratch();
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = {
@@ -7443,7 +7421,7 @@ impl Host {
             firsts.push(lists.len());
             if let Some(prelude) = {
                 let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::SUB_PRELUDE);
-                list.prelude(&uploads)
+                list.prelude(self, &uploads, &mut prelude_batch, &mut prelude_scratch)
             } {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
@@ -7459,6 +7437,7 @@ impl Host {
             ));
             lists.push(list.list.cast().ok());
         }
+        drop(prelude_scratch);
         {
             let _p2_bf = crate::phase2_prof::span(crate::phase2_prof::t::SUB_BATCH_FLUSH);
             batch.fill();
@@ -7618,6 +7597,7 @@ impl Host {
                 card,
                 back,
                 own,
+                preludes: prelude_batch.into_option(),
                 texture_back_ranges,
                 writes,
             };
@@ -7642,6 +7622,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [(&lists[..], ())];
         submitting(2, runs.len());
+        let mut all_waited = true;
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -7660,11 +7641,16 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        if WaitForSingleObject(self.event, INFINITE).0 != 0 {
+                            all_waited = false;
+                        }
                         stood(started);
                         working(true);
                     }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                    Err(e) => {
+                        all_waited = false;
+                        tracing::warn!(error = %e, "host submission not waited for");
+                    }
                 }
             }
             // With timing on each group is one of `runs` (and the compare
@@ -7735,6 +7721,11 @@ impl Host {
                 self.removal_data(runs),
                 last_notes(runs)
             ));
+        }
+        if all_waited
+            && let Some(preludes) = prelude_batch.into_option()
+        {
+            prelude::give_batch(preludes);
         }
         submitting(3, runs.len());
         stage.next("submit: copying back");
@@ -8275,14 +8266,12 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
-        // Every submission of the list has run, its prelude's too.
-        if let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            give_prelude(prelude);
-        }
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_states.store(false, Ordering::Release);
+        self.has_twins.store(false, Ordering::Release);
         self.plane_clobbered.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -8323,12 +8312,15 @@ impl HostList {
     /// Extracts resources held by this list's commands so they can be retired
     /// through `bury_lag` while the list and its allocator reset immediately.
     pub(crate) fn take_held(&self) -> Held {
-        Held {
+        let held = Held {
             _deferred: std::mem::take(&mut *self.deferred()),
             _states: std::mem::take(&mut *self.states.lock().unwrap_or_else(|e| e.into_inner())),
             _twins: std::mem::take(&mut *self.twins.lock().unwrap_or_else(|e| e.into_inner())),
             _coming: self.coming.lock().unwrap_or_else(|e| e.into_inner()).take(),
-        }
+        };
+        self.has_states.store(false, Ordering::Release);
+        self.has_twins.store(false, Ordering::Release);
+        held
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -8388,6 +8380,7 @@ impl HostList {
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
+                self.has_states.store(true, Ordering::Release);
                 if wanted != 0 && (wanted & !READ_ONLY_STATES) == 0 {
                     self.changed_read_only();
                 } else {
@@ -8418,6 +8411,7 @@ impl HostList {
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
+                self.has_states.store(true, Ordering::Release);
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -8443,6 +8437,7 @@ impl HostList {
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
+                self.has_states.store(true, Ordering::Release);
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -8494,13 +8489,16 @@ impl HostList {
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
-            .or_insert_with(|| TwinUse {
-                depth: depth.clone(),
-                twin: twin.clone(),
-                needs: [false; 2],
-                behind: [None; 2],
-                writing: false,
-                late: false,
+            .or_insert_with(|| {
+                self.has_twins.store(true, Ordering::Release);
+                TwinUse {
+                    depth: depth.clone(),
+                    twin: twin.clone(),
+                    needs: [false; 2],
+                    behind: [None; 2],
+                    writing: false,
+                    late: false,
+                }
             });
         let was = (u.needs, u.behind, u.writing);
         let copy = match u.behind[side] {
@@ -8612,6 +8610,9 @@ impl HostList {
     fn twins_to_depth(&self) {
         #[cfg(feature = "diagnostics")]
         self.note_op(|| "ours depth-twins".into());
+        if !self.has_twins.load(Ordering::Acquire) {
+            return;
+        }
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let written: Vec<_> = twins
@@ -8672,6 +8673,9 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        if !self.has_twins.load(Ordering::Acquire) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
@@ -8687,43 +8691,46 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        host: &Host,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+        batch: &mut prelude::PreludeBatch,
+        scratch: &mut prelude::PreludeScratch,
+    ) -> Option<ID3D12CommandList> {
         crate::phase2_prof::inc(crate::phase2_prof::c::PREL_CALLS);
-        const COPY_DEST: u32 = 0x400;
-        const COPY_SOURCE: u32 = 0x800;
-        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
-        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        if states.is_empty() && twins.is_empty() && uploads.is_empty() {
+        let has_states = self.has_states.load(Ordering::Acquire);
+        let has_twins = self.has_twins.load(Ordering::Acquire);
+        // 无状态转换、无深度孪生且无纹理上传时无锁直接早退，省去双互斥锁开销。
+        if !has_states && !has_twins && uploads.is_empty() {
             crate::phase2_prof::inc(crate::phase2_prof::c::PREL_EMPTY_RET);
             return None;
         }
-        // The copies (depth texture, twin, whether into the twin); the
-        // sides are then as this list leaves them.
-        let mut syncs = Vec::new();
-        for u in twins.values() {
-            let real = u.twin.behind.load(Ordering::Relaxed);
-            let mut behind = [real & 1 != 0, real & 2 != 0];
-            for side in [0, 1] {
-                if u.needs[side] && behind[side] {
-                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
-                    behind = [false; 2];
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        scratch.clear();
+        // 仅当本列表记录过深度孪生时才加锁扫描 `twins`。
+        if has_twins {
+            let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            for u in twins.values() {
+                let real = u.twin.behind.load(Ordering::Relaxed);
+                let mut behind = [real & 1 != 0, real & 2 != 0];
+                for side in [0, 1] {
+                    if u.needs[side] && behind[side] {
+                        scratch.syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
+                        behind = [false; 2];
+                    }
                 }
+                let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
+                let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
+                u.twin.behind.store(left, Ordering::Relaxed);
             }
-            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
-            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
-            u.twin.behind.store(left, Ordering::Relaxed);
         }
-        drop(twins);
-        // A copy runs with its textures in the copy states: each moves
-        // there from its real state, and from there to the state the list
-        // starts with (back to its real state if the list does not use it).
-        let mut aliasing = Vec::new();
-        let mut to_copy = Vec::new();
-        let mut barriers = Vec::new();
-        let mut copying: Option<std::collections::HashMap<usize, u32>> =
-            (!syncs.is_empty() || !uploads.is_empty()).then(std::collections::HashMap::new);
-        for (depth, twin, colour) in &syncs {
+        // `states` 守卫保留至本函数结束，确保 `scratch.barriers` 借用的纹理指针在录制期全程有效。
+        let states = has_states.then(|| self.states.lock().unwrap_or_else(|e| e.into_inner()));
+        let states_has = |key: usize| states.as_ref().is_some_and(|s| s.contains_key(&key));
+        for (depth, twin, colour) in &scratch.syncs {
             let (from, to) = if *colour {
                 (depth, &twin.colour)
             } else {
@@ -8732,17 +8739,15 @@ impl HostList {
             for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
                 let real = texture.state.load(Ordering::Relaxed);
-                if let Some(map) = copying.as_mut() {
-                    map.insert(key, state);
-                }
+                scratch.copying.insert(key, state);
                 if real != state {
-                    to_copy.push(transition(
+                    scratch.to_copy.push(transition(
                         &texture.texture,
                         host_state(real),
                         host_state(state),
                     ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
+                    if !states_has(key) {
+                        scratch.barriers.push(transition(
                             &texture.texture,
                             host_state(state),
                             host_state(real),
@@ -8757,7 +8762,7 @@ impl HostList {
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
             if crate::pool::on() && *first_upload {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
+                scratch.aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -8769,68 +8774,80 @@ impl HostList {
                     },
                 });
             }
-            let real = copying
-                .as_ref()
-                .and_then(|map| map.get(&key).copied())
+            let real = scratch
+                .copying
+                .get(&key)
+                .copied()
                 .unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
             if real != COPY_DEST {
-                to_copy.push(transition(
+                scratch.to_copy.push(transition(
                     &copy.texture,
                     host_state(real),
                     host_state(COPY_DEST),
                 ));
-                if let Some(map) = copying.as_mut() {
-                    map.insert(key, COPY_DEST);
-                }
-                if !states.contains_key(&key) {
-                    barriers.push(transition(
+                scratch.copying.insert(key, COPY_DEST);
+                if !states_has(key) {
+                    scratch.barriers.push(transition(
                         &copy.texture,
                         host_state(COPY_DEST),
                         host_state(real),
                     ));
                 }
-            } else if let Some(map) = copying.as_mut() {
-                map.insert(key, COPY_DEST);
+            } else {
+                scratch.copying.insert(key, COPY_DEST);
             }
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying
-                .as_ref()
-                .and_then(|map| map.get(key).copied())
-                .unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        // `HostTexture::state` 仅在 `Host::submitted` 串行锁下的此处更新；改用只读加载+有变才写，
+        // 消除只读 SRV 纹理上的无条件 `LOCK XCHG` 缓存行争用。
+        if let Some(states) = &states {
+            if scratch.copying.is_empty() {
+                for (first, last, copy) in states.values() {
+                    let real = copy.state.load(Ordering::Relaxed);
+                    if real != *last {
+                        copy.state.store(*last, Ordering::Relaxed);
+                    }
+                    if real != *first {
+                        scratch.barriers.push(transition(
+                            &copy.texture,
+                            host_state(real),
+                            host_state(*first),
+                        ));
+                    }
+                }
+            } else {
+                for (key, (first, last, copy)) in states.iter() {
+                    let real = copy.state.load(Ordering::Relaxed);
+                    if real != *last {
+                        copy.state.store(*last, Ordering::Relaxed);
+                    }
+                    let real = scratch.copying.get(key).copied().unwrap_or(real);
+                    if real != *first {
+                        scratch.barriers.push(transition(
+                            &copy.texture,
+                            host_state(real),
+                            host_state(*first),
+                        ));
+                    }
+                }
+            }
+        }
+        if scratch.barriers.is_empty() && scratch.syncs.is_empty() && uploads.is_empty() {
+            scratch.clear();
             crate::phase2_prof::inc(crate::phase2_prof::c::PREL_EMPTY_RET);
             return None;
         }
         crate::phase2_prof::inc(crate::phase2_prof::c::PREL_RECORDED);
-        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_none() {
-            let _p2_pm = crate::phase2_prof::span(crate::phase2_prof::t::PREL_MAKE);
-            *held = take_prelude();
-        }
-        let record_into = |(allocator, list): &Prelude| -> windows::core::Result<()> {
-            // SAFETY: the prelude is not executing (every submission is waited
-            // for); the textures are live.
+        let recorded = batch.record_one(host, |list| {
+            // SAFETY: 共享分配器与打开的列表归本次提交独占；所有纹理指针均由 `states`/`syncs`/`uploads` 保活。
             unsafe {
-                {
-                    let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::PREL_RESET);
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+                crate::phase2_prof::gpu_stamp_frame_begin(&host.device, &host.queue, list);
+                if !scratch.aliasing.is_empty() {
+                    list.ResourceBarrier(&scratch.aliasing);
                 }
-                if let Some(h) = host() {
-                    crate::phase2_prof::gpu_stamp_frame_begin(&h.device, &h.queue, list);
+                if !scratch.to_copy.is_empty() {
+                    list.ResourceBarrier(&scratch.to_copy);
                 }
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
+                for (depth, twin, colour) in &scratch.syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 if !uploads.is_empty() {
@@ -8839,37 +8856,16 @@ impl HostList {
                         upload.record(self, list);
                     }
                 }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                if !scratch.barriers.is_empty() {
+                    list.ResourceBarrier(&scratch.barriers);
                 }
-                let _p2_pc = crate::phase2_prof::span(crate::phase2_prof::t::PREL_CLOSE);
-                list.Close()
             }
-        };
-        let mut recorded = match held.as_ref() {
-            Some(p) => record_into(p),
-            None => Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()),
-        };
-        if let Err(ref e) = recorded
-            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
-        {
-            crate::residency::allocation_error(e);
-            *held = None;
-            if let Some(h) = host() {
-                h.reclaim_for_oom();
-            }
-            *held = take_prelude();
-            if let Some(p) = held.as_ref() {
-                recorded = record_into(p);
-            }
+        });
+        scratch.clear();
+        match recorded {
+            Ok(cmd) => Some(cmd),
+            Err(e) => fail(format_args!("a host state prelude did not record ({e})")),
         }
-        let Some((_, list)) = held.as_ref() else {
-            fail(format_args!("no host list for a state prelude"));
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        list.cast().ok()
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -8935,8 +8931,7 @@ impl HostList {
                 return false;
             }
         }
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self.has_states.load(Ordering::Acquire) && !self.has_twins.load(Ordering::Acquire)
     }
 
     /// Notes an indirect execution, while device-removed data is kept

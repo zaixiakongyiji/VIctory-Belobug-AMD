@@ -1077,6 +1077,12 @@ extern "system" fn present(
         }
         let _ = host;
     }
+    #[cfg(windows)]
+    {
+        // 同步提交路径不经 `Job::Present`，在此补齐每帧 TLS 冲刷与周期遥测触发。
+        crate::phase2_prof::flush_tls();
+        behind::trace_present();
+    }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
     called.end();

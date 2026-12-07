@@ -1113,12 +1113,16 @@ pub(super) fn present(
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
-/// Optional diagnostic telemetry emitted every 5 s from `Job::Present`
-/// (`VICTORY_SUBMIT_TRACE=1`, default off). Works even when the display is
-/// asleep/occluded (`DXGI_STATUS_OCCLUDED`) without altering `Meter` counters.
-fn trace_present() {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_TRACE").is_some_and(|v| v == "1")) {
+/// 周期性遥测输出：每 5 秒在 Present 时按需输出 `SUBMIT_TRACE`（`VICTORY_SUBMIT_TRACE=1`）
+/// 与 `PHASE2_*` 深度剖析（`VICTORY_PHASE2_PROFILE=1`），两开关相互独立；
+/// 显示器休眠/遮挡（`DXGI_STATUS_OCCLUDED`）时仍可输出且不干扰 `Meter` 计数。
+pub(super) fn trace_present() {
+    static SUBMIT_TRACE: OnceLock<bool> = OnceLock::new();
+    let submit_trace = *SUBMIT_TRACE.get_or_init(|| {
+        std::env::var_os("VICTORY_SUBMIT_TRACE").is_some_and(|v| v == "1")
+    });
+    let phase2 = crate::phase2_prof::on();
+    if !submit_trace && !phase2 {
         return;
     }
     struct Prev {
@@ -1144,72 +1148,106 @@ fn trace_present() {
     let cur_card = || std::array::from_fn(|i| crate::port_cbv::TRACE_CARD_STEPS[i].load(Relaxed));
     let cur_upq = || std::array::from_fn(|i| crate::port_cbv::TRACE_UPQ[i].load(Relaxed));
     let cur_us = || std::array::from_fn(|i| crate::port_cbv::TRACE_US[i].load(Relaxed));
-    let prev = guard.get_or_insert_with(|| Prev {
-        at: now,
-        frames: 0,
-        busy: STATS[BUSY].load(Relaxed),
-        runs: STATS[RUNS].load(Relaxed),
-        joined: STATS[JOINED].load(Relaxed),
-        drawn: crate::draw::drawn(),
-        prep: cur_prep(),
-        card: cur_card(),
-        upq: cur_upq(),
-        cbv: crate::port_cbv::trace_snapshot(),
-        us: cur_us(),
-        heap_us: crate::draw::HEAP_BUFFER_MICROS.load(Relaxed),
+    let mut need_prime = false;
+    let prev = guard.get_or_insert_with(|| {
+        need_prime = phase2;
+        if submit_trace {
+            Prev {
+                at: now,
+                frames: 0,
+                busy: STATS[BUSY].load(Relaxed),
+                runs: STATS[RUNS].load(Relaxed),
+                joined: STATS[JOINED].load(Relaxed),
+                drawn: crate::draw::drawn(),
+                prep: cur_prep(),
+                card: cur_card(),
+                upq: cur_upq(),
+                cbv: crate::port_cbv::trace_snapshot(),
+                us: cur_us(),
+                heap_us: crate::draw::HEAP_BUFFER_MICROS.load(Relaxed),
+            }
+        } else {
+            Prev {
+                at: now,
+                frames: 0,
+                busy: 0,
+                runs: 0,
+                joined: 0,
+                drawn: 0,
+                prep: [0; 4],
+                card: [0; 4],
+                upq: [0; 4],
+                cbv: [0; 7],
+                us: [0; 4],
+                heap_us: 0,
+            }
+        }
     });
     prev.frames += 1;
     let elapsed = now.duration_since(prev.at);
     if elapsed < Duration::from_secs(5) {
+        drop(guard);
+        if need_prime {
+            // 首次 Present 立即锁定时序基线，确保首个 5 秒窗口即可输出 PHASE2 统计。
+            crate::phase2_prof::emit_breakdown(0);
+        }
         return;
     }
-    let f = f64::from(prev.frames).max(1.0);
-    let secs = elapsed.as_secs_f64();
-    let fps = f / secs;
-    let ms = secs * 1000.0 / f;
-    let busy = STATS[BUSY].load(Relaxed);
-    let runs = STATS[RUNS].load(Relaxed);
-    let joined = STATS[JOINED].load(Relaxed);
-    let drawn = crate::draw::drawn();
-    let prep = cur_prep();
-    let card = cur_card();
-    let upq = cur_upq();
-    let cbv = crate::port_cbv::trace_snapshot();
-    let us = cur_us();
-    let heap_us = crate::draw::HEAP_BUFFER_MICROS.load(Relaxed);
-    let d_busy = busy.saturating_sub(prev.busy) as f64 / 1000.0 / f;
-    let d_runs = runs.saturating_sub(prev.runs) as f64 / f;
-    let d_joined = joined.saturating_sub(prev.joined) as f64 / f;
-    let d_drawn = drawn.saturating_sub(prev.drawn) as f64 / f;
-    let copy_ms = prep[0].saturating_sub(prev.prep[0]) as f64 / 1000.0 / f;
-    let copy_mb = prep[1].saturating_sub(prev.prep[1]) as f64 / 1e6 / f;
-    let tex_ms = prep[2].saturating_sub(prev.prep[2]) as f64 / 1000.0 / f;
-    let tex_mb = prep[3].saturating_sub(prev.prep[3]) as f64 / 1e6 / f;
-    let card_fills = card[0].saturating_sub(prev.card[0]) as f64 / f;
-    let card_copies = card[1].saturating_sub(prev.card[1]) as f64 / f;
-    let card_kb = card[2].saturating_sub(prev.card[2]) as f64 / 1024.0 / f;
-    let card_ref = card[3].saturating_sub(prev.card[3]) as f64 / f;
-    let upq_subs = upq[0].saturating_sub(prev.upq[0]) as f64 / f;
-    let upq_mb = upq[1].saturating_sub(prev.upq[1]) as f64 / 1_048_576.0 / f;
-    let cbv_place = cbv[0].saturating_sub(prev.cbv[0]) as f64 / f;
-    let cbv_shadow = cbv[5].saturating_sub(prev.cbv[5]) as f64 / f;
-    let cbv_shadow_kb = cbv[6].saturating_sub(prev.cbv[6]) as f64 / 1024.0 / f;
-    let cbv_copy = cbv[2].saturating_sub(prev.cbv[2]) as f64 / f;
-    let cbv_align = cbv[3].saturating_sub(prev.cbv[3]) as f64 / f;
-    let card_ms = us[0].saturating_sub(prev.us[0]) as f64 / 1000.0 / f;
-    let upq_ms = us[1].saturating_sub(prev.us[1]) as f64 / 1000.0 / f;
-    let run_ms = us[2].saturating_sub(prev.us[2]) as f64 / 1000.0 / f;
-    let pres_ms = us[3].saturating_sub(prev.us[3]) as f64 / 1000.0 / f;
-    let d_heap_ms = heap_us.saturating_sub(prev.heap_us) as f64 / 1000.0 / f;
-    tracing::info!(
-        "SUBMIT_TRACE: {fps:.2} fps ({ms:.1} ms/f) | busy={d_busy:.1}ms(run={run_ms:.1} pres={pres_ms:.1} card={card_ms:.1} upq={upq_ms:.1}) \
-         runs={d_runs:.1} joined={d_joined:.1} draws={d_drawn:.0} | \
-         copies={copy_ms:.1}ms/{copy_mb:.1}MB tex={tex_ms:.1}ms/{tex_mb:.1}MB heap_buf={d_heap_ms:.1}ms | \
-         card_steps={card_fills:.0}f/{card_copies:.1}c/{card_kb:.0}KB/ref={card_ref:.2} | upq={upq_subs:.1}s/{upq_mb:.1}MB | \
-         port_cbv=place:{cbv_place:.0} shadow:{cbv_shadow:.0}({cbv_shadow_kb:.0}KB) copy:{cbv_copy:.0} unalign:{cbv_align:.0}"
-    );
-    crate::phase2_prof::emit_breakdown(total_presented);
-    *prev = Prev { at: now, frames: 0, busy, runs, joined, drawn, prep, card, upq, cbv, us, heap_us };
+    if submit_trace {
+        let f = f64::from(prev.frames).max(1.0);
+        let secs = elapsed.as_secs_f64();
+        let fps = f / secs;
+        let ms = secs * 1000.0 / f;
+        let busy = STATS[BUSY].load(Relaxed);
+        let runs = STATS[RUNS].load(Relaxed);
+        let joined = STATS[JOINED].load(Relaxed);
+        let drawn = crate::draw::drawn();
+        let prep = cur_prep();
+        let card = cur_card();
+        let upq = cur_upq();
+        let cbv = crate::port_cbv::trace_snapshot();
+        let us = cur_us();
+        let heap_us = crate::draw::HEAP_BUFFER_MICROS.load(Relaxed);
+        let d_busy = busy.saturating_sub(prev.busy) as f64 / 1000.0 / f;
+        let d_runs = runs.saturating_sub(prev.runs) as f64 / f;
+        let d_joined = joined.saturating_sub(prev.joined) as f64 / f;
+        let d_drawn = drawn.saturating_sub(prev.drawn) as f64 / f;
+        let copy_ms = prep[0].saturating_sub(prev.prep[0]) as f64 / 1000.0 / f;
+        let copy_mb = prep[1].saturating_sub(prev.prep[1]) as f64 / 1e6 / f;
+        let tex_ms = prep[2].saturating_sub(prev.prep[2]) as f64 / 1000.0 / f;
+        let tex_mb = prep[3].saturating_sub(prev.prep[3]) as f64 / 1e6 / f;
+        let card_fills = card[0].saturating_sub(prev.card[0]) as f64 / f;
+        let card_copies = card[1].saturating_sub(prev.card[1]) as f64 / f;
+        let card_kb = card[2].saturating_sub(prev.card[2]) as f64 / 1024.0 / f;
+        let card_ref = card[3].saturating_sub(prev.card[3]) as f64 / f;
+        let upq_subs = upq[0].saturating_sub(prev.upq[0]) as f64 / f;
+        let upq_mb = upq[1].saturating_sub(prev.upq[1]) as f64 / 1_048_576.0 / f;
+        let cbv_place = cbv[0].saturating_sub(prev.cbv[0]) as f64 / f;
+        let cbv_shadow = cbv[5].saturating_sub(prev.cbv[5]) as f64 / f;
+        let cbv_shadow_kb = cbv[6].saturating_sub(prev.cbv[6]) as f64 / 1024.0 / f;
+        let cbv_copy = cbv[2].saturating_sub(prev.cbv[2]) as f64 / f;
+        let cbv_align = cbv[3].saturating_sub(prev.cbv[3]) as f64 / f;
+        let card_ms = us[0].saturating_sub(prev.us[0]) as f64 / 1000.0 / f;
+        let upq_ms = us[1].saturating_sub(prev.us[1]) as f64 / 1000.0 / f;
+        let run_ms = us[2].saturating_sub(prev.us[2]) as f64 / 1000.0 / f;
+        let pres_ms = us[3].saturating_sub(prev.us[3]) as f64 / 1000.0 / f;
+        let d_heap_ms = heap_us.saturating_sub(prev.heap_us) as f64 / 1000.0 / f;
+        tracing::info!(
+            "SUBMIT_TRACE: {fps:.2} fps ({ms:.1} ms/f) | busy={d_busy:.1}ms(run={run_ms:.1} pres={pres_ms:.1} card={card_ms:.1} upq={upq_ms:.1}) \
+             runs={d_runs:.1} joined={d_joined:.1} draws={d_drawn:.0} | \
+             copies={copy_ms:.1}ms/{copy_mb:.1}MB tex={tex_ms:.1}ms/{tex_mb:.1}MB heap_buf={d_heap_ms:.1}ms | \
+             card_steps={card_fills:.0}f/{card_copies:.1}c/{card_kb:.0}KB/ref={card_ref:.2} | upq={upq_subs:.1}s/{upq_mb:.1}MB | \
+             port_cbv=place:{cbv_place:.0} shadow:{cbv_shadow:.0}({cbv_shadow_kb:.0}KB) copy:{cbv_copy:.0} unalign:{cbv_align:.0}"
+        );
+        *prev = Prev { at: now, frames: 0, busy, runs, joined, drawn, prep, card, upq, cbv, us, heap_us };
+    } else {
+        prev.at = now;
+        prev.frames = 0;
+    }
+    drop(guard);
+    if phase2 {
+        crate::phase2_prof::emit_breakdown(total_presented);
+    }
 }
 
 /// For the frame-rate line.

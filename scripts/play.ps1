@@ -1,9 +1,10 @@
-# Starts the title with the settings this fork is played with (README.md, "How to run it").
+﻿# Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe           without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing     the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Console        console profile: series-x (4K quality, default) or series-s (1080p, nearly 2x FPS on 8-core CPUs)
 # -Fsr4K          PC FidelityFX at 3840x2160 (quality, balanced or performance; series-x only): FSR 4.1.2 where offered, FSR 3.1 otherwise
+# -FsrPc          PC FidelityFX 超分（不改 4K 分辨率）：auto（检测到 DLL 即自动启用，默认）、1/on（强制启用）、0/off（显式关闭）
 # -FrameGen       FidelityFX frame generation (0=off, 1/3=FSR 3 analytical FG, 4=FSR 4 ML FG; enables Direct FG by default)
 # -ProxyFrameGen  use the legacy proxy swapchain FG path instead of Direct FG when -FrameGen is active
 # -Panel          enable the translucent blended on-screen stats panel (VICTORY_PANEL=1)
@@ -24,6 +25,7 @@ param(
     [switch]$RayTracing,
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [ValidateSet('auto', '1', '0', 'on', 'off')][string]$FsrPc = 'auto',
     [ValidateSet('0', '1', '3', '4')][string]$FrameGen,
     [switch]$ProxyFrameGen,
     [switch]$Panel,
@@ -98,6 +100,49 @@ if ($PSBoundParameters.ContainsKey('FrameGen')) {
     if ($fgMode -ne '0') {
         if (-not $settings.ContainsKey('VICTORY_FSR_4K')) { $settings.VICTORY_FSR_PC = '1' }
         $settings.VICTORY_FIDELITYFX_FRAMEGEN_DIRECT = if ($ProxyFrameGen) { '0' } else { '1' }
+    }
+}
+# 未启用 -Fsr4K 时，按 -FsrPc 策略决定是否启用 PC FidelityFX 超分（避免 1080p 无帧生成退回主机超分）。
+if (-not $settings.ContainsKey('VICTORY_FSR_4K')) {
+    $fsrPcMode = $FsrPc.ToLowerInvariant()
+    if ($fsrPcMode -eq '1' -or $fsrPcMode -eq 'on') {
+        $settings.VICTORY_FSR_PC = '1'
+    } elseif ($fsrPcMode -eq '0' -or $fsrPcMode -eq 'off') {
+        $settings.VICTORY_FSR_PC = '0'
+        if ($settings.ContainsKey('VICTORY_FIDELITYFX_FRAMEGEN') -and $settings.VICTORY_FIDELITYFX_FRAMEGEN -ne '0') {
+            Write-Host "Note: -FsrPc $FsrPc explicitly disabled VICTORY_FSR_PC while -FrameGen is active."
+        }
+    } elseif (-not $settings.ContainsKey('VICTORY_FSR_PC')) {
+        # auto 模式：与 victory-core/src/config.rs 保持同优先级解析 FidelityFX 目录并探测超分 DLL。
+        $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+        $ffxDir = $null
+        $fromLocalFallback = $false
+        if ($env:VICTORY_FIDELITYFX_DIR) {
+            $ffxDir = $env:VICTORY_FIDELITYFX_DIR
+        } else {
+            $cfgPath = if ($env:VICTORY_CONFIG) { $env:VICTORY_CONFIG } else { Join-Path $repoRoot 'victory.toml' }
+            if (Test-Path $cfgPath -PathType Leaf) {
+                foreach ($line in (Get-Content -Path $cfgPath -ErrorAction SilentlyContinue)) {
+                    if ($line -match '^\s*fidelityfx_dir\s*=\s*([''"])(.+?)\1') {
+                        $rawDir = $Matches[2]
+                        if ($Matches[1] -eq '"') { $rawDir = $rawDir -replace '\\\\', '\' }
+                        $ffxDir = if ([System.IO.Path]::IsPathRooted($rawDir)) { $rawDir } else { Join-Path $repoRoot $rawDir }
+                        break
+                    }
+                }
+            }
+            if (-not $ffxDir) {
+                $localFfx = Join-Path $repoRoot 'fidelityfx'
+                if (Test-Path (Join-Path $localFfx 'amd_fidelityfx_upscaler_dx12.dll') -PathType Leaf) {
+                    $ffxDir = $localFfx
+                    $fromLocalFallback = $true
+                }
+            }
+        }
+        if ($ffxDir -and (Test-Path (Join-Path $ffxDir 'amd_fidelityfx_upscaler_dx12.dll') -PathType Leaf)) {
+            $settings.VICTORY_FSR_PC = '1'
+            if ($fromLocalFallback) { $settings.VICTORY_FIDELITYFX_DIR = $ffxDir }
+        }
     }
 }
 if ($Panel) { $settings.VICTORY_PANEL = '1' }

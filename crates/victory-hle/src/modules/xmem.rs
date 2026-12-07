@@ -1500,6 +1500,133 @@ fn arrange(base: usize, pages: &[usize]) {
     }
 }
 
+/// Whether `physical.views` has any view overlapping `[base, base + len)`.
+fn has_view_in(physical: &Physical, base: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end = base.saturating_add(len);
+    if physical
+        .views
+        .range(..=base)
+        .next_back()
+        .is_some_and(|(&at, (size, _))| at + *size > base)
+    {
+        return true;
+    }
+    physical.views.range(base + 1..end).next().is_some()
+}
+
+/// Whether `at` (`PAGE`-aligned) is already mapped to `want`.
+fn shows_slice(physical: &Physical, at: usize, want: &Slice) -> bool {
+    let Some((&vbase, (vlen, have))) = physical.views.range(..=at).next_back() else {
+        return false;
+    };
+    if at >= vbase + *vlen || !(at - vbase).is_multiple_of(PAGE) {
+        return false;
+    }
+    let delta = (at - vbase) / PAGE;
+    Arc::ptr_eq(&have.section, &want.section) && have.index + delta == want.index
+}
+
+/// Whether `[base, base + pages * PAGE)` is already covered by a single view
+/// showing consecutive slices starting at `first` (preserving Port 1 contiguous views).
+fn shows_run_single_view(physical: &Physical, base: usize, pages: usize, first: &Slice) -> bool {
+    let len = pages * PAGE;
+    let Some((&vbase, (vlen, have))) = physical.views.range(..=base).next_back() else {
+        return false;
+    };
+    if base + len > vbase + *vlen || !(base - vbase).is_multiple_of(PAGE) {
+        return false;
+    }
+    let delta = (base - vbase) / PAGE;
+    Arc::ptr_eq(&have.section, &first.section) && have.index + delta == first.index
+}
+
+/// Whether a contiguous slice run `[base, base + run * PAGE)` already shows the
+/// requested slices (requiring a single view below 4 GiB for renderer Port 1).
+fn run_already_mapped(physical: &Physical, base: usize, run: usize, first: &Slice) -> bool {
+    if run == 1 {
+        return shows_slice(physical, base, first);
+    }
+    if shows_run_single_view(physical, base, run, first) {
+        return true;
+    }
+    if base < FOUR_GIB {
+        return false;
+    }
+    (0..run).all(|k| {
+        let want = Slice {
+            section: first.section.clone(),
+            index: first.index + k,
+        };
+        shows_slice(physical, base + k * PAGE, &want)
+    })
+}
+
+/// Applies a batch of single-page mapping ops within `[range_base, range_end)`:
+/// unmaps any existing multi-page view (`size > PAGE`) overlapping a changed op
+/// once (preventing O(n^2) view splitting), skips unchanged single-page views
+/// under `map_same_skip()`, and runs the remaining ops via `change()`.
+fn apply_single_page_ops(
+    physical: &mut Physical,
+    range_base: usize,
+    range_end: usize,
+    ops: Vec<Op>,
+) -> bool {
+    if ops.is_empty() {
+        return true;
+    }
+    let skip_same = map_same_skip();
+    let mut multi_hits: Vec<(usize, usize)> = Vec::new();
+    for op in &ops {
+        let unchanged = skip_same
+            && op
+                .slice
+                .as_ref()
+                .is_some_and(|want| shows_slice(physical, op.at, want));
+        if unchanged {
+            continue;
+        }
+        if let Some((&vbase, &(vlen, _))) = physical.views.range(..=op.at).next_back()
+            && op.at < vbase + vlen
+            && vlen > PAGE
+        {
+            let cut_start = vbase.max(range_base);
+            let cut_end = (vbase + vlen).min(range_end);
+            if cut_start < cut_end {
+                multi_hits.push((cut_start, cut_end));
+            }
+        }
+    }
+    if !multi_hits.is_empty() {
+        multi_hits.sort_unstable();
+        multi_hits.dedup();
+        for (a, b) in multi_hits {
+            unmap(physical, a, b - a);
+        }
+    }
+    let filtered: Vec<Op> = if skip_same {
+        let before = ops.len();
+        let kept: Vec<Op> = ops
+            .into_iter()
+            .filter(|op| {
+                !op.slice
+                    .as_ref()
+                    .is_some_and(|want| shows_slice(physical, op.at, want))
+            })
+            .collect();
+        MAP_SAME.fetch_add((before - kept.len()) as u64, Ordering::Relaxed);
+        kept
+    } else {
+        ops
+    };
+    if filtered.is_empty() {
+        return true;
+    }
+    change(physical, filtered)
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1507,7 +1634,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    if n == 0 {
+        return address;
+    }
     let base = address as usize;
+    lift_thread();
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1520,30 +1651,65 @@ pub extern "system" fn XMemMapPhysicalPages(
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
-    let mut physical = physical();
-    if let Some(costed) = &mut costed {
-        costed.waited = costed.started.elapsed().as_nanos() as u64;
-    }
-    // Until the pages are mapped again: `unmap` takes whole views away and
-    // maps what stays of them again, and a mapped view is a reservation
-    // until it is committed. A read of title memory in place must not fall
-    // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
+        let mut physical = physical();
+        if let Some(costed) = &mut costed {
+            costed.waited = costed.started.elapsed().as_nanos() as u64;
+        }
+        if !has_view_in(&physical, base, n * PAGE) {
+            return address;
+        }
+        let _changing = victory_gpu::title_memory_remapping();
+        unmap(&mut physical, base, n * PAGE);
         return address;
     };
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    let all_known = slices.iter().all(Option::is_some);
+    if !all_known || !base.is_multiple_of(PAGE) {
+        let mut physical = physical();
+        if let Some(costed) = &mut costed {
+            costed.waited = costed.started.elapsed().as_nanos() as u64;
+        }
+        // Until the pages are mapped again: `unmap` takes whole views away and
+        // maps what stays of them again, and a mapped view is a reservation
+        // until it is committed. A read of title memory in place must not fall
+        // into that gap (`victory_gpu::title_memory_remapping`).
+        let _changing = victory_gpu::title_memory_remapping();
+        unmap(&mut physical, base, n * PAGE);
+        let mut i = 0;
+        while i < n {
+            let Some(first) = slices[i].clone() else {
+                tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
+                return std::ptr::null_mut();
+            };
+            // One view per run of consecutive slices of one section.
+            let run = 1 + slices[i + 1..]
+                .iter()
+                .zip(1..)
+                .take_while(|&(slice, k)| {
+                    slice.as_ref().is_some_and(|s| {
+                        Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
+                    })
+                })
+                .count();
+            if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
+                return std::ptr::null_mut();
+            }
+            i += run;
+        }
+        return address;
+    }
+
+    // Group consecutive slices of one section into runs so contiguous stretches
+    // stay single multi-page views (preserving Port 1) while non-contiguous
+    // pages use parallel `change()` + `map_same_skip()`.
+    let mut runs: Vec<(usize, usize, Slice)> = Vec::new();
     let mut i = 0;
     while i < n {
-        let Some(first) = slices[i].clone() else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
-            return std::ptr::null_mut();
-        };
-        // One view per run of consecutive slices of one section.
+        let first = slices[i].clone().expect("checked all_known");
         let run = 1 + slices[i + 1..]
             .iter()
             .zip(1..)
@@ -1553,10 +1719,105 @@ pub extern "system" fn XMemMapPhysicalPages(
                 })
             })
             .count();
-        if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
+        runs.push((i, run, first));
+        i += run;
+    }
+
+    let skip_same = map_same_skip();
+    let all_single = runs.iter().all(|&(_, run, _)| run == 1);
+
+    // Pure non-contiguous page batch: release `PHYSICAL` and `MAPPING.write()`
+    // between `GROUP`-sized chunks (matching `scatter`) so large 4K texture
+    // mappings never monopolize the mapping lock.
+    if all_single && side_by_side() > 1 && n >= 3 {
+        let mut first_chunk = true;
+        for chunk in runs.chunks(GROUP) {
+            let mut physical = physical();
+            if first_chunk {
+                if let Some(costed) = &mut costed {
+                    costed.waited = costed.started.elapsed().as_nanos() as u64;
+                }
+                first_chunk = false;
+            }
+            if skip_same
+                && chunk
+                    .iter()
+                    .all(|(off, _, slice)| shows_slice(&physical, base + off * PAGE, slice))
+            {
+                MAP_SAME.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                continue;
+            }
+            let _changing = victory_gpu::title_memory_remapping();
+            let ops: Vec<Op> = chunk
+                .iter()
+                .map(|(off, _, slice)| Op::new(base + off * PAGE, Some(slice.clone())))
+                .collect();
+            let c_base = base + chunk[0].0 * PAGE;
+            let c_end = base + (chunk[chunk.len() - 1].0 + 1) * PAGE;
+            if !apply_single_page_ops(&mut physical, c_base, c_end, ops) {
+                return std::ptr::null_mut();
+            }
+        }
+        return address;
+    }
+
+    let mut physical = physical();
+    if let Some(costed) = &mut costed {
+        costed.waited = costed.started.elapsed().as_nanos() as u64;
+    }
+    if skip_same
+        && runs
+            .iter()
+            .all(|(off, run, first)| run_already_mapped(&physical, base + off * PAGE, *run, first))
+    {
+        MAP_SAME.fetch_add(n as u64, Ordering::Relaxed);
+        return address;
+    }
+
+    let _changing = victory_gpu::title_memory_remapping();
+    let mut pending_singles: Vec<Op> = Vec::new();
+    let flush_singles = |physical: &mut Physical, pending: &mut Vec<Op>| -> bool {
+        if pending.is_empty() {
+            return true;
+        }
+        let all = std::mem::take(pending);
+        let mut idx = 0;
+        while idx < all.len() {
+            let take = (all.len() - idx).min(GROUP);
+            let chunk: Vec<Op> = all[idx..idx + take]
+                .iter()
+                .map(|op| Op::new(op.at, op.slice.clone()))
+                .collect();
+            let c_base = chunk[0].at;
+            let c_end = chunk[chunk.len() - 1].at + PAGE;
+            if !apply_single_page_ops(physical, c_base, c_end, chunk) {
+                return false;
+            }
+            idx += take;
+        }
+        true
+    };
+
+    for (off, run, first) in runs {
+        let r_base = base + off * PAGE;
+        if run == 1 {
+            pending_singles.push(Op::new(r_base, Some(first)));
+            continue;
+        }
+        if !flush_singles(&mut physical, &mut pending_singles) {
             return std::ptr::null_mut();
         }
-        i += run;
+        if skip_same && run_already_mapped(&physical, r_base, run, &first) {
+            MAP_SAME.fetch_add(run as u64, Ordering::Relaxed);
+            continue;
+        }
+        unmap(&mut physical, r_base, run * PAGE);
+        if !map(&mut physical, r_base, run * PAGE, first) {
+            return std::ptr::null_mut();
+        }
+    }
+    if !flush_singles(&mut physical, &mut pending_singles) {
+        return std::ptr::null_mut();
     }
     address
 }
@@ -2056,6 +2317,12 @@ mod pool {
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
+    if len > PAGE {
+        // Clear any sub-range holes inside `[base, base + len)` that may be coalesced.
+        for at in (base..base + len).step_by(PAGE) {
+            physical.holes.remove(&at);
+        }
+    }
     if !show(base, len, &slice, own) {
         return false;
     }
@@ -2084,6 +2351,44 @@ fn split(base: usize, len: usize) {
     });
 }
 
+/// Coalesces adjacent placeholders spanning `[base, base + len)` into a single
+/// placeholder so `MapViewOfFile3` can map a multi-page view over previously
+/// split 64 KiB views.
+fn coalesce(base: usize, len: usize) {
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    let try_merge = || {
+        // SAFETY: operates only on unmapped placeholder ranges.
+        counted(Call::Split, || unsafe {
+            VirtualFree(
+                base as *mut c_void,
+                len,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            )
+        })
+    };
+    if try_merge() != 0 {
+        return;
+    }
+    let end = base + len;
+    // If either edge sits inside a larger placeholder, split that edge first.
+    for edge in [base, end - 1] {
+        // SAFETY: plain output buffer for VirtualQuery.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: querying our own address space.
+        if unsafe { VirtualQueryEx(GetCurrentProcess(), edge as *const c_void, &mut m, size_of_val(&m)) } == 0 {
+            continue;
+        }
+        let r_start = m.BaseAddress as usize;
+        let r_end = r_start + m.RegionSize;
+        if r_start < base && r_end > base {
+            split(r_start, base - r_start);
+        } else if r_start < end && r_end > end {
+            split(r_start, end - r_start);
+        }
+    }
+    let _ = try_merge();
+}
+
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
 /// long already.
 fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
@@ -2106,6 +2411,10 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
     let mut view = if own { map_view() } else { MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() } };
     if view.Value as usize != base {
         split(base, len);
+        view = map_view();
+    }
+    if view.Value as usize != base && len > PAGE {
+        coalesce(base, len);
         view = map_view();
     }
     if view.Value as usize != base {
@@ -2207,7 +2516,59 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .into_iter()
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
+    if hit.is_empty() {
+        return;
+    }
+    // Unmap interior whole single-page views in parallel via `pool::all` when
+    // multi-threaded mapping is active, leaving multi-page / boundary views to
+    // the single-syscall path below.
+    let parallel = side_by_side() > 1 && hit.len() >= 3;
+    let mut single_ops: Vec<Op> = Vec::new();
+    let mut rest: Vec<usize> = Vec::new();
     for at in hit {
+        if parallel
+            && at >= base
+            && let Some(&(size, _)) = physical.views.get(&at)
+            && size == PAGE
+            && at + size <= end
+        {
+            if let Some((size, slice)) = physical.views.remove(&at) {
+                shown_mut().forget(at, size, &slice);
+            }
+            victory_gpu::title_memory_unmapping(at, PAGE);
+            physical.holes.remove(&at);
+            single_ops.push(Op {
+                at,
+                slice: None,
+                had: true,
+                own: lean(),
+            });
+        } else {
+            rest.push(at);
+        }
+    }
+    if !single_ops.is_empty() {
+        let mut idx = 0;
+        while idx < single_ops.len() {
+            let take = (single_ops.len() - idx).min(GROUP);
+            let batch: Vec<Op> = single_ops[idx..idx + take]
+                .iter()
+                .map(|op| Op {
+                    at: op.at,
+                    slice: None,
+                    had: true,
+                    own: op.own,
+                })
+                .collect();
+            for (op, done) in pool::all(batch) {
+                if done {
+                    physical.holes.insert(op.at, PAGE);
+                }
+            }
+            idx += take;
+        }
+    }
+    for at in rest {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
@@ -3059,6 +3420,102 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn xmem_map_physical_pages_skips_unchanged_and_handles_multipage_partial_update() {
+        let pages = allocate(6);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null());
+
+        // 1) Map 4 contiguous pages as a single multi-page view and tag each page.
+        let initial = [pages[0], pages[1], pages[2], pages[3]];
+        assert_eq!(XMemMapPhysicalPages(base, 4, initial.as_ptr()), base);
+        for (i, byte) in [0x11u8, 0x22, 0x33, 0x44].into_iter().enumerate() {
+            // SAFETY: mapped 4-page view above.
+            unsafe { *(base as *mut u8).add(i * PAGE) = byte };
+        }
+
+        // 2) Re-mapping the exact same pages must hit map_same_skip without touching bytes.
+        let before_same = MAP_SAME.load(Ordering::Relaxed);
+        assert_eq!(XMemMapPhysicalPages(base, 4, initial.as_ptr()), base);
+        assert!(MAP_SAME.load(Ordering::Relaxed) >= before_same + 4);
+        for (i, want) in [0x11u8, 0x22, 0x33, 0x44].into_iter().enumerate() {
+            assert_eq!(unsafe { *(base as *const u8).add(i * PAGE) }, want);
+        }
+
+        // 3) Replace only page 1 inside the 4-page view with pages[4] (tagged 0x99);
+        //    pages 0, 2, 3 must remain valid with zero holes.
+        let tmp = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert_eq!(XMemMapPhysicalPages(tmp, 1, &pages[4]), tmp);
+        unsafe { *(tmp as *mut u8) = 0x99 };
+        assert_eq!(XMemMapPhysicalPages(tmp, 1, std::ptr::null()), tmp);
+
+        let updated = [pages[0], pages[4], pages[2], pages[3]];
+        assert_eq!(XMemMapPhysicalPages(base, 4, updated.as_ptr()), base);
+        for (i, want) in [0x11u8, 0x99, 0x33, 0x44].into_iter().enumerate() {
+            assert_eq!(unsafe { *(base as *const u8).add(i * PAGE) }, want);
+        }
+
+        // 3b) Re-map as a single 4-page view, then replace page 2 (leaving a skipped
+        //     multi-page prefix [0, 1] followed by single-page tail [4, 3]): prefix must stay mapped.
+        assert_eq!(XMemMapPhysicalPages(base, 4, initial.as_ptr()), base);
+        let tail_updated = [pages[0], pages[1], pages[4], pages[3]];
+        assert_eq!(XMemMapPhysicalPages(base, 4, tail_updated.as_ptr()), base);
+        for (i, want) in [0x11u8, 0x22, 0x99, 0x44].into_iter().enumerate() {
+            assert_eq!(unsafe { *(base as *const u8).add(i * PAGE) }, want);
+        }
+
+        // 4) Unmapping twice: second unmap hits fast no-view path cleanly.
+        assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
+        assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
+        assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn xmem_map_physical_pages_large_scattered_batch_and_parallel_unmap() {
+        const N: usize = GROUP + 20;
+        let pages = allocate(N);
+        // Reverse order forces all single-page non-contiguous runs (> GROUP).
+        let reversed: Vec<usize> = pages.iter().rev().copied().collect();
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            N * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null());
+
+        assert_eq!(XMemMapPhysicalPages(base, N, reversed.as_ptr()), base);
+        for i in 0..N {
+            // SAFETY: page i is mapped.
+            unsafe { *(base as *mut u8).add(i * PAGE) = (i & 0xff) as u8 };
+        }
+
+        // Re-mapping the exact same reversed batch must skip all N pages.
+        let before = MAP_SAME.load(Ordering::Relaxed);
+        assert_eq!(XMemMapPhysicalPages(base, N, reversed.as_ptr()), base);
+        assert!(MAP_SAME.load(Ordering::Relaxed) >= before + N as u64);
+        for i in 0..N {
+            assert_eq!(unsafe { *(base as *const u8).add(i * PAGE) }, (i & 0xff) as u8);
+        }
+
+        // Parallel unmap of all N single-page views.
+        assert_eq!(XMemMapPhysicalPages(base, N, std::ptr::null()), base);
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 }
 

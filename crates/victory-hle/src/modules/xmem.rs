@@ -1564,6 +1564,28 @@ fn run_already_mapped(physical: &Physical, base: usize, run: usize, first: &Slic
     })
 }
 
+/// 过滤掉无需变更的映射项：在 `map_same_skip()` 启用时跳过已映射到目标物理页的项，
+/// 同时跳过目标页本就未映射的解映射项，避免为全无操作批次获取 `MAPPING.write()`。
+fn filter_noop_ops(physical: &Physical, ops: &mut Vec<Op>) {
+    let skip_same = map_same_skip();
+    let mut skipped_same = 0u64;
+    ops.retain(|op| match &op.slice {
+        Some(want) if skip_same => {
+            if shows_slice(physical, op.at, want) {
+                skipped_same += 1;
+                false
+            } else {
+                true
+            }
+        }
+        Some(_) => true,
+        None => has_view_in(physical, op.at, PAGE),
+    });
+    if skipped_same > 0 {
+        MAP_SAME.fetch_add(skipped_same, Ordering::Relaxed);
+    }
+}
+
 /// Applies a batch of single-page mapping ops within `[range_base, range_end)`:
 /// unmaps any existing multi-page view (`size > PAGE`) overlapping a changed op
 /// once (preventing O(n^2) view splitting), skips unchanged single-page views
@@ -1727,9 +1749,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     let all_single = runs.iter().all(|&(_, run, _)| run == 1);
 
     // Pure non-contiguous page batch: release `PHYSICAL` and `MAPPING.write()`
-    // between `GROUP`-sized chunks (matching `scatter`) so large 4K texture
-    // mappings never monopolize the mapping lock.
-    if all_single && side_by_side() > 1 && n >= 3 {
+    // between `GROUP`-sized chunks (matching `scatter`) even on 1 map thread
+    // so large texture mappings never monopolize the mapping lock.
+    if all_single && n >= 3 {
         let mut first_chunk = true;
         for chunk in runs.chunks(GROUP) {
             let mut physical = physical();
@@ -1833,13 +1855,14 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
+    // 单线程下同样走 64 页批处理与同页跳过（由 `pool::all` 在调用线程内联执行，零额外线程）。
+    if n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
             .collect();
-        if wanted.iter().all(|w| w.0 % PAGE == 0) {
+        if wanted.iter().all(|w| w.0.is_multiple_of(PAGE)) {
             return scatter(&wanted).into();
         }
     }
@@ -1869,9 +1892,29 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    if len == 0 {
+        return true;
+    }
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
+    if from == 0 {
+        if !has_view_in(&physical, to, len) {
+            return true;
+        }
+    } else if map_same_skip()
+        && to.is_multiple_of(PAGE)
+        && from.is_multiple_of(PAGE)
+        && len.is_multiple_of(PAGE)
+        && (0..len).step_by(PAGE).all(|k| {
+            physical
+                .slice_at(from + k)
+                .is_some_and(|slice| shows_slice(&physical, to + k, &slice))
+        })
+    {
+        MAP_SAME.fetch_add((len / PAGE) as u64, Ordering::Relaxed);
+        return true;
+    }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, to, len);
@@ -1894,17 +1937,17 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
-    if side_by_side() <= 1 {
+    // By the page: the address, and the one whose page it is to show.
+    if ranges.iter().any(|&(_, _, len)| !(len as usize).is_multiple_of(PAGE)) {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
-    // By the page: the address, and the one whose page it is to show.
     let pages: Vec<(usize, Option<usize>)> = ranges
         .iter()
         .flat_map(|&(to, from, len)| {
             (0..len as usize).step_by(PAGE).map(move |k| (to as usize + k, (from != 0).then_some(from as usize + k)))
         })
         .collect();
-    if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
+    if pages.iter().any(|p| !p.0.is_multiple_of(PAGE) || p.1.is_some_and(|from| !from.is_multiple_of(PAGE))) {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
     let mut ok = true;
@@ -1925,6 +1968,10 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             touched.insert(to);
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
+        }
+        filter_noop_ops(&physical, &mut ops);
+        if ops.is_empty() {
+            continue;
         }
         let _changing = victory_gpu::title_memory_remapping();
         ok &= change(&mut physical, ops);
@@ -1963,6 +2010,10 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         }
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
+        }
+        filter_noop_ops(&physical, &mut ops);
+        if ops.is_empty() {
+            continue;
         }
         let _changing = victory_gpu::title_memory_remapping();
         ok &= change(&mut physical, ops);
@@ -2132,7 +2183,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         let before = ops.len();
         ops.retain(|op| {
             let Some(want) = &op.slice else { return true };
-            !matches!(physical.views.get(&op.at), Some((PAGE, have)) if Arc::ptr_eq(&have.section, &want.section) && have.index == want.index)
+            !shows_slice(physical, op.at, want)
         });
         MAP_SAME.fetch_add((before - ops.len()) as u64, Ordering::Relaxed);
         if ops.is_empty() {
@@ -2271,8 +2322,10 @@ mod pool {
 
     /// Runs `ops`; each with whether the host did it.
     pub(super) fn all(ops: Vec<Op>) -> Vec<(Op, bool)> {
-        // Waking the others takes longer than a few quick calls.
-        if ops.len() < 3 {
+        // Waking the others takes longer than a few quick calls; when
+        // `VICTORY_MAP_THREADS=1`, stay inline on the caller thread without
+        // spawning background `ABOVE_NORMAL` worker threads.
+        if ops.len() < 3 || side_by_side() <= 1 {
             return ops
                 .into_iter()
                 .map(|op| {
@@ -3100,10 +3153,10 @@ mod tests {
             }
         }
         // The same mappings asked for again: nothing to change, the pages
-        // are passed over (when mapped side by side) and still alias.
+        // are passed over (even on a single map thread) and still alias.
         let same_before = MAP_SAME.load(Ordering::Relaxed);
         assert!(map_aliases(&[(to, from, half)]));
-        if side_by_side() > 1 {
+        if map_same_skip() {
             assert!(MAP_SAME.load(Ordering::Relaxed) >= same_before + (N / 2) as u64);
         }
         for k in 0..N / 2 {
@@ -3445,7 +3498,9 @@ mod tests {
         // 2) Re-mapping the exact same pages must hit map_same_skip without touching bytes.
         let before_same = MAP_SAME.load(Ordering::Relaxed);
         assert_eq!(XMemMapPhysicalPages(base, 4, initial.as_ptr()), base);
-        assert!(MAP_SAME.load(Ordering::Relaxed) >= before_same + 4);
+        if map_same_skip() {
+            assert!(MAP_SAME.load(Ordering::Relaxed) >= before_same + 4);
+        }
         for (i, want) in [0x11u8, 0x22, 0x33, 0x44].into_iter().enumerate() {
             assert_eq!(unsafe { *(base as *const u8).add(i * PAGE) }, want);
         }
@@ -3508,13 +3563,85 @@ mod tests {
         // Re-mapping the exact same reversed batch must skip all N pages.
         let before = MAP_SAME.load(Ordering::Relaxed);
         assert_eq!(XMemMapPhysicalPages(base, N, reversed.as_ptr()), base);
-        assert!(MAP_SAME.load(Ordering::Relaxed) >= before + N as u64);
+        if map_same_skip() {
+            assert!(MAP_SAME.load(Ordering::Relaxed) >= before + N as u64);
+        }
         for i in 0..N {
             assert_eq!(unsafe { *(base as *const u8).add(i * PAGE) }, (i & 0xff) as u8);
         }
 
         // Parallel unmap of all N single-page views.
         assert_eq!(XMemMapPhysicalPages(base, N, std::ptr::null()), base);
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn scatter_and_map_aliases_skip_same_and_empty_unmaps() {
+        const N: usize = 80; // 跨越 GROUP=64 边界
+        let pages = allocate(N);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * N * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(a, 0);
+        let at = |k: usize| (a + k * PAGE) as *mut c_void;
+
+        // 1. 对尚未映射的区域做批量解映射（scatter 与 map_aliases / map_alias）应直接无操作成功。
+        let addrs: Vec<*mut c_void> = (0..N).map(at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), N, std::ptr::null()), 1);
+        assert!(map_alias(a as u64, 0, (N * PAGE) as u64));
+        assert!(map_aliases(&[(at(N) as u64, 0, (N * PAGE) as u64)]));
+
+        // 2. Scatter 首次映射并写入标记字节。
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), N, pages.as_ptr()), 1);
+        for i in 0..N {
+            // SAFETY: 第 i 页已映射可读写。
+            unsafe { *at(i).cast::<u8>() = (i as u8).wrapping_mul(3).wrapping_add(1) };
+        }
+
+        // 3. 重复同一组 Scatter 映射：无论 VICTORY_MAP_THREADS=1 还是 8 都应命中同页跳过。
+        let before = MAP_SAME.load(Ordering::Relaxed);
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), N, pages.as_ptr()), 1);
+        if map_same_skip() {
+            assert!(MAP_SAME.load(Ordering::Relaxed) >= before + N as u64);
+        }
+        for i in 0..N {
+            assert_eq!(
+                unsafe { *at(i).cast::<u8>() },
+                (i as u8).wrapping_mul(3).wrapping_add(1)
+            );
+        }
+
+        // 4. map_alias 单段映射与重复跳过。
+        let alias_len = (4 * PAGE) as u64;
+        assert!(map_alias(at(N) as u64, a as u64, alias_len));
+        let before = MAP_SAME.load(Ordering::Relaxed);
+        assert!(map_alias(at(N) as u64, a as u64, alias_len));
+        if map_same_skip() {
+            assert!(MAP_SAME.load(Ordering::Relaxed) >= before + 4);
+        }
+        for i in 0..4 {
+            assert_eq!(unsafe { *at(N + i).cast::<u8>() }, unsafe { *at(i).cast::<u8>() });
+        }
+
+        // 5. map_aliases 多段映射（跨 GROUP=64）与重复跳过。
+        let rest_len = ((N - 4) * PAGE) as u64;
+        assert!(map_aliases(&[(at(N + 4) as u64, at(4) as u64, rest_len)]));
+        let before = MAP_SAME.load(Ordering::Relaxed);
+        assert!(map_aliases(&[(at(N) as u64, a as u64, (N * PAGE) as u64)]));
+        if map_same_skip() {
+            assert!(MAP_SAME.load(Ordering::Relaxed) >= before + N as u64);
+        }
+        for i in 0..N {
+            assert_eq!(unsafe { *at(N + i).cast::<u8>() }, unsafe { *at(i).cast::<u8>() });
+        }
+
+        // 6. 清理并验证重复解映射仍然幂等。
+        assert!(map_aliases(&[(a as u64, 0, (2 * N * PAGE) as u64)]));
+        assert!(map_aliases(&[(a as u64, 0, (2 * N * PAGE) as u64)]));
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 }

@@ -5181,7 +5181,7 @@ impl Shadow {
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
-        if crate::watch::light() && (from % PAGE != 0 || to % PAGE != 0) {
+        if crate::watch::light() && (!from.is_multiple_of(PAGE) || !to.is_multiple_of(PAGE)) {
             // 仅对存在非整页边界的区间记入 `ranged`；整页区间已完整记录到 `copied`，不挤占槽位。
             self.ranged.lock().unwrap_or_else(|e| e.into_inner()).record(from, to, now);
         }
@@ -6292,10 +6292,9 @@ fn found(address: u64, len: u64, any: bool, end: u64) -> Option<Arc<Shadow>> {
                 && entry.any == any
                 && entry.buf_epoch == buf_epoch
                 && (!entry.is_loose || entry.loose_epoch == loose_epoch)
+                && let Some(shadow) = entry.shadow.upgrade()
             {
-                if let Some(shadow) = entry.shadow.upgrade() {
-                    return Some((shadow, entry.is_loose));
-                }
+                return Some((shadow, entry.is_loose));
             }
         }
         None

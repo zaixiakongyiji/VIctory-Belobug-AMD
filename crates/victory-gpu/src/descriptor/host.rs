@@ -3548,7 +3548,7 @@ impl HostHeap {
                 // 预解析一次 `placed_texture`，既供 `make_twinned` 直接使用（免二次解析），又捕获精确失效代数。
                 let placed = placed_texture(&view);
                 let resolved_view = placed.as_ref().unwrap_or(&view);
-                let (view_epoch, tex_target) = match resolved_view {
+                let (buf_epoch, tex_target) = match resolved_view {
                     View::Shader(res, desc)
                         if crate::resource::buffer_bytes(*res as crate::object::This).is_none() =>
                     {
@@ -3556,24 +3556,12 @@ impl HostHeap {
                             (Some(_), Some(d)) => crate::resource::first_mip(d),
                             _ => 0,
                         };
-                        (
-                            ListViewEpoch::Texture {
-                                resource: *res,
-                                epoch: crate::resource::tex_desc_epoch(*res),
-                            },
-                            Some((*res, first_mip, false)),
-                        )
+                        (ListViewEpoch::None, Some((*res, first_mip, false)))
                     }
                     View::Unordered(res, _, _)
                         if crate::resource::buffer_bytes(*res as crate::object::This).is_none() =>
                     {
-                        (
-                            ListViewEpoch::Texture {
-                                resource: *res,
-                                epoch: crate::resource::tex_desc_epoch(*res),
-                            },
-                            Some((*res, 0, true)),
-                        )
+                        (ListViewEpoch::None, Some((*res, 0, true)))
                     }
                     _ => {
                         let ep = if let Some((address, len)) = buffer_range(resolved_view)
@@ -3601,6 +3589,15 @@ impl HostHeap {
                 let twin = twinned(resolved_view);
                 let Some(kept) = make_twinned(resolved_view, h_main, Some(h_twin)) else {
                     return ListedOutcome::Fallback;
+                };
+                // 纹理分片代数在 `make_twinned` 之后采样，避免首次触发 `hosted()` 推进代数导致下一张表多重建一次。
+                let view_epoch = if let Some((resource, _, _)) = tex_target {
+                    ListViewEpoch::Texture {
+                        resource,
+                        epoch: crate::resource::tex_desc_epoch(resource),
+                    }
+                } else {
+                    buf_epoch
                 };
                 let resolved = if let Some((resource, first_mip, unordered)) = tex_target {
                     ResolvedTarget::Texture { resource, first_mip, unordered }
@@ -3643,23 +3640,24 @@ impl HostHeap {
             return ListedOutcome::Fallback;
         };
         // `shadow_mode == 2` 下若缓存的 direct CBV 区间后续收到 GPU 写入，回退 scratch 拷贝路径。
-        if made.listed.cbv_direct == 2 && crate::port_cbv::shadow_mode() == 2 {
-            if let ResolvedTarget::Buffer { shadow, address, len } = &made.resolved {
-                let Some(sh) = shadow.upgrade() else {
-                    return ListedOutcome::ConstantCopy {
-                        address: *address,
-                        size: *len as u32,
-                        shadow_absent: true,
-                    };
+        if made.listed.cbv_direct == 2
+            && crate::port_cbv::shadow_mode() == 2
+            && let ResolvedTarget::Buffer { shadow, address, len } = &made.resolved
+        {
+            let Some(sh) = shadow.upgrade() else {
+                return ListedOutcome::ConstantCopy {
+                    address: *address,
+                    size: *len as u32,
+                    shadow_absent: true,
                 };
-                if sh.is_gpu_written_in(*address, *len) {
-                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_LISTED_RECHECK);
-                    return ListedOutcome::ConstantCopy {
-                        address: *address,
-                        size: *len as u32,
-                        shadow_absent: true,
-                    };
-                }
+            };
+            if sh.is_gpu_written_in(*address, *len) {
+                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_LISTED_RECHECK);
+                return ListedOutcome::ConstantCopy {
+                    address: *address,
+                    size: *len as u32,
+                    shadow_absent: true,
+                };
             }
         }
         let src_main = views.slot_handle(made.at);

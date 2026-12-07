@@ -43,7 +43,7 @@ pub(super) fn bucket_size(requested: u64) -> Option<u64> {
 /// 将精确的 2 的幂分桶大小映射为桶索引 `0..BUCKETS`。
 #[inline]
 fn bucket_idx(alloc_size: u64) -> Option<usize> {
-    if alloc_size < MIN_BUCKET || alloc_size > MAX_BUCKET || !alloc_size.is_power_of_two() {
+    if !(MIN_BUCKET..=MAX_BUCKET).contains(&alloc_size) || !alloc_size.is_power_of_two() {
         return None;
     }
     let idx = (alloc_size.trailing_zeros() - MIN_BUCKET.trailing_zeros()) as usize;

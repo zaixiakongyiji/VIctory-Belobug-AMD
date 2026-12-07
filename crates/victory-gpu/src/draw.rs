@@ -5349,12 +5349,13 @@ impl State {
                 (heap_ptr, n, h.0, h.1)
             };
             let plan_ptr = std::ptr::from_ref(plan) as usize;
-            let reader = (plan_ptr, plan.direct.len(), TESTED_DEPTH.get().0);
+            let plan_slot = (plan_ptr, slot);
+            let reader = (plan_ptr, slot, plan.direct.len(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let _p2_fhit = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FRESH_HIT);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_HIT);
                 let first = known.first;
-                // 内容命中新标题表址时，同步标记新标题槽位为 tabled 并镜像其纹理槽。
+                // 内容命中新标题表址时，同步标记新标题槽位为 tabled 并按当前 `group`/`selected` 补齐纹理槽镜像。
                 if known.last_table != table {
                     if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
                         let frame = crate::frame::current();
@@ -5365,7 +5366,8 @@ impl State {
                                 host.slots_tabled(title + k, 1, frame);
                             }
                         }
-                        for &(k, used_tex) in &known.texture_slots {
+                        for &k in &known.texture_slots {
+                            let used_tex = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
                             host.texture_slot_tabled(title + k, used_tex);
                             if used_tex {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
@@ -5376,7 +5378,7 @@ impl State {
                 }
                 // 静态 SRV 与 UAV 分离快速路径：只要列表 `write_epoch` 未变，跳过全部静态 SRV，
                 // 仅重放预解析的 `uavs` 动作（及可选的 `selected` 动态索引槽）。
-                let fast_uav_ok = !group.has_uav || (known.uav_plan == plan_ptr && known.uavs.is_some());
+                let fast_uav_ok = !group.has_uav || (known.uav_plan == plan_slot && known.uavs.is_some());
                 let mut static_fast_done = false;
                 if ready_once()
                     && fast_uav_ok
@@ -5403,7 +5405,7 @@ impl State {
                     }
                     if uav_ok {
                         if depth {
-                            TESTED_DEPTH.set((reader.2, true));
+                            TESTED_DEPTH.set((reader.3, true));
                         }
                         static_fast_done = true;
                     }
@@ -5533,7 +5535,7 @@ impl State {
                         known.srv_ready.push((reader, static_depth));
                     }
                     if uavs_ok {
-                        known.uav_plan = plan_ptr;
+                        known.uav_plan = plan_slot;
                         known.uavs = Some(collected_uavs);
                     }
                 }
@@ -5557,7 +5559,7 @@ impl State {
                         texture_slots: Vec::new(),
                         srv_epoch: 0,
                         srv_ready: Vec::new(),
-                        uav_plan: 0,
+                        uav_plan: (0, 0),
                         uavs: None,
                     },
                 );
@@ -5588,7 +5590,7 @@ impl State {
             let mut static_depth_hit = false;
             let mut collected_uavs: Vec<UavAction> = Vec::new();
             let mut uavs_ok = true;
-            let mut collected_tex_slots: Vec<(u32, bool)> = Vec::new();
+            let mut collected_tex_slots: Vec<u32> = Vec::new();
             // 整表循环外仅借用一次线程局部 `LIST_VIEWS`，消除逐槽 `RefCell::borrow_mut` 与二次哈希查找。
             crate::descriptor::host::with_list_views(list_views, |mut views| {
                 // The whole range: a shader may index past the entries its
@@ -5715,10 +5717,12 @@ impl State {
                                         uavs_ok = false;
                                     }
                                 }
+                                if listed.texture {
+                                    collected_tex_slots.push(k);
+                                }
                                 if let Some(title) = title_first
                                     && listed.texture
                                 {
-                                    collected_tex_slots.push((k, kind.is_some()));
                                     let tabled_key = (heap_ptr, title + k, kind.is_some());
                                     let already_tabled = listed.tabled == Some(tabled_key)
                                         && (kind.is_none() || host.is_quick_made(title + k, words));
@@ -5845,10 +5849,13 @@ impl State {
                                     }
                                 }
                             }
+                            let is_tex = crate::descriptor::host::is_texture_view(&view);
+                            if is_tex {
+                                collected_tex_slots.push(k);
+                            }
                             if let Some(title) = title_first
-                                && crate::descriptor::host::is_texture_view(&view)
+                                && is_tex
                             {
-                                collected_tex_slots.push((k, kind.is_some()));
                                 host.texture_slot_tabled(title + k, kind.is_some());
                                 if kind.is_some() {
                                     host.mirror_after(list, title + k, table + u64::from(k) * 32);
@@ -5883,7 +5890,7 @@ impl State {
                 known.srv_ready.push((reader, static_depth_hit));
                 known.texture_slots = collected_tex_slots;
                 if uavs_ok {
-                    known.uav_plan = plan_ptr;
+                    known.uav_plan = plan_slot;
                     known.uavs = Some(collected_uavs);
                 }
             }
@@ -6710,14 +6717,14 @@ struct FreshTable {
     first: u32,
     /// 最近为之登记过 `slots_tabled` 的标题表地址（内容去重命中新表址时补记）。
     last_table: u64,
-    /// 表内纹理槽 `(slot_offset, used)`，供内容命中新表址时补记 `texture_slot_tabled` 与 `mirror_after`。
-    texture_slots: Vec<(u32, bool)>,
+    /// 表内全部纹理槽偏移 `k`，供内容去重命中新表址时按当前 `group`/`selected` 补记 `texture_slot_tabled` 与 `mirror_after`。
+    texture_slots: Vec<u32>,
     /// 所有静态 SRV 与缓冲 UAV `refresh` 已就绪时的列表 `write_epoch`。
     srv_epoch: u64,
-    /// 已在该 `srv_epoch` 下就绪的 `(plan_ptr, direct_len, tested_depth)` 及是否命中 tested depth。
-    srv_ready: Vec<((usize, usize, usize), bool)>,
-    /// `uavs` 对应的管线 `TablePlan` 指针，防止不同管线复用同表但 UAV 槽位集合不同。
-    uav_plan: usize,
+    /// 已在该 `srv_epoch` 下就绪的 `(plan_ptr, root_slot, direct_len, tested_depth)` 及是否命中 tested depth。
+    srv_ready: Vec<((usize, u8, usize, usize), bool)>,
+    /// `uavs` 对应的 `(TablePlan 指针, 根表槽位)`，防止同管线不同根槽复用同表时串槽。
+    uav_plan: (usize, u8),
     /// 静态 UAV 预解析动作；`Some` 时命中直接重放 UAV 而跳过静态 SRV。
     uavs: Option<Vec<UavAction>>,
 }

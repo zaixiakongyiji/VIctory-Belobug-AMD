@@ -467,14 +467,18 @@ pub(crate) fn shared_census() -> [u64; 3] {
     let shared = |s: &Shadow| s.place.is_none() && s.card.is_none() && !s.mapped;
     let side = |s: &Shadow| matches!(s.card.as_ref().map(|c| &c.cpu), Some(CardCpu::Gpu(_)));
     let mut n = [0u64; 3];
-    for s in BUFFERS.read().unwrap_or_else(|e| e.into_inner()).values().filter_map(|e| e.shadow.as_ref()) {
-        n[0] += if shared(s) { s.len } else { 0 };
-        n[2] += if side(s) { s.len } else { 0 };
-    }
-    for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
-        n[1] += if shared(s) { s.len } else { 0 };
-        n[2] += if side(s) { s.len } else { 0 };
-    }
+    for_each_buffer_map_read(|map| {
+        for s in map.values().filter_map(|e| e.shadow.as_ref()) {
+            n[0] += if shared(s) { s.len } else { 0 };
+            n[2] += if side(s) { s.len } else { 0 };
+        }
+    });
+    for_each_loose_shard_read(|map| {
+        for s in map.values() {
+            n[1] += if shared(s) { s.len } else { 0 };
+            n[2] += if side(s) { s.len } else { 0 };
+        }
+    });
     n.map(|b| b >> 20)
 }
 
@@ -900,8 +904,13 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// memory's). Returns the bytes compared.
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    let mut all: Vec<Arc<Shadow>> = Vec::new();
+    for_each_buffer_map_read(|map| {
+        all.extend(map.values().filter_map(|e| e.shadow.clone()));
+    });
+    for_each_loose_shard_read(|map| {
+        all.extend(map.values().cloned());
+    });
     all.retain(|s| s.place.is_none() && !s.data.is_null() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -3477,17 +3486,17 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// lowest and the highest address ever asked for in each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
-    let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        loose
+    let mut asked: u64 = 0;
+    for_each_loose_shard_read(|loose| {
+        asked += loose
             .values()
             .map(|s| {
                 let low = s.asked[0].load(Ordering::Relaxed);
                 let high = s.asked[1].load(Ordering::Relaxed);
                 high.saturating_sub(low)
             })
-            .sum()
-    };
+            .sum::<u64>();
+    });
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed), asked]
 }
 
@@ -3502,24 +3511,25 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    for s in loose.values() {
-        let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
-        out[0] += (pages * PAGE as u64).min(s.len);
-        if crate::host::references(&s.buffer) > 1 {
-            out[1] += 1;
-            out[2] += s.len;
+    for_each_loose_shard_read(|loose| {
+        for s in loose.values() {
+            let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
+            out[0] += (pages * PAGE as u64).min(s.len);
+            if crate::host::references(&s.buffer) > 1 {
+                out[1] += 1;
+                out[2] += s.len;
+            }
+            if Arc::strong_count(s) > 1 {
+                out[3] += 1;
+                out[4] += s.len;
+            }
+            if s.unsized_asks.load(Ordering::Relaxed) > 0 {
+                out[5] += 1;
+                out[6] += s.len;
+            }
         }
-        if Arc::strong_count(s) > 1 {
-            out[3] += 1;
-            out[4] += s.len;
-        }
-        if s.unsized_asks.load(Ordering::Relaxed) > 0 {
-            out[5] += 1;
-            out[6] += s.len;
-        }
-    }
+    });
     out[7] = window();
     out
 }
@@ -3710,49 +3720,94 @@ pub(crate) fn let_go_idle() {
     };
     let max_vram_evict: usize = if vram_critical { 32 } else { 8 };
     let gone: Vec<Arc<Shadow>> = {
-        // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        let mut eligible_shared: Vec<(u64, (u64, u64), usize, u64)> = Vec::new();
-        let mut eligible_vram: Vec<(u64, (u64, u64))> = Vec::new();
-        let mut gone_keys: Vec<(u64, u64)> = Vec::new();
-        for (&key, s) in map.iter() {
-            if Arc::strong_count(s) != 1 || crate::host::references(&s.buffer) != 1 {
+        // 两阶段逐片巡检：阶段一仅持分片读锁，先判 `long_ago(used)` 再查 COM 引用计数，
+        // 彻底避免稳态无驱逐时持全局写锁阻塞录制线程或对活跃窗口反复调 `AddRef`/`Release`。
+        let mut eligible_shared: Vec<(u64, usize, (u64, u64), usize, u64)> = Vec::new();
+        let mut eligible_vram: Vec<(u64, usize, (u64, u64))> = Vec::new();
+        for (shard_idx, shard) in LOOSE_SHARDS.iter().enumerate() {
+            let map = shard.read().unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
                 continue;
             }
-            let used = s.used.load(Ordering::Relaxed);
-            let vram_only = s.card_direct() || s.mapped;
-            if vram_only {
-                if !keep_card_windows && crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES) {
-                    eligible_vram.push((used, key));
+            for (&key, s) in map.iter() {
+                if Arc::strong_count(s) != 1 {
+                    continue;
                 }
-            } else if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                eligible_shared.push((used, key, Arc::as_ptr(s) as usize, s.len));
+                let used = s.used.load(Ordering::Relaxed);
+                let vram_only = s.card_direct() || s.mapped;
+                if vram_only {
+                    if keep_card_windows || !crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES) {
+                        continue;
+                    }
+                    if crate::host::references(&s.buffer) == 1 {
+                        eligible_vram.push((used, shard_idx, key));
+                    }
+                } else if crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                    && crate::host::references(&s.buffer) == 1
+                {
+                    eligible_shared.push((used, shard_idx, key, Arc::as_ptr(s) as usize, s.len));
+                }
             }
         }
+        if eligible_vram.is_empty() && eligible_shared.is_empty() {
+            return;
+        }
+        // 在锁外挑选待淘汰项并按分片分组（稳态无淘汰时零写锁）。
+        let mut by_shard: Vec<(usize, (u64, u64), bool)> = Vec::new();
         if !eligible_vram.is_empty() {
-            eligible_vram.sort_unstable_by_key(|&(used, _)| used);
-            for (_, key) in eligible_vram.into_iter().take(max_vram_evict) {
-                gone_keys.push(key);
+            eligible_vram.sort_unstable_by_key(|&(used, _, _)| used);
+            for (_, shard_idx, key) in eligible_vram.into_iter().take(max_vram_evict) {
+                by_shard.push((shard_idx, key, true));
             }
         }
-        eligible_shared.sort_unstable_by_key(|&(used, _, _, _)| used);
+        eligible_shared.sort_unstable_by_key(|&(used, _, _, _, _)| used);
         let victims = if keep == u64::MAX {
             (0..eligible_shared.len()).collect()
         } else {
             let entries: Vec<(u64, u64, usize)> = eligible_shared
                 .iter()
-                .map(|&(used, _, id, len)| (used, len, id))
+                .map(|&(used, _, _, id, len)| (used, len, id))
                 .collect();
             window_victims(&entries, keep)
         };
         for i in victims {
-            gone_keys.push(eligible_shared[i].1);
+            by_shard.push((eligible_shared[i].1, eligible_shared[i].2, false));
         }
-        gone_keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        if by_shard.is_empty() {
+            return;
+        }
+        by_shard.sort_unstable_by_key(|&(shard_idx, _, _)| shard_idx);
+        let mut removed: Vec<Arc<Shadow>> = Vec::with_capacity(by_shard.len());
+        let mut i = 0;
+        while i < by_shard.len() {
+            let shard_idx = by_shard[i].0;
+            let mut end_i = i + 1;
+            while end_i < by_shard.len() && by_shard[end_i].0 == shard_idx {
+                end_i += 1;
+            }
+            let mut map = crate::phase2_prof::write_rw(
+                crate::phase2_prof::lock::L_LOOSE_W,
+                &LOOSE_SHARDS[shard_idx],
+            );
+            // 先以 `SeqCst` 推进本分片代数，再二次核验 `strong_count == 1 && references == 1`：
+            // 任何并发 TLS `FOUND` 命中若在递增前完成 `Weak::upgrade`，此处必见 `strong_count >= 2`
+            // 从而放弃驱逐；若在递增后完成 `fence(SeqCst)` 复核，则必见新代数并拒绝旧副本。
+            LOOSE_EPOCH[shard_idx].0.fetch_add(1, Ordering::SeqCst);
+            for &(_, key, vram_only) in &by_shard[i..end_i] {
+                let still_idle = map.get(&key).is_some_and(|s| {
+                    let used = s.used.load(Ordering::Relaxed);
+                    let limit = if vram_only { vram_idle_ms } else { idle_ms };
+                    Arc::strong_count(s) == 1
+                        && crate::host::long_ago(used, limit, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                });
+                if still_idle && let Some(s) = map.remove(&key) {
+                    removed.push(s);
+                }
+            }
+            i = end_i;
+        }
+        removed
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -3775,14 +3830,16 @@ pub(crate) fn let_go_idle() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
-        let bytes: u64 = loose
-            .values()
-            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
-            .map(|s| s.len)
-            .sum();
+        let mut bytes: u64 = 0;
+        for_each_loose_shard_read(|loose| {
+            bytes += loose
+                .values()
+                .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+                .map(|s| s.len)
+                .sum::<u64>();
+        });
         (seen.len() as u64, bytes)
     };
     let (kept, kept_bytes) = {
@@ -5950,35 +6007,157 @@ type Entry = BufferEntry<Arc<Shadow>>;
 /// 与并发内存释放竞态后被写回 `BUFFERS`。
 static IN_PLACE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// Title buffers by (start address, resource), with their copy once made.
-///
-/// Read by every view a draw names, on all recording threads at once, and
-/// written when a buffer comes, goes or gets its copy: readers share it.
-static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
+/// `BUFFERS` / `LOOSE` 64 分片数量与 4 MiB 块移位（与 `WINDOW` 对齐）。
+const BUFFER_SHARDS: usize = 64;
+const BUFFER_CHUNK_SHIFT: u32 = 22;
 
-fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    let map = crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_BUFFERS_W, &BUFFERS);
-    // What threads remember of it ([`FOUND`]) is of before.
-    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
-    map
+/// 缓存行对齐原子计数器，消除多核读/写分片代数与覆盖计数时的伪共享。
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
+
+impl AlignedAtomicU64 {
+    const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
 }
 
-/// How often [`BUFFERS`] was taken to be changed.
-static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+#[repr(align(64))]
+struct AlignedAtomicU32(std::sync::atomic::AtomicU32);
 
-/// Answers a thread remembers.
-const FOUND_MOST: usize = 1024;
+impl AlignedAtomicU32 {
+    const fn new(v: u32) -> Self {
+        Self(std::sync::atomic::AtomicU32::new(v))
+    }
+}
 
-/// An ask (address, bytes), the count of changes it was answered at, and the
-/// answer.
-type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+#[inline]
+fn chunk_shard(chunk: u64) -> usize {
+    (chunk ^ (chunk >> 6)) as usize & (BUFFER_SHARDS - 1)
+}
+
+#[inline]
+fn is_single_chunk(start: u64, end: u64) -> bool {
+    let last = end.saturating_sub(1).max(start);
+    (start >> BUFFER_CHUNK_SHIFT) == (last >> BUFFER_CHUNK_SHIFT)
+}
+
+/// 返回 `[start, end)` 覆盖的所有 4 MiB 块映射到的分片位图（跨 >=64 块时全置 1）。
+#[inline]
+fn touched_shard_mask(start: u64, end: u64) -> u64 {
+    let last = end.saturating_sub(1).max(start);
+    let c0 = start >> BUFFER_CHUNK_SHIFT;
+    let c1 = last >> BUFFER_CHUNK_SHIFT;
+    if c1.saturating_sub(c0) >= (BUFFER_SHARDS as u64 - 1) {
+        return u64::MAX;
+    }
+    let mut mask = 0u64;
+    let mut c = c0;
+    while c <= c1 {
+        mask |= 1u64 << chunk_shard(c);
+        c += 1;
+    }
+    mask
+}
+
+#[inline]
+fn bump_shard_epochs(mask: u64) {
+    let mut m = mask;
+    while m != 0 {
+        let s = m.trailing_zeros() as usize;
+        m &= m - 1;
+        SHARD_EPOCH[s].0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+fn adjust_span_overlap(mask: u64, add: bool) {
+    let mut m = mask;
+    while m != 0 {
+        let s = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if add {
+            SPAN_OVERLAP[s].0.fetch_add(1, Ordering::Release);
+        } else {
+            SPAN_OVERLAP[s].0.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+type BufferMap = BTreeMap<(u64, usize), Entry>;
+
+/// 单 4 MiB 块内的标题缓冲按块哈希分片（95%+ 短命/常规缓冲仅触单分片锁）。
+static BUFFERS_SHARDS: [std::sync::RwLock<BufferMap>; BUFFER_SHARDS] =
+    [const { std::sync::RwLock::new(BTreeMap::new()) }; BUFFER_SHARDS];
+
+/// 跨 4 MiB 块边界或 >4 MiB 的大缓冲单独存放，与 `BUFFERS_SHARDS` 互斥存储（零重复条目）。
+static BUFFERS_SPAN: std::sync::RwLock<BufferMap> = std::sync::RwLock::new(BTreeMap::new());
+
+/// 各分片当前被 `BUFFERS_SPAN` 条目覆盖的计数（0 时读路径直接跳过 `BUFFERS_SPAN` 锁）。
+static SPAN_OVERLAP: [AlignedAtomicU32; BUFFER_SHARDS] =
+    [const { AlignedAtomicU32::new(0) }; BUFFER_SHARDS];
+
+/// 各分片缓冲结构变更代计数（`register`/`unregister`/`in_place_let_go` 递增，供 TLS `FOUND` 校验）。
+static SHARD_EPOCH: [AlignedAtomicU64; BUFFER_SHARDS] =
+    [const { AlignedAtomicU64::new(1) }; BUFFER_SHARDS];
+
+fn buffer_shard_read(shard: usize) -> std::sync::RwLockReadGuard<'static, BufferMap> {
+    crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_BUFFERS_R, &BUFFERS_SHARDS[shard])
+}
+
+fn buffer_shard_write(shard: usize) -> std::sync::RwLockWriteGuard<'static, BufferMap> {
+    crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_BUFFERS_W, &BUFFERS_SHARDS[shard])
+}
+
+fn buffers_span_read() -> std::sync::RwLockReadGuard<'static, BufferMap> {
+    crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_BUFFERS_R, &BUFFERS_SPAN)
+}
+
+fn buffers_span_write() -> std::sync::RwLockWriteGuard<'static, BufferMap> {
+    crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_BUFFERS_W, &BUFFERS_SPAN)
+}
+
+/// 逐片只读遍历全部标题缓冲（先 64 分片再跨块表，永不嵌套两锁，零重复条目）。
+fn for_each_buffer_map_read(mut f: impl FnMut(&BufferMap)) {
+    for shard in &BUFFERS_SHARDS {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        f(&map);
+    }
+    let span = BUFFERS_SPAN.read().unwrap_or_else(|e| e.into_inner());
+    f(&span);
+}
+
+/// 1024 组 × 2 路组相联 TLS `FOUND` 缓存（同时缓存单块 `BUFFERS` 与 `LOOSE` 命中）。
+const FOUND_SETS: usize = 1024;
+
+#[derive(Clone)]
+struct FoundEntry {
+    address: u64,
+    len: u64,
+    any: bool,
+    is_loose: bool,
+    buf_epoch: u64,
+    loose_epoch: u64,
+    shadow: std::sync::Weak<Shadow>,
+}
+
+impl Default for FoundEntry {
+    fn default() -> Self {
+        Self {
+            address: 0,
+            len: 0,
+            any: false,
+            is_loose: false,
+            buf_epoch: 0,
+            loose_epoch: 0,
+            shadow: std::sync::Weak::new(),
+        }
+    }
+}
 
 thread_local! {
-    /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
-    /// ask: the same buffers are asked about draw after draw, from five
-    /// threads, each time through the map's lock and a dozen of its nodes
-    /// (7 % of the recording threads' time, profile waits-1).
-    static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// 线程局部 2 路缓存：同时记住单块 `BUFFERS` 与 `LOOSE` 查询结果，
+    /// 经由分片 `SHARD_EPOCH`/`LOOSE_EPOCH` + `Weak::upgrade` + `SeqCst` 双检保证失效与驱逐安全。
+    static FOUND: std::cell::RefCell<Vec<[FoundEntry; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
@@ -5986,66 +6165,174 @@ fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
 }
 
-fn found_at(address: u64, len: u64) -> usize {
+#[inline]
+fn found_set(address: u64, len: u64) -> usize {
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+    (h >> 54) as usize & (FOUND_SETS - 1)
 }
 
-/// What this thread remembers of an ask, if nothing changed since.
-fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
-    let shadow = FOUND.with(|f| {
+/// What this thread remembers of a single-chunk ask (`BUFFERS` or `LOOSE`),
+/// if neither the chunk's buffer epoch nor (for `LOOSE`) its loose epoch changed.
+fn found(address: u64, len: u64, any: bool, end: u64) -> Option<Arc<Shadow>> {
+    let shard = chunk_shard(address >> BUFFER_CHUNK_SHIFT);
+    let buf_epoch = SHARD_EPOCH[shard].0.load(Ordering::Acquire);
+    let loose_epoch = LOOSE_EPOCH[shard].0.load(Ordering::Acquire);
+    let (shadow, is_loose) = FOUND.with(|f| {
         let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        let set = f.get(found_set(address, len))?;
+        for entry in set {
+            if entry.address == address
+                && entry.len == len
+                && entry.any == any
+                && entry.buf_epoch == buf_epoch
+                && (!entry.is_loose || entry.loose_epoch == loose_epoch)
+            {
+                if let Some(shadow) = entry.shadow.upgrade() {
+                    return Some((shadow, entry.is_loose));
+                }
+            }
+        }
+        None
     })?;
-    // Whoever takes the map to let a copy go that nobody holds finds it held
-    // now, or had counted before: then it is not handed out.
+    // `SeqCst` 屏障后二次复核分片代数：若并发 `unregister`/`in_place_let_go`/`let_go_idle`
+    // 在 `upgrade` 前后推进了代数，此处必观测到变化并放弃缓存副本。
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    if SHARD_EPOCH[shard].0.load(Ordering::Acquire) != buf_epoch {
+        return None;
+    }
+    if is_loose {
+        if LOOSE_EPOCH[shard].0.load(Ordering::Acquire) != loose_epoch {
+            return None;
+        }
+        note_loose(&shadow, address, end, len <= 1);
+    }
+    Some(shadow)
 }
 
-/// Remembers an answer given while `changed` was the count.
-fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+/// Remembers a single-chunk answer (`BUFFERS` or `LOOSE`) in this thread's 2-way cache.
+fn remember(
+    address: u64,
+    len: u64,
+    any: bool,
+    buf_epoch: u64,
+    loose_epoch: u64,
+    is_loose: bool,
+    shadow: &Arc<Shadow>,
+) {
+    let item = FoundEntry {
+        address,
+        len,
+        any,
+        is_loose,
+        buf_epoch,
+        loose_epoch,
+        shadow: Arc::downgrade(shadow),
+    };
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+            f.resize_with(FOUND_SETS, || [FoundEntry::default(), FoundEntry::default()]);
         }
-        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+        let set = &mut f[found_set(address, len)];
+        if set[0].address == address && set[0].len == len && set[0].any == any {
+            set[0] = item;
+        } else if set[1].address == address && set[1].len == len && set[1].any == any {
+            set[1] = item;
+        } else {
+            set[1] = std::mem::replace(&mut set[0], item);
+        }
     });
-}
-
-fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_BUFFERS_R, &BUFFERS)
 }
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
+    let end = start.saturating_add(len);
+    let entry = Entry { end, shadow: None };
+    if is_single_chunk(start, end) {
+        let shard = chunk_shard(start >> BUFFER_CHUNK_SHIFT);
+        let mut map = buffer_shard_write(shard);
+        map.insert((start, resource), entry);
+        SHARD_EPOCH[shard].0.fetch_add(1, Ordering::SeqCst);
+    } else {
+        let new_mask = touched_shard_mask(start, end);
+        let mut map = buffers_span_write();
+        let old_mask = map
+            .insert((start, resource), entry)
+            .map(|old| touched_shard_mask(start, old.end));
+        if let Some(old_m) = old_mask {
+            adjust_span_overlap(old_m, false);
+            adjust_span_overlap(new_mask, true);
+            bump_shard_epochs(old_m | new_mask);
+        } else {
+            adjust_span_overlap(new_mask, true);
+            bump_shard_epochs(new_mask);
+        }
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let shard = chunk_shard(start >> BUFFER_CHUNK_SHIFT);
+    {
+        let mut map = buffer_shard_write(shard);
+        if map.remove(&(start, resource)).is_some() {
+            SHARD_EPOCH[shard].0.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+    }
+    let mut map = buffers_span_write();
+    if let Some(old) = map.remove(&(start, resource)) {
+        let mask = touched_shard_mask(start, old.end);
+        adjust_span_overlap(mask, false);
+        bump_shard_epochs(mask);
+    }
+}
+
+/// 在单表内查找覆盖 `[address, end)` 的最内层（键 `(start, resource)` 最大）条目。
+#[inline]
+fn find_best_in_map(
+    map: &BufferMap,
+    address: u64,
+    end: u64,
+) -> Option<((u64, usize), u64, Option<Arc<Shadow>>)> {
+    map.range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .find(|(_, e)| e.end >= end)
+        .map(|(&k, e)| (k, e.end, e.shadow.clone()))
+}
+
+/// 在不嵌套锁的前提下查询覆盖 `[address, end)` 的最内层已注册缓冲。
+fn query_buffer_entry(address: u64, end: u64) -> Option<((u64, usize), u64, Option<Arc<Shadow>>)> {
+    if !is_single_chunk(address, end) {
+        let map = buffers_span_read();
+        return find_best_in_map(&map, address, end);
+    }
+    let shard = chunk_shard(address >> BUFFER_CHUNK_SHIFT);
+    let cand_small = {
+        let map = buffer_shard_read(shard);
+        find_best_in_map(&map, address, end)
+    };
+    let cand_span = if SPAN_OVERLAP[shard].0.load(Ordering::Acquire) > 0 {
+        let map = buffers_span_read();
+        find_best_in_map(&map, address, end)
+    } else {
+        None
+    };
+    match (cand_small, cand_span) {
+        (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let end = address.checked_add(1)?;
+    query_buffer_entry(address, end).map(|(k, e_end, _)| (k.0, e_end - k.0))
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be
@@ -6055,23 +6342,54 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
-    {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    // 逐片清理 `LOOSE_SHARDS`（单锁粒度，永不嵌套）。
+    for (shard_idx, shard) in LOOSE_SHARDS.iter().enumerate() {
+        let mut map = crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_LOOSE_W, shard);
+        if map.is_empty() {
+            continue;
+        }
         let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
-            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
+            .range(..(end, 0))
+            .filter(|(key, shadow)| shadow.place.is_some() && key.0.saturating_add(key.1) > at)
             .map(|(key, _)| *key)
             .collect();
-        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        if !keys.is_empty() {
+            LOOSE_EPOCH[shard_idx].0.fetch_add(1, Ordering::SeqCst);
+            gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        }
     }
-    {
-        // As `lookup` finds a buffer: among the 256 that start below.
-        let mut map = buffers();
+    IN_PLACE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    // 仅清理与 `[at, end)` 重叠的 `BUFFERS_SHARDS` 分片。
+    let mut mask = touched_shard_mask(at, end);
+    while mask != 0 {
+        let s = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let mut map = buffer_shard_write(s);
         IN_PLACE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        let mut cleared = false;
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
-            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+            if entry.end > at && entry.shadow.as_ref().is_some_and(|sh| sh.place.is_some()) {
                 gone.extend(entry.shadow.take());
+                cleared = true;
             }
+        }
+        if cleared {
+            SHARD_EPOCH[s].0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    // 清理跨块表 `BUFFERS_SPAN`。
+    {
+        let mut map = buffers_span_write();
+        IN_PLACE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        let mut cleared_mask = 0u64;
+        for (key, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+            if entry.end > at && entry.shadow.as_ref().is_some_and(|sh| sh.place.is_some()) {
+                gone.extend(entry.shadow.take());
+                cleared_mask |= touched_shard_mask(key.0, entry.end);
+            }
+        }
+        if cleared_mask != 0 {
+            bump_shard_epochs(cleared_mask);
         }
     }
     let n = gone.len() as u64;
@@ -6085,9 +6403,13 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
-    let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
+    let mut spans: Vec<(u64, u64, bool)> = Vec::new();
+    for_each_buffer_map_read(|map| {
+        spans.extend(map.iter().map(|(key, entry)| (key.0, entry.end - key.0, false)));
+    });
+    for_each_loose_shard_read(|loose| {
+        spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
+    });
     spans
 }
 
@@ -6126,7 +6448,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    query_buffer_entry(address, end).and_then(|(_, _, shadow)| shadow)
 }
 
 enum LookupStep<T> {
@@ -6322,36 +6644,135 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(Arc::new(shadow))
 }
 
+/// 在分片 `BUFFERS_SHARDS` 与跨块 `BUFFERS_SPAN` 中执行最内层缓冲查找与锁外创建提交。
+/// 返回 `Ok(LookupStep)` 或 `Err(buf_epoch)`（仅单块查询无匹配时附带当前分片代数供 `LOOSE` 缓存）。
+fn lookup_in_buffers(
+    address: u64,
+    len: u64,
+    end: u64,
+    any: bool,
+    quick: bool,
+    single_chunk: bool,
+) -> Result<LookupStep<Arc<Shadow>>, u64> {
+    if !single_chunk {
+        return Ok(lookup_or_make_buffer(
+            &BUFFERS_SPAN,
+            address,
+            end,
+            |_| buffers_span_read(),
+            |_| buffers_span_write(),
+            &IN_PLACE_EPOCH,
+            make_buffer_shadow,
+            |shadow| shadow.place.is_some(),
+            |shadow| {
+                if shadow.card.is_some() {
+                    register_carded(shadow);
+                }
+            },
+            |_| {},
+        ));
+    }
+    let shard = chunk_shard(address >> BUFFER_CHUNK_SHIFT);
+    for _ in 0..3 {
+        let buf_epoch = SHARD_EPOCH[shard].0.load(Ordering::SeqCst);
+        let cand_small = {
+            let map = buffer_shard_read(shard);
+            find_best_in_map(&map, address, end)
+        };
+        let cand_span = if SPAN_OVERLAP[shard].0.load(Ordering::Acquire) > 0 {
+            let map = buffers_span_read();
+            find_best_in_map(&map, address, end)
+        } else {
+            None
+        };
+        let picked = match (cand_small, cand_span) {
+            (Some(a), Some(b)) => {
+                if a.0 >= b.0 {
+                    Some((false, a.0, a.1, a.2))
+                } else {
+                    Some((true, b.0, b.1, b.2))
+                }
+            }
+            (Some(a), None) => Some((false, a.0, a.1, a.2)),
+            (None, Some(b)) => Some((true, b.0, b.1, b.2)),
+            (None, None) => None,
+        };
+        let Some((in_span, key, entry_end, existing)) = picked else {
+            if SHARD_EPOCH[shard].0.load(Ordering::SeqCst) != buf_epoch {
+                continue;
+            }
+            return Err(buf_epoch);
+        };
+        if let Some(shadow) = existing {
+            if quick && SHARD_EPOCH[shard].0.load(Ordering::SeqCst) == buf_epoch {
+                remember(address, len, any, buf_epoch, 0, false, &shadow);
+            }
+            return Ok(LookupStep::Ready(shadow));
+        }
+        // 在无锁状态下创建副本，避免持写锁阻塞其他线程。
+        let ip_before = IN_PLACE_EPOCH.load(Ordering::Acquire);
+        let buf_len = entry_end - key.0;
+        let Some(made) = make_buffer_shadow(key.0, buf_len) else {
+            let map = if in_span { buffers_span_read() } else { buffer_shard_read(shard) };
+            if let Some(entry) = map.get(&key)
+                && entry.end == entry_end
+                && let Some(theirs) = &entry.shadow
+            {
+                let res = theirs.clone();
+                drop(map);
+                if quick && SHARD_EPOCH[shard].0.load(Ordering::SeqCst) == buf_epoch {
+                    remember(address, len, any, buf_epoch, 0, false, &res);
+                }
+                return Ok(LookupStep::Ready(res));
+            }
+            return Ok(LookupStep::MakeFailed);
+        };
+        let placed = made.place.is_some();
+        let mut made = Some(made);
+        let outcome = {
+            let mut map = if in_span { buffers_span_write() } else { buffer_shard_write(shard) };
+            match map.get_mut(&key) {
+                Some(entry) if entry.end == entry_end => {
+                    if let Some(theirs) = &entry.shadow {
+                        Some(theirs.clone())
+                    } else if placed && IN_PLACE_EPOCH.load(Ordering::Acquire) != ip_before {
+                        None
+                    } else {
+                        let chosen = made.take().expect("newly created buffer shadow");
+                        if chosen.card.is_some() {
+                            register_carded(&chosen);
+                        }
+                        entry.shadow = Some(chosen.clone());
+                        Some(chosen)
+                    }
+                }
+                _ => None,
+            }
+        };
+        // 未胜出或失效的临时副本在写锁外析构。
+        drop(made);
+        if let Some(shadow) = outcome {
+            if quick && SHARD_EPOCH[shard].0.load(Ordering::SeqCst) == buf_epoch {
+                remember(address, len, any, buf_epoch, 0, false, &shadow);
+            }
+            return Ok(LookupStep::Ready(shadow));
+        }
+    }
+    Err(SHARD_EPOCH[shard].0.load(Ordering::SeqCst))
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    let single_chunk = is_single_chunk(address, end);
     let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len) {
+    if quick && single_chunk && let Some(shadow) = found(address, len, any, end) {
         return Some(shadow);
     }
-    let end = address.checked_add(len.max(1))?;
-    match lookup_or_make_buffer(
-        &BUFFERS,
-        address,
-        end,
-        |_| buffers_read(),
-        |_| buffers(),
-        &IN_PLACE_EPOCH,
-        make_buffer_shadow,
-        |shadow| shadow.place.is_some(),
-        |shadow| {
-            if shadow.card.is_some() {
-                register_carded(shadow);
-            }
-        },
-        |shadow| {
-            if quick {
-                // 持有 `BUFFERS` 读锁或写锁期间不会有其他写者修改该表，`BUFFERS_CHANGED` 保持稳定。
-                remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
-            }
-        },
-    ) {
-        LookupStep::Ready(shadow) => Some(shadow),
-        LookupStep::NotInBuffers => loose(address, end, len <= 1, any),
-        LookupStep::MakeFailed => None,
+    match lookup_in_buffers(address, len, end, any, quick, single_chunk) {
+        Ok(LookupStep::Ready(shadow)) => Some(shadow),
+        Ok(LookupStep::MakeFailed) => None,
+        Ok(LookupStep::NotInBuffers) => loose(address, len, end, len <= 1, any, false, 0),
+        Err(buf_epoch) => loose(address, len, end, len <= 1, any, quick && single_chunk, buf_epoch),
     }
 }
 
@@ -6457,8 +6878,12 @@ fn fine() -> bool {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    cover(loose.keys().copied())
+    let mut keys: Vec<(u64, u64)> = Vec::new();
+    for_each_loose_shard_read(|loose| {
+        keys.extend(loose.keys().copied());
+    });
+    keys.sort_unstable();
+    cover(keys.into_iter())
 }
 
 /// The bytes `windows` (start, bytes; in order of start) lie over, each
@@ -6490,17 +6915,40 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 /// Whether `[address, address + len)` lies in one title buffer.
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
-    let map = buffers_read();
-    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
-    found.map(|(k, e)| (k.0, e.end - k.0))
+    query_buffer_entry(address, end).map(|(k, e_end, _)| (k.0, e_end - k.0))
 }
 
 /// Whether a title buffer of at most `most` bytes lies in `[address, address
 /// + len)`, all of it or in part.
 pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
-    let map = buffers_read();
-    map.range((address.saturating_sub(most), 0)..(address + len, 0))
-        .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
+    let lo = address.saturating_sub(most);
+    let hi = address.saturating_add(len);
+    let mut mask = touched_shard_mask(lo, hi);
+    let mut check_span = false;
+    while mask != 0 {
+        let s = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if SPAN_OVERLAP[s].0.load(Ordering::Acquire) > 0 {
+            check_span = true;
+        }
+        let map = buffer_shard_read(s);
+        if map
+            .range((lo, 0)..(hi, 0))
+            .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
+        {
+            return true;
+        }
+    }
+    if check_span {
+        let map = buffers_span_read();
+        if map
+            .range((lo, 0)..(hi, 0))
+            .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// A copy of the memory `[start, start + len)` (an arena of
@@ -6593,37 +7041,60 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
-/// Copies of title memory outside buffers, by (start, length).
-static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+/// Copies of title memory outside buffers, sharded by 4 MiB cell (`start >> 22`).
+/// 无论 `!fine()` 还是 `fine()`，`loose()` 仅在 `address` 所属 4 MiB 单元内检索/插入窗口，
+/// 故单次查询与写入严格命中单一分片。
+static LOOSE_SHARDS: [std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>>; BUFFER_SHARDS] =
+    [const { std::sync::RwLock::new(BTreeMap::new()) }; BUFFER_SHARDS];
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+/// 各 `LOOSE` 分片的驱逐/变更代计数（`let_go_idle`、`in_place_let_go`、`fine()` 插入时递增）。
+static LOOSE_EPOCH: [AlignedAtomicU64; BUFFER_SHARDS] =
+    [const { AlignedAtomicU64::new(1) }; BUFFER_SHARDS];
+
+/// 逐片只读遍历全部 `LOOSE` 窗口（单锁粒度，零重复条目）。
+fn for_each_loose_shard_read(mut f: impl FnMut(&BTreeMap<(u64, u64), Arc<Shadow>>)) {
+    for shard in &LOOSE_SHARDS {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        f(&map);
+    }
+}
+
+/// 记录窗口的活跃使用时间戳与访问边界（读优先原子更新，避免无变化时脏化共享缓存行）。
+#[inline]
+fn note_loose(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+    if shadow.asked[0].load(Ordering::Relaxed) > address {
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    }
+    if shadow.asked[1].load(Ordering::Relaxed) < end {
+        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    }
+    if unsized_ask {
+        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn loose(
+    address: u64,
+    ask_len: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    cache_ok: bool,
+    buf_epoch: u64,
+) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
-    // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
-        // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
-        }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
-    };
-    // The window is there already (nearly always): readers share the lock.
-    // With tails or a finer grid the window to take is chosen among those
-    // there; that choice is made under the shared lock too (it was made
-    // only under the write lock, which every list thread then queued for:
-    // 16.5% of their time in CPU profiling), and the write lock is
-    // taken only to make a window.
+    let shard_idx = chunk_shard(cell >> BUFFER_CHUNK_SHIFT);
+    let shard = &LOOSE_SHARDS[shard_idx];
+    let note = |shadow: &Shadow| note_loose(shadow, address, end, unsized_ask);
+    // The window is there already (nearly always): readers share the shard lock.
     {
-        let map = crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_LOOSE_R, &LOOSE);
+        let le0 = LOOSE_EPOCH[shard_idx].0.load(Ordering::SeqCst);
+        let map = crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_LOOSE_R, shard);
         let key = if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             longest_tail(there, address, end)
@@ -6633,12 +7104,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         } else {
             Some(named)
         };
-        if let Some(shadow) = key.and_then(|key| map.get(&key)) {
-            note(shadow);
-            return Some(shadow.clone());
+        if let Some(shadow) = key.and_then(|key| map.get(&key)).cloned() {
+            note(&shadow);
+            drop(map);
+            if cache_ok
+                && LOOSE_EPOCH[shard_idx].0.load(Ordering::SeqCst) == le0
+                && SHARD_EPOCH[shard_idx].0.load(Ordering::SeqCst) == buf_epoch
+            {
+                remember(address, ask_len, any, buf_epoch, le0, true, &shadow);
+            }
+            return Some(shadow);
         }
     }
-    let map = crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_LOOSE_W, &LOOSE);
+    let map = crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_LOOSE_W, shard);
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
@@ -6651,23 +7129,39 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     } else {
         named
     };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
+    if let Some(shadow) = map.get(&(start, len)).cloned() {
+        note(&shadow);
+        let le = LOOSE_EPOCH[shard_idx].0.load(Ordering::SeqCst);
+        drop(map);
+        if cache_ok && SHARD_EPOCH[shard_idx].0.load(Ordering::SeqCst) == buf_epoch {
+            remember(address, ask_len, any, buf_epoch, le, true, &shadow);
+        }
+        return Some(shadow);
     }
     // The window is made without the lock (driver calls: every reader
     // queued behind them, 15.6% of the list threads in CPU profiling)
     // and put in after, unless another thread put the same one in meanwhile.
     drop(map);
     let finish = |shadow: Arc<Shadow>| -> Option<Arc<Shadow>> {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(theirs) = map.get(&(start, len)) {
+        let mut map = crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_LOOSE_W, shard);
+        let chosen = if let Some(theirs) = map.get(&(start, len)) {
             note(theirs);
-            return Some(theirs.clone());
+            theirs.clone()
+        } else {
+            note(&shadow);
+            map.insert((start, len), shadow.clone());
+            // 细粒度网格或 tail 模式下新增窗口可能成为更优覆盖候选，推进分片代数刷新 TLS 缓存。
+            if fine() || tails() {
+                LOOSE_EPOCH[shard_idx].0.fetch_add(1, Ordering::SeqCst);
+            }
+            shadow
+        };
+        let le = LOOSE_EPOCH[shard_idx].0.load(Ordering::SeqCst);
+        drop(map);
+        if cache_ok && SHARD_EPOCH[shard_idx].0.load(Ordering::SeqCst) == buf_epoch {
+            remember(address, ask_len, any, buf_epoch, le, true, &chosen);
         }
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        Some(shadow)
+        Some(chosen)
     };
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
@@ -7520,20 +8014,112 @@ mod lookup_tests {
     }
 }
 
+#[cfg(test)]
+mod sharded_buffer_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        BUFFER_CHUNK_SHIFT, SHARD_EPOCH, SPAN_OVERLAP, chunk_shard, in_buffer, register,
+        small_buffer_in, spans, touched_shard_mask, unregister,
+    };
+
+    /// 验证 64 分片 `BUFFERS_SHARDS` + `BUFFERS_SPAN` 的单块/跨块区间覆盖、
+    /// 最内层缓冲优先语义、零重复遍历与分片代数精准失效。
+    #[test]
+    fn sharded_buffers_single_and_cross_chunk_containment_and_invalidation() {
+        let base = 0x7E00_0000_0000u64; // 4 MiB 对齐的高地址，与其余测试隔离
+        let chunk = 1u64 << BUFFER_CHUNK_SHIFT; // 4 MiB
+        let large_start = base;
+        let large_len = 5 * chunk; // 20 MiB，跨 5 块 -> 进入 `BUFFERS_SPAN`
+        let nested_start = base + 2 * chunk + 0x1_0000;
+        let nested_len = 0x4_0000; // 256 KiB，单块 -> 进入 `BUFFERS_SHARDS`
+        let straddle_start = base + 8 * chunk - 0x2000;
+        let straddle_len = 0x8000; // 32 KiB 跨块小缓冲 -> 进入 `BUFFERS_SPAN`
+        let unrelated_chunk = (base >> BUFFER_CHUNK_SHIFT) + 20;
+        let unrelated_shard = chunk_shard(unrelated_chunk);
+        let nested_shard = chunk_shard(nested_start >> BUFFER_CHUNK_SHIFT);
+
+        let ep_unrelated_before = SHARD_EPOCH[unrelated_shard].0.load(Ordering::SeqCst);
+        let overlap_nested_before = SPAN_OVERLAP[nested_shard].0.load(Ordering::SeqCst);
+
+        // 注册跨块大缓冲与嵌套单块小缓冲。
+        register(0x9001, large_start, large_len);
+        assert_eq!(SPAN_OVERLAP[nested_shard].0.load(Ordering::SeqCst), overlap_nested_before + 1);
+        let ep_nested_after_large = SHARD_EPOCH[nested_shard].0.load(Ordering::SeqCst);
+
+        register(0x9002, nested_start, nested_len);
+        assert!(SHARD_EPOCH[nested_shard].0.load(Ordering::SeqCst) > ep_nested_after_large);
+        assert_eq!(
+            SHARD_EPOCH[unrelated_shard].0.load(Ordering::SeqCst),
+            ep_unrelated_before,
+            "非重叠分片的代数不应因其他分片注册而失效"
+        );
+
+        register(0x9003, straddle_start, straddle_len);
+
+        // 1. 嵌套区域命中内层单块缓冲（更大 start）。
+        assert_eq!(in_buffer(nested_start + 0x100, 0x1000), Some((nested_start, nested_len)));
+        // 2. 超出内层缓冲但在大缓冲内的单块查询命中大缓冲。
+        assert_eq!(in_buffer(base + chunk + 0x100, 0x2000), Some((large_start, large_len)));
+        // 3. 跨块查询直接命中跨块大缓冲，不被单块分片遮挡。
+        assert_eq!(in_buffer(base + chunk - 0x1000, 0x4000), Some((large_start, large_len)));
+        // 4. `small_buffer_in` 正确识别单块与跨块小缓冲。
+        assert!(small_buffer_in(nested_start + 0x2000, 0x1000, 0x10_0000));
+        assert!(small_buffer_in(straddle_start + 0x1000, 0x4000, 0x10_0000));
+        assert!(!small_buffer_in(base + chunk + 0x1000, 0x1000, 0x10_0000));
+
+        // 5. 全表遍历（`spans`）对已注册的三块缓冲零重复计数。
+        let listed = spans();
+        assert_eq!(
+            listed.iter().filter(|&&(s, l, loose)| !loose && s == large_start && l == large_len).count(),
+            1
+        );
+        assert_eq!(
+            listed.iter().filter(|&&(s, l, loose)| !loose && s == nested_start && l == nested_len).count(),
+            1
+        );
+        assert_eq!(
+            listed.iter().filter(|&&(s, l, loose)| !loose && s == straddle_start && l == straddle_len).count(),
+            1
+        );
+
+        // 6. 注销内层单块缓冲后，同区域立即回退命中外层大缓冲且代数递增。
+        let ep_before_unreg = SHARD_EPOCH[nested_shard].0.load(Ordering::SeqCst);
+        unregister(0x9002, nested_start);
+        assert!(SHARD_EPOCH[nested_shard].0.load(Ordering::SeqCst) > ep_before_unreg);
+        assert_eq!(in_buffer(nested_start + 0x100, 0x1000), Some((large_start, large_len)));
+
+        // 7. 注销跨块大缓冲与跨块小缓冲后，`SPAN_OVERLAP` 归零且区域不再命中。
+        unregister(0x9001, large_start);
+        unregister(0x9003, straddle_start);
+        assert_eq!(SPAN_OVERLAP[nested_shard].0.load(Ordering::SeqCst), overlap_nested_before);
+        assert_eq!(in_buffer(nested_start + 0x100, 0x1000), None);
+        assert_eq!(in_buffer(straddle_start + 0x100, 0x1000), None);
+    }
+
+    /// 验证 `touched_shard_mask` 在单块、跨邻块及 >=64 块大区间上的边界行为。
+    #[test]
+    fn touched_shard_mask_covers_exact_chunks_and_saturates_large_spans() {
+        let chunk = 1u64 << BUFFER_CHUNK_SHIFT;
+        let single = touched_shard_mask(4 * chunk, 4 * chunk + 0x1000);
+        assert_eq!(single.count_ones(), 1);
+        let pair = touched_shard_mask(4 * chunk - 0x100, 4 * chunk + 0x100);
+        assert_eq!(pair.count_ones(), 2);
+        let huge = touched_shard_mask(0, 70 * chunk);
+        assert_eq!(huge, u64::MAX);
+    }
+}
+
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
-        .values()
-        .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
-        .collect();
-    all.extend(
-        LOOSE
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|s| (s.gpu, s.start, s.len)),
-    );
+    let mut all: Vec<(u64, u64, u64)> = Vec::new();
+    for_each_buffer_map_read(|map| {
+        all.extend(map.values().filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len))));
+    });
+    for_each_loose_shard_read(|loose| {
+        all.extend(loose.values().map(|s| (s.gpu, s.start, s.len)));
+    });
     let below = all.iter().filter(|c| c.0 <= va).max();
     let above = all.iter().filter(|c| c.0 > va).min();
     let mut text = match below {

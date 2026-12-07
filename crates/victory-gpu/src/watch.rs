@@ -879,16 +879,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
-/// 同保留区内允许跨冷间隙合并的最大间隔：128 MiB（2048 个 64 KiB 页）。
-const COLD_MERGE_GAP: usize = (128 << 20) / PAGE;
-/// 冷间隙判定的 2 MiB 热度块粒度（32 个 64 KiB 页）。
-const GAP_HEAT_PAGES: usize = (2 << 20) / PAGE;
-/// 2 MiB 块视为近期热点的窗口（`ask_once` 轮次）。
-const GAP_HEAT_TTL: u64 = 64;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
-/// 单个 `VirtualAlloc` 私有保留区的 64 KiB 页边界 `[first, last)`。
+/// 单个 `VirtualAlloc` 私有写监视保留区的 64 KiB 页边界 `[first, last)`。
 /// 仅用于 `ask_once` / `ask_ahead` 判定两个区间是否同属一个保留区，严禁跨保留区合并。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WatchedRes {
@@ -896,51 +890,29 @@ struct WatchedRes {
     last: usize,
 }
 
-/// 已发现的私有保留区缓存（按 `first` 升序且互不重叠，全进程通常 < 32 项）。
+/// 虚拟内存保留区缓存项：
+/// - `watched == true`：已证实支持 `MEM_WRITE_WATCH` 的 `MEM_PRIVATE` 保留区（同区内 `gap <= AHEAD_GAP` 可安全合并）；
+/// - `watched == false`：已证实不支持写监视的保留区负缓存（`MEM_MAPPED` 物理页视图、`MEM_IMAGE` 或未开 `MEM_WRITE_WATCH` 的私有内存），
+///   `ask_once` / `ask_ahead` 直接跳过，避免每帧重复 `VirtualQuery` 与必败 `GetWriteWatch` 死循环。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResEntry {
+    first: usize,
+    last: usize,
+    watched: bool,
+}
+
+/// 单段页区间经 `WATCHED_RES` 解析后的保留区归属。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedRes {
+    Watched(WatchedRes),
+    Unwatched,
+    Unknown,
+}
+
+/// 已发现保留区缓存（含写监视与非写监视负缓存，按 `first` 升序且互不重叠）。
 /// 在 `title_memory_freed` / `title_memory_unmapping` / `title_memory_remapped` 及
-/// `GetWriteWatch` 失败时精准失效。
-static WATCHED_RES: RwLock<Vec<WatchedRes>> = RwLock::new(Vec::new());
-
-/// 轻量 2 MiB 块写入热度表，用于判断同保留区 `8 MiB < gap <= 128 MiB` 的间隙是否冷态。
-struct GapHeat {
-    epoch: u64,
-    blocks: BTreeMap<usize, u64>,
-}
-
-impl GapHeat {
-    const fn new() -> Self {
-        Self { epoch: 0, blocks: BTreeMap::new() }
-    }
-
-    /// 间隙内 `[gap_lo, gap_hi)`（2 MiB 块号）在近 `GAP_HEAT_TTL` 轮内均无写入即判定为冷间隙。
-    fn gap_is_cold(&self, gap_lo: usize, gap_hi: usize) -> bool {
-        if gap_lo >= gap_hi {
-            return true;
-        }
-        !self
-            .blocks
-            .range(gap_lo..gap_hi)
-            .any(|(_, &last)| self.epoch.saturating_sub(last) <= GAP_HEAT_TTL)
-    }
-
-    fn note_written(&mut self, written: &[(usize, u16)]) {
-        self.epoch += 1;
-        let ep = self.epoch;
-        let mut prev_blk = usize::MAX;
-        for &(page, _) in written {
-            let blk = page / GAP_HEAT_PAGES;
-            if blk != prev_blk {
-                self.blocks.insert(blk, ep);
-                prev_blk = blk;
-            }
-        }
-        if ep.is_multiple_of(GAP_HEAT_TTL) {
-            self.blocks.retain(|_, &mut last| ep.saturating_sub(last) <= GAP_HEAT_TTL);
-        }
-    }
-}
-
-static GAP_HEAT: Mutex<GapHeat> = Mutex::new(GapHeat::new());
+/// `GetWriteWatch` 意外失败时精准失效。
+static WATCHED_RES: RwLock<Vec<ResEntry>> = RwLock::new(Vec::new());
 
 /// 失效与页区间 `[first, last)` 重叠的 `WATCHED_RES` 缓存项（读锁快径避免视图重映射争写锁）。
 fn invalidate_watched_res_pages(first: usize, last: usize) {
@@ -973,9 +945,50 @@ fn invalidate_watched_res(at: usize, len: usize) {
     invalidate_watched_res_pages(first, last);
 }
 
-/// 查询 `[first, last)` 所在的单个 `MEM_PRIVATE` 保留区完整边界；
-/// 非私有内存（如 `MEM_MAPPED` 物理页视图）或跨出保留区末尾时返回 `None`。
-fn query_watched_reservation(first: usize, last: usize) -> Option<WatchedRes> {
+/// 零副作用只读探测 `page` 所在保留区是否启用了 `MEM_WRITE_WATCH`：
+/// 传 `dwFlags = 0`（绝不传 `WRITE_WATCH_FLAG_RESET`），绝不清零内核脏位，栈上零堆分配。
+fn probe_write_watch(page: usize) -> bool {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let mut buf = [0usize; PARTS];
+    let mut count = PARTS;
+    let mut granularity = 0u32;
+    // SAFETY: `buf` 容纳 `PARTS`（16）个 4 KiB 页地址，足以放下单个 64 KiB `PAGE` 的全部结果；`dwFlags = 0` 只读不清除脏位。
+    unsafe {
+        GetWriteWatch(
+            0,
+            (page * PAGE) as *const _,
+            PAGE,
+            buf.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        ) == 0
+    }
+}
+
+/// 向有序不重叠的 `WATCHED_RES` 插入新项；仅对紧邻的非写监视负缓存项做合并（绝不合并写监视保留区，严守 `GetWriteWatch` 边界）。
+fn insert_res_entry(cache: &mut Vec<ResEntry>, mut entry: ResEntry) {
+    if entry.first >= entry.last {
+        return;
+    }
+    cache.retain(|old| old.last <= entry.first || old.first >= entry.last);
+    let mut pos = cache.partition_point(|old| old.first < entry.first);
+    if !entry.watched {
+        if pos > 0 && !cache[pos - 1].watched && cache[pos - 1].last == entry.first {
+            entry.first = cache[pos - 1].first;
+            cache.remove(pos - 1);
+            pos -= 1;
+        }
+        if pos < cache.len() && !cache[pos].watched && entry.last == cache[pos].first {
+            entry.last = cache[pos].last;
+            cache.remove(pos);
+        }
+    }
+    cache.insert(pos, entry);
+}
+
+/// 查询 `first` 所在的完整保留区边界并一次性判定是否支持 `MEM_WRITE_WATCH`；
+/// `MEM_FREE` 永不入缓存（返回 `None`），非私有内存直接归入负缓存，`MEM_PRIVATE` 通过零副作用只读 `GetWriteWatch(0, ...)` 区分。
+fn query_reservation(first: usize, last: usize) -> Option<ResEntry> {
     use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
     if first >= last {
         return None;
@@ -984,7 +997,7 @@ fn query_watched_reservation(first: usize, last: usize) -> Option<WatchedRes> {
     // SAFETY: `VirtualQuery` 仅写入栈上结构体。
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let n = unsafe { VirtualQuery(addr as *const _, &mut info, size_of_val(&info)) };
-    if n == 0 || info.State == MEM_FREE || info.Type != MEM_PRIVATE {
+    if n == 0 || info.State == MEM_FREE {
         return None;
     }
     let alloc_base = info.AllocationBase as usize;
@@ -1006,16 +1019,45 @@ fn query_watched_reservation(first: usize, last: usize) -> Option<WatchedRes> {
         end = next_end;
     }
     let res_first = alloc_base / PAGE;
+    if info.Type != MEM_PRIVATE {
+        // `MEM_MAPPED` / `MEM_IMAGE` 绝不支持 `MEM_WRITE_WATCH`，直接归入负缓存（按 64 KiB 分配槽上取整）。
+        let res_last = end.div_ceil(PAGE);
+        return (res_first < res_last).then_some(ResEntry {
+            first: res_first,
+            last: res_last,
+            watched: false,
+        });
+    }
     let res_last = end / PAGE;
-    if res_first <= first && last <= res_last && res_first < res_last {
-        Some(WatchedRes { first: res_first, last: res_last })
+    if res_first >= res_last {
+        return None;
+    }
+    let watched = probe_write_watch(first);
+    Some(ResEntry {
+        first: res_first,
+        last: res_last,
+        watched,
+    })
+}
+
+/// 根据已知保留区 `r` 对页区间 `[first, last)` 分类：
+/// 完整落入返回 `Watched`/`Unwatched`；跨越保留区边界或与负缓存重叠则单次 `GetWriteWatch` 必败，直接归 `Unwatched`。
+fn classify_in_entry(first: usize, last: usize, r: ResEntry) -> Option<ResolvedRes> {
+    if r.first <= first && last <= r.last {
+        Some(if r.watched {
+            ResolvedRes::Watched(WatchedRes { first: r.first, last: r.last })
+        } else {
+            ResolvedRes::Unwatched
+        })
+    } else if r.first < last && first < r.last {
+        Some(ResolvedRes::Unwatched)
     } else {
         None
     }
 }
 
-/// 批量解析已排序去重页区间所属的保留区：稳态仅持一次 `WATCHED_RES` 读锁，零 `VirtualQuery`。
-fn resolve_watched_reservations(pieces: &[(usize, usize)]) -> Vec<(usize, usize, Option<WatchedRes>)> {
+/// 批量解析已排序去重页区间所属保留区：稳态仅持一次 `WATCHED_RES` 读锁，零 `VirtualQuery`。
+fn resolve_watched_reservations(pieces: &[(usize, usize)]) -> Vec<(usize, usize, ResolvedRes)> {
     let mut out = Vec::with_capacity(pieces.len());
     let mut misses: Vec<usize> = Vec::new();
     {
@@ -1023,12 +1065,11 @@ fn resolve_watched_reservations(pieces: &[(usize, usize)]) -> Vec<(usize, usize,
         for (idx, &(first, last)) in pieces.iter().enumerate() {
             let pos = cache.partition_point(|r| r.last <= first);
             if let Some(&r) = cache.get(pos)
-                && r.first <= first
-                && last <= r.last
+                && let Some(resolved) = classify_in_entry(first, last, r)
             {
-                out.push((first, last, Some(r)));
+                out.push((first, last, resolved));
             } else {
-                out.push((first, last, None));
+                out.push((first, last, ResolvedRes::Unknown));
                 misses.push(idx);
             }
         }
@@ -1036,64 +1077,51 @@ fn resolve_watched_reservations(pieces: &[(usize, usize)]) -> Vec<(usize, usize,
     if misses.is_empty() {
         return out;
     }
-    let mut discovered: Vec<WatchedRes> = Vec::new();
+    let mut discovered: Vec<ResEntry> = Vec::new();
     for idx in misses {
         let (first, last, _) = out[idx];
-        if let Some(&r) = discovered.iter().find(|r| r.first <= first && last <= r.last) {
-            out[idx].2 = Some(r);
+        if let Some(resolved) = discovered.iter().find_map(|&r| classify_in_entry(first, last, r)) {
+            out[idx].2 = resolved;
             continue;
         }
-        if let Some(r) = query_watched_reservation(first, last) {
-            out[idx].2 = Some(r);
+        if let Some(r) = query_reservation(first, last) {
+            if let Some(resolved) = classify_in_entry(first, last, r) {
+                out[idx].2 = resolved;
+            }
             discovered.push(r);
         }
     }
     if !discovered.is_empty() {
         let mut cache = WATCHED_RES.write().unwrap_or_else(|e| e.into_inner());
         for r in discovered {
-            cache.retain(|old| old.last <= r.first || old.first >= r.last);
-            let pos = cache.partition_point(|old| old.first < r.first);
-            cache.insert(pos, r);
+            insert_res_entry(&mut cache, r);
         }
     }
     out
 }
 
-/// 按保留区边界与冷间隙策略规划 `GetWriteWatch` 批次：
-/// - 绝不跨不同 `WatchedRes` 边界合并，`res == None` 的区间永不合并；
-/// - 同保留区内 `gap <= 8 MiB` 无条件合并；
-/// - `8 MiB < gap <= 128 MiB` 仅在内部 2 MiB 块均无近期写入（冷间隙）且总跨度 `<= AHEAD_MAX` 时合并。
-fn plan_watched_runs(
-    pieces: &[(usize, usize, Option<WatchedRes>)],
-    heat: &GapHeat,
-    cold_merge: bool,
-) -> Vec<std::ops::Range<usize>> {
+/// 按保留区边界规划 `GetWriteWatch` 批次：
+/// - `ResolvedRes::Unwatched` 直接跳过（零必败系统调用）；
+/// - 绝不跨不同 `WatchedRes` 边界合并；
+/// - 同写监视保留区内严格仅合并 `gap <= AHEAD_GAP`（8 MiB）且总跨度 `<= AHEAD_MAX` 的相邻区间，避免宽跨度拉高内核扫描开销。
+fn plan_watched_runs(pieces: &[(usize, usize, ResolvedRes)]) -> Vec<std::ops::Range<usize>> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let (first, mut last, res) = pieces[i];
+        if matches!(res, ResolvedRes::Unwatched) {
+            i += 1;
+            continue;
+        }
         let mut k = i + 1;
-        if let Some(r) = res {
+        if let ResolvedRes::Watched(r) = res {
             while k < pieces.len() {
                 let (pf, pl, pr) = pieces[k];
-                if pr != Some(r) {
+                if pr != ResolvedRes::Watched(r) {
                     break;
                 }
                 let new_last = last.max(pl);
-                if new_last - first > AHEAD_MAX {
-                    break;
-                }
-                let can_merge = if pf <= last.saturating_add(AHEAD_GAP) {
-                    true
-                } else if cold_merge && pf <= last.saturating_add(COLD_MERGE_GAP) {
-                    // 仅检验严格位于间隙内部的 2 MiB 块，避免相邻区间自身的热写误阻断合并。
-                    let gap_lo = last.div_ceil(GAP_HEAT_PAGES);
-                    let gap_hi = pf / GAP_HEAT_PAGES;
-                    heat.gap_is_cold(gap_lo, gap_hi)
-                } else {
-                    false
-                };
-                if !can_merge {
+                if new_last - first > AHEAD_MAX || pf > last.saturating_add(AHEAD_GAP) {
                     break;
                 }
                 last = new_last;
@@ -1151,18 +1179,15 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     if journal().kept {
         return;
     }
-    let _all = (!held).then(Asking::hold_all);
     let resolved = resolve_watched_reservations(&dedup);
-    let runs: Vec<std::ops::Range<usize>> = {
-        let heat = GAP_HEAT.lock().unwrap_or_else(|e| e.into_inner());
-        plan_watched_runs(&resolved, &heat, true)
-            .into_iter()
-            .filter(|r| r.len() >= 2)
-            .collect()
-    };
+    let runs: Vec<std::ops::Range<usize>> = plan_watched_runs(&resolved)
+        .into_iter()
+        .filter(|r| r.len() >= 2)
+        .collect();
     if runs.is_empty() {
         return;
     }
+    let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     for (a, w) in spread_each(runs.len(), |r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
@@ -1172,7 +1197,6 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         asked.extend(a);
         written.extend(w);
     }
-    GAP_HEAT.lock().unwrap_or_else(|e| e.into_inner()).note_written(&written);
     note_hot(&written);
     if port_journal() {
         // Renderer port #7: the pages noted shared, under their parts; then
@@ -1413,13 +1437,13 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if dedup.is_empty() {
         return;
     }
+    let resolved = resolve_watched_reservations(&dedup);
+    let runs = plan_watched_runs(&resolved);
+    if runs.is_empty() {
+        return;
+    }
     // 整趟持有一把 `Asking::hold_all()`，避免合并区间与单区间分两趟反复抢 `JOURNAL` 写锁。
     let _all = Asking::hold_all();
-    let resolved = resolve_watched_reservations(&dedup);
-    let runs = {
-        let heat = GAP_HEAT.lock().unwrap_or_else(|e| e.into_inner());
-        plan_watched_runs(&resolved, &heat, true)
-    };
     let (mut asked, mut written) = (Vec::with_capacity(runs.len()), Vec::new());
     let (mut alone_asked, mut alone_empty) = (0u64, 0u64);
     for (a, w, aa, ae) in spread_each(runs.len(), |r| {
@@ -1439,7 +1463,6 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if alone_empty > 0 {
         crate::phase2_prof::inc_by(crate::phase2_prof::c::WATCH_ALONE_EMPTY, alone_empty);
     }
-    GAP_HEAT.lock().unwrap_or_else(|e| e.into_inner()).note_written(&written);
     note_hot(&written);
     if port_journal() {
         let now = note_shared(&written);
@@ -1623,7 +1646,7 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`]. Adds what was
 /// asked to `asked` and the pages found written to `written`.
-fn ask_run(pieces: &[(usize, usize, Option<WatchedRes>)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+fn ask_run(pieces: &[(usize, usize, ResolvedRes)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
     if pieces.len() < 2 {
         return;
     }
@@ -1643,7 +1666,7 @@ fn ask_run(pieces: &[(usize, usize, Option<WatchedRes>)], asked: &mut Vec<(usize
 /// 统一执行单个批次（含单区间与合并区间）的 `GetWriteWatch`；
 /// 合并查询若意外失败则立即失效对应保留区缓存并二分回退至单区间，保证零漏问。
 fn ask_run_unified(
-    pieces: &[(usize, usize, Option<WatchedRes>)],
+    pieces: &[(usize, usize, ResolvedRes)],
     asked: &mut Vec<(usize, usize)>,
     written: &mut Vec<(usize, u16)>,
     alone_asked: &mut u64,
@@ -1870,8 +1893,12 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         if !use_parts {
             return false;
         }
-        // 同 64 KiB 页被邻近对象写脏时，按 4 KiB 子页掩码精准放行无关子页，消除零字节白扫。
+        // 同 64 KiB 页被邻近对象写脏时，按 4 KiB 子页掩码精准放行无关子页，消除零字节白扫；
+        // 整页覆盖（`mask == WHOLE`）已确定必含写脏子页，跳过 `parts_since` 哈希查找。
         let mask = page_parts_mask(page, start, end);
+        if mask == WHOLE {
+            return false;
+        }
         shard.parts_since(page, taken_at) & mask == 0
     })
 }
@@ -4754,48 +4781,47 @@ mod parts_tests {
     }
 
     #[test]
-    fn plan_watched_runs_never_merges_across_reservations_and_respects_cold_vs_hot_gaps() {
+    fn plan_watched_runs_never_merges_across_reservations_and_negative_caches_unwatched() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
-        // 1. 纯逻辑规划校验：零间隙相邻保留区绝不合并。
+        // 1. 纯逻辑规划校验：零间隙相邻保留区绝不合并；同区仅合并 `gap <= AHEAD_GAP`（8 MiB）；Unwatched 直接跳过。
         let res_a = WatchedRes { first: 1000, last: 4000 };
         let res_b = WatchedRes { first: 4000, last: 8000 };
-        let mut heat = GapHeat::new();
         let adjacent = [
-            (3990, 4000, Some(res_a)),
-            (4000, 4010, Some(res_b)),
+            (3990, 4000, ResolvedRes::Watched(res_a)),
+            (4000, 4010, ResolvedRes::Watched(res_b)),
         ];
-        assert_eq!(plan_watched_runs(&adjacent, &heat, true), vec![0..1, 1..2]);
+        assert_eq!(plan_watched_runs(&adjacent), vec![0..1, 1..2]);
 
-        // 2. 同保留区：gap <= 8 MiB（128 页）必合并；8 MiB < gap <= 128 MiB 冷态合并、热态拆开；> 128 MiB 拆开。
         let big = WatchedRes { first: 10_000, last: 20_000 };
-        let cold_pieces = [
-            (10_000, 10_010, Some(big)),
-            (10_100, 10_110, Some(big)), // gap = 90 <= 128（必合并）
-            (11_000, 11_010, Some(big)), // gap = 890 <= 2048（冷间隙 -> 合并）
-            (14_000, 14_010, Some(big)), // gap = 2990 > 2048（超上限 -> 拆开）
-            (14_020, 14_030, None),      // 无保留区归属 -> 永不合并
+        let mixed = [
+            (10_000, 10_010, ResolvedRes::Watched(big)),
+            (10_138, 10_148, ResolvedRes::Watched(big)), // gap = 128 == AHEAD_GAP（合并）
+            (10_277, 10_287, ResolvedRes::Watched(big)), // gap = 129 > AHEAD_GAP（拆开，不再跨 128 MiB 宽合并）
+            (10_290, 10_300, ResolvedRes::Unwatched),    // 负缓存跳过（不生成任何 run）
+            (10_310, 10_320, ResolvedRes::Unknown),      // 未知区永不合并
         ];
-        assert_eq!(plan_watched_runs(&cold_pieces, &heat, true), vec![0..3, 3..4, 4..5]);
+        assert_eq!(plan_watched_runs(&mixed), vec![0..2, 2..3, 4..5]);
 
-        // 仅在端点自身所在 2 MiB 块写热不应误阻断中间冷间隙合并。
-        heat.note_written(&[(10_105, 1), (11_005, 1)]);
-        assert_eq!(plan_watched_runs(&cold_pieces[..3], &heat, true), vec![0..3]);
+        // 2. 紧邻负缓存合并与写监视保留区不合并校验。
+        let mut cache = Vec::new();
+        insert_res_entry(&mut cache, ResEntry { first: 100, last: 110, watched: false });
+        insert_res_entry(&mut cache, ResEntry { first: 110, last: 120, watched: false });
+        insert_res_entry(&mut cache, ResEntry { first: 120, last: 130, watched: true });
+        insert_res_entry(&mut cache, ResEntry { first: 130, last: 140, watched: true });
+        assert_eq!(
+            cache,
+            vec![
+                ResEntry { first: 100, last: 120, watched: false },
+                ResEntry { first: 120, last: 130, watched: true },
+                ResEntry { first: 130, last: 140, watched: true },
+            ]
+        );
 
-        // 在间隙内部 2 MiB 块写入后（10_500 严格在 10_110..11_000 内），应拆开。
-        heat.note_written(&[(10_500, 1)]);
-        assert_eq!(plan_watched_runs(&cold_pieces[..3], &heat, true), vec![0..2, 2..3]);
-
-        // 超过 GAP_HEAT_TTL 轮冷却后重新允许合并。
-        for _ in 0..=GAP_HEAT_TTL {
-            heat.note_written(&[]);
-        }
-        assert_eq!(plan_watched_runs(&cold_pieces[..3], &heat, true), vec![0..3]);
-
-        // 3. 真实 Windows 双保留区 + 单保留区含未提交空洞的 `ask_once` 端到端校验。
+        // 3. 真实 Windows：写监视双保留区（含未提交空洞 + 只读探针不丢脏页）与非写监视负缓存及失效校验。
         // SAFETY: 独立测试分配并在末尾释放。
         let r1 = unsafe {
             VirtualAlloc(std::ptr::null(), 32 * PAGE, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -4803,31 +4829,45 @@ mod parts_tests {
         let r2 = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
         } as usize;
-        assert!(r1 != 0 && r2 != 0);
+        let plain = unsafe {
+            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert!(r1 != 0 && r2 != 0 && plain != 0);
         // 仅提交 r1 的首 2 页与尾 2 页，中间 28 页保持未提交 MEM_RESERVE 空洞。
         // SAFETY: 在 r1 保留区内按页提交。
         let c1 = unsafe { VirtualAlloc(r1 as *const _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) };
         let c2 = unsafe { VirtualAlloc((r1 + 30 * PAGE) as *const _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) };
         assert!(!c1.is_null() && !c2.is_null());
 
+        // 未提交写监视页也可通过只读 `probe_write_watch` 验证支持 `MEM_WRITE_WATCH`。
+        assert!(probe_write_watch(r1 / PAGE + 10));
+        assert!(!probe_write_watch(plain / PAGE));
+
+        // 清除初始脏位后写入 r1/r2；随后首次触发 `resolve_watched_reservations`（内部调用 `probe_write_watch`）绝不得清掉脏位。
         let _ = writes(r1, r1 + 2 * PAGE, false).expect("r1 head watched");
         let _ = writes(r1 + 30 * PAGE, r1 + 32 * PAGE, false).expect("r1 tail watched");
         let (b2, _) = writes(r2, r2 + 4 * PAGE, false).expect("r2 watched");
+        title_memory_freed(r1, 0);
+        title_memory_freed(r2, 0);
+        title_memory_freed(plain, 0);
         // SAFETY: 已提交内存。
         unsafe {
             ((r1 + 16) as *mut u8).write_volatile(0xA1);
             ((r1 + 30 * PAGE + 16) as *mut u8).write_volatile(0xA2);
             ((r2 + PAGE + 16) as *mut u8).write_volatile(0xB1);
+            ((plain + 16) as *mut u8).write_volatile(0xC1);
         }
         ask_once(&[
             (r1, r1 + 2 * PAGE),
             (r1 + 30 * PAGE, r1 + 32 * PAGE),
             (r2, r2 + 4 * PAGE),
+            (plain, plain + 4 * PAGE),
         ]);
-        // 三段均已被 `ask_once` 覆盖且脏页完整落盘。
+        // 写监视三段全部覆盖且首帧脏页未因 `probe_write_watch` 丢失；非写监视 `plain` 被负缓存跳过（`asked` 返回 `None`）。
         let (a_head, w_head) = asked(r1, r1 + 2 * PAGE).expect("r1 head covered");
         let (a_tail, w_tail) = asked(r1 + 30 * PAGE, r1 + 32 * PAGE).expect("r1 tail covered");
         let (a_r2, w_r2) = asked(r2, r2 + 4 * PAGE).expect("r2 covered");
+        assert!(asked(plain, plain + 4 * PAGE).is_none(), "非写监视保留区不应纳入 ahead");
         assert_eq!(a_head, a_tail);
         assert_eq!(a_head, a_r2);
         assert!(w_head.iter().any(|&(p, w)| p == r1 / PAGE && w == a_head));
@@ -4835,17 +4875,35 @@ mod parts_tests {
         assert!(w_r2.iter().any(|&(p, w)| p == r2 / PAGE + 1 && w > b2));
         ask_once_end();
 
-        // 释放并确认 `WATCHED_RES` 精准失效。
-        title_memory_freed(r1, 0);
-        title_memory_freed(r2, 0);
+        // 校验 `WATCHED_RES` 中 `r1`/`r2` 为 `watched == true`，`plain` 已进入负缓存（`watched == false`）。
         {
             let cache = WATCHED_RES.read().unwrap_or_else(|e| e.into_inner());
-            assert!(cache.iter().all(|r| r.first != r1 / PAGE && r.first != r2 / PAGE));
+            assert!(cache.iter().any(|r| r.first <= r1 / PAGE && r1 / PAGE < r.last && r.watched));
+            assert!(cache.iter().any(|r| r.first <= r2 / PAGE && r2 / PAGE < r.last && r.watched));
+            assert!(cache.iter().any(|r| r.first <= plain / PAGE && plain / PAGE < r.last && !r.watched));
+        }
+        // 二次解析直接命中负缓存且不触发跨区合并。
+        let again = resolve_watched_reservations(&[(plain / PAGE, plain / PAGE + 4)]);
+        assert_eq!(again, vec![(plain / PAGE, plain / PAGE + 4, ResolvedRes::Unwatched)]);
+        assert!(plan_watched_runs(&again).is_empty());
+
+        // 释放并确认正/负缓存项均精准失效。
+        title_memory_freed(r1, 0);
+        title_memory_freed(r2, 0);
+        title_memory_freed(plain, 0);
+        {
+            let cache = WATCHED_RES.read().unwrap_or_else(|e| e.into_inner());
+            assert!(cache.iter().all(|r| {
+                !(r.first <= r1 / PAGE && r1 / PAGE < r.last)
+                    && !(r.first <= r2 / PAGE && r2 / PAGE < r.last)
+                    && !(r.first <= plain / PAGE && plain / PAGE < r.last)
+            }));
         }
         // SAFETY: 释放测试分配。
         unsafe {
             VirtualFree(r1 as *mut _, 0, MEM_RELEASE);
             VirtualFree(r2 as *mut _, 0, MEM_RELEASE);
+            VirtualFree(plain as *mut _, 0, MEM_RELEASE);
         }
     }
 }

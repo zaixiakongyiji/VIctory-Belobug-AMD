@@ -465,7 +465,20 @@ static UNITS: AtomicU64 = AtomicU64::new(0);
 static DUE: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The lowest submission number whose landing the slot waits for.
 static WATCH: AtomicU64 = AtomicU64::new(u64::MAX);
+/// 挂起真帧的无锁超期截止时刻（相对进程单调基准的毫秒数，`u64::MAX` 表示无挂起）。
+static OVERDUE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 static DEFERRED: AtomicBool = AtomicBool::new(false);
+
+fn mono_ms(at: Instant) -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let origin = *ORIGIN.get_or_init(Instant::now);
+    at.saturating_duration_since(origin).as_millis() as u64
+}
+
+fn sync_overdue(slot: &slot::Slot) {
+    let deadline = slot.overdue_deadline().map_or(u64::MAX, mono_ms);
+    OVERDUE_MS.store(deadline, Ordering::Relaxed);
+}
 
 fn slotting() -> std::sync::MutexGuard<'static, slot::Slot> {
     static SLOT: Mutex<slot::Slot> = Mutex::new(slot::Slot::new());
@@ -474,10 +487,25 @@ fn slotting() -> std::sync::MutexGuard<'static, slot::Slot> {
 
 pub(crate) fn after_submit(units: usize) {
     let n = UNITS.fetch_add(units as u64, Ordering::Relaxed) + units as u64;
-    if n >= DUE.load(Ordering::Relaxed)
-        && let Some(host) = crate::host::host()
-    {
-        host.present_deferred(Trigger::Units);
+    if n >= DUE.load(Ordering::Relaxed) {
+        if let Some(host) = crate::host::host() {
+            host.present_deferred(Trigger::Units);
+        }
+        return;
+    }
+    if DEFERRED.load(Ordering::Acquire) {
+        let due_ms = OVERDUE_MS.load(Ordering::Relaxed);
+        if due_ms != u64::MAX {
+            let now = Instant::now();
+            if mono_ms(now) >= due_ms {
+                let (started, finished) = crate::host::submissions();
+                if slotting().idle_due(now, finished >= started)
+                    && let Some(host) = crate::host::host()
+                {
+                    host.present_deferred(Trigger::Idle);
+                }
+            }
+        }
     }
 }
 
@@ -504,6 +532,7 @@ pub(crate) fn landed(number: u64, at: Instant) {
     let mut slot = slotting();
     slot.landed(number, at);
     WATCH.store(slot.watching(), Ordering::Relaxed);
+    sync_overdue(&slot);
 }
 
 fn watch(slot: &mut slot::Slot, now: Instant) {
@@ -522,19 +551,22 @@ pub(crate) fn deferred(fg: u64) {
     let now = Instant::now();
     let due = slot.sent(fg, UNITS.load(Ordering::Relaxed), now);
     watch(&mut slot, now);
+    sync_overdue(&slot);
     DUE.store(due, Ordering::Relaxed);
-    DEFERRED.store(true, Ordering::Relaxed);
+    DEFERRED.store(true, Ordering::Release);
 }
 
 /// The deferred real frame was presented by `trigger`.
 pub(crate) fn deferred_presented(trigger: Trigger) {
     DUE.store(u64::MAX, Ordering::Relaxed);
-    DEFERRED.store(false, Ordering::Relaxed);
+    OVERDUE_MS.store(u64::MAX, Ordering::Relaxed);
+    DEFERRED.store(false, Ordering::Release);
     let (started, finished) = crate::host::submissions();
     let mut slot = slotting();
     let now = Instant::now();
     slot.presented(trigger, now, started, finished);
     watch(&mut slot, now);
+    sync_overdue(&slot);
 }
 
 /// Drops the upscale's inputs no present will take, so the next ones do not count as replacing them.

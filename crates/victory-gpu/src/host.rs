@@ -10535,6 +10535,71 @@ impl FramePacing {
     }
 }
 
+/// Direct FG 真实屏幕翻页间隔统计（同时计入 `gen` 与 `real` 两次成功 DXGI `Present`），
+/// 与原有 `FramePacing`（纯 Native 帧间隔）严格分离输出。
+struct DisplayPacing {
+    since: std::time::Instant,
+    last: Option<std::time::Instant>,
+    samples: Vec<f32>,
+    gen_flips: u32,
+}
+
+impl DisplayPacing {
+    fn new() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+            last: None,
+            samples: Vec::with_capacity(1024),
+            gen_flips: 0,
+        }
+    }
+
+    fn record_at(&mut self, now: std::time::Instant, generated: bool) -> Option<(u32, Vec<f32>)> {
+        if generated {
+            self.gen_flips += 1;
+        }
+        if let Some(prev) = self.last.replace(now) {
+            let dt_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+            self.samples.push(dt_ms as f32);
+        }
+        if now.saturating_duration_since(self.since) >= std::time::Duration::from_secs(5) {
+            self.since = now;
+            let gen_flips = std::mem::take(&mut self.gen_flips);
+            let batch = std::mem::replace(&mut self.samples, Vec::with_capacity(1024));
+            if gen_flips > 0 && !batch.is_empty() {
+                return Some((gen_flips, batch));
+            }
+        }
+        None
+    }
+
+    fn record(&mut self, generated: bool) {
+        if let Some((gen_flips, batch)) = self.record_at(std::time::Instant::now(), generated) {
+            meter_lines(move || {
+                if let Some(s) = FramePacingStats::compute(&batch) {
+                    let avg_fps = if s.avg_ms > 0.0 { 1000.0 / s.avg_ms } else { 0.0 };
+                    let low1_fps = if s.low1_ms > 0.0 { 1000.0 / s.low1_ms } else { 0.0 };
+                    tracing::info!(
+                        "fg display pacing: n={} gen={} avg={:.2} ms ({:.1} fps) p50={:.2} ms p95={:.2} ms p99={:.2} ms 1%low={:.2} ms ({:.1} fps) max={:.2} ms spikes50={} spikes100={}",
+                        s.count,
+                        gen_flips,
+                        s.avg_ms,
+                        avg_fps,
+                        s.p50_ms,
+                        s.p95_ms,
+                        s.p99_ms,
+                        s.low1_ms,
+                        low1_fps,
+                        s.max_ms,
+                        s.spikes_50,
+                        s.spikes_100,
+                    );
+                }
+            });
+        }
+    }
+}
+
 struct Meter {
     last_present: windows::core::HRESULT,
     since: std::time::Instant,
@@ -10547,6 +10612,7 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     pacing: FramePacing,
+    fg_display_pacing: DisplayPacing,
 }
 
 impl Meter {
@@ -10563,7 +10629,13 @@ impl Meter {
             logged: now,
             caption: None,
             pacing: FramePacing::new(),
+            fg_display_pacing: DisplayPacing::new(),
         }
+    }
+
+    /// 记录 Direct FG 路径上的一次实际屏幕翻页（`gen` 或 `real`）。
+    fn record_fg_flip(&mut self, generated: bool) {
+        self.fg_display_pacing.record(generated);
     }
 
     /// Records a frame whose swap chain returned `DXGI_STATUS_OCCLUDED` so
@@ -10983,7 +11055,7 @@ impl Meter {
 
 #[cfg(test)]
 mod present_status_tests {
-    use super::{FramePacingStats, HWND, Meter};
+    use super::{DisplayPacing, FramePacingStats, HWND, Meter};
     use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, E_FAIL, S_OK};
 
     #[test]
@@ -11013,6 +11085,31 @@ mod present_status_tests {
         assert!((s.max_ms - 150.0).abs() < 1e-6);
         assert_eq!(s.spikes_50, 5);
         assert_eq!(s.spikes_100, 2);
+    }
+
+    #[test]
+    fn display_pacing_tracks_gen_and_real_flips_and_skips_plain_only_windows() {
+        let mut dp = DisplayPacing::new();
+        let t0 = dp.since;
+        // Plain-only 5 s window (no generated flips) resets without emitting.
+        for i in 1..=100 {
+            let at = t0 + std::time::Duration::from_millis(i * 50);
+            assert!(dp.record_at(at, false).is_none());
+        }
+        // Alternating gen/real flips every 25 ms over 5 s emits displayed pacing (40 FPS).
+        let base = t0 + std::time::Duration::from_millis(5000);
+        let mut emitted = None;
+        for i in 1..=200 {
+            let at = base + std::time::Duration::from_millis(i * 25);
+            if let Some(batch) = dp.record_at(at, i % 2 == 1) {
+                emitted = Some(batch);
+            }
+        }
+        let (gen_flips, samples) = emitted.expect("active Direct FG window must emit display pacing");
+        assert_eq!(gen_flips, 100);
+        let s = FramePacingStats::compute(&samples).unwrap();
+        assert!((s.avg_ms - 25.0).abs() < 0.2);
+        assert!((s.low1_ms - 25.0).abs() < 0.2);
     }
 }
 
@@ -11455,6 +11552,7 @@ impl Host {
             swap_chain,
             tearing,
             ahead,
+            meter,
             panel,
             direct,
             direct_composer,
@@ -11686,6 +11784,8 @@ impl Host {
             );
         }
         if status == windows::Win32::Foundation::S_OK {
+            panel.present_flip(true);
+            meter.record_fg_flip(true);
             *deferred = Some(frame);
             crate::framegen::deferred(flown);
             showing.end();
@@ -11819,6 +11919,10 @@ impl Host {
         }
         showing.next("the frame meter");
         if status == windows::Win32::Foundation::S_OK {
+            if p.direct.is_some() {
+                p.panel.present_flip(false);
+                p.meter.record_fg_flip(false);
+            }
             p.panel.frame(p.meter.line_due());
         }
         let presented = p.meter.record_present(p.hwnd, status);

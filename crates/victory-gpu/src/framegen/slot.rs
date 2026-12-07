@@ -18,9 +18,11 @@ const F_LEAST: f64 = 0.2;
 const F_MOST: f64 = 0.8;
 const DELTA_MOST: f64 = 0.2;
 /// A longer interval between landings is a pause, not a frame.
-const LONGEST_MS: f64 = 250.0;
+const LONGEST_MS: f64 = 150.0;
 /// Deferred this long, it goes at the next idle look whatever the card does.
-const STALE: Duration = Duration::from_millis(250);
+const STALE: Duration = Duration::from_millis(120);
+/// Upper bound on half-frame idle wait so transient stalls never compound into extra hold.
+const IDLE_HALF_MAX: Duration = Duration::from_millis(45);
 const KEPT: usize = 8;
 
 pub(crate) struct Slot {
@@ -187,12 +189,29 @@ impl Slot {
             return true;
         }
         if !caught_up {
+            // 插帧已确认在 GPU 落地且距落地已满一整帧周期时，不再因下一帧局部提交在飞而拖至 STALE。
+            if let (Some(landed), Some(t)) = (self.landing(p.fg), self.period_ms) {
+                let overdue = Duration::from_secs_f64(t / 1e3).min(STALE);
+                return now.saturating_duration_since(landed) >= overdue;
+            }
             return false;
         }
         // (Its landing can be missed when it landed before it was watched for.)
         let landed = self.landing(p.fg).unwrap_or(p.since);
-        let half = Duration::from_secs_f64(self.period_ms.unwrap_or(0.0) / 2e3);
+        let half = Duration::from_secs_f64(self.period_ms.unwrap_or(0.0) / 2e3).min(IDLE_HALF_MAX);
         now.saturating_duration_since(landed) >= half
+    }
+
+    /// 当 GPU 仍有后续提交在飞（`caught_up == false`）时，挂起真帧最迟应释放的时刻。
+    pub(crate) fn overdue_deadline(&self) -> Option<Instant> {
+        let p = self.pending?;
+        let hard = p.since + STALE;
+        if let (Some(landed), Some(t)) = (self.landing(p.fg), self.period_ms) {
+            let by_period = landed + Duration::from_secs_f64(t / 1e3).min(STALE);
+            Some(hard.min(by_period))
+        } else {
+            Some(hard)
+        }
     }
 
     pub(crate) fn presented(&mut self, trigger: Trigger, now: Instant, after: u64, finished: u64) {
@@ -371,5 +390,40 @@ mod tests {
         slot.sent(900, 9000, at);
         slot.landed(900, at + ms(2000.0));
         assert!((slot.period_ms.unwrap() - 20.0).abs() < 0.01);
+        slot.sent(910, 9100, at + ms(2000.0));
+        slot.landed(910, at + ms(2160.0));
+        assert!(
+            (slot.period_ms.unwrap() - 20.0).abs() < 0.01,
+            "stalls over LONGEST_MS must not inflate period_ms"
+        );
+    }
+
+    #[test]
+    fn busy_card_releases_once_landed_frame_reaches_full_period() {
+        let mut slot = Slot::new();
+        let t0 = Instant::now();
+        let at = settled(&mut slot, t0, 20.0, 10);
+        slot.sent(600, 1000, at);
+        assert_eq!(slot.overdue_deadline(), Some(at + STALE));
+        let landed = at + ms(20.0);
+        slot.landed(600, landed);
+        assert!(!slot.idle_due(landed + ms(15.0), false));
+        assert!(slot.idle_due(landed + ms(20.5), false));
+        let due = slot.overdue_deadline().unwrap();
+        assert!(due >= landed + ms(19.9) && due <= landed + ms(20.1));
+    }
+
+    #[test]
+    fn idle_wait_caps_half_frame_at_idle_half_max() {
+        let mut slot = Slot::new();
+        let t0 = Instant::now();
+        let at = settled(&mut slot, t0, 120.0, 15);
+        assert!((slot.period_ms.unwrap() - 120.0).abs() < 0.1);
+        slot.sent(700, 1000, at);
+        let landed = at + ms(10.0);
+        slot.landed(700, landed);
+        // Raw half would be 60 ms, capped at IDLE_HALF_MAX (45 ms).
+        assert!(!slot.idle_due(landed + ms(44.0), true));
+        assert!(slot.idle_due(landed + ms(45.5), true));
     }
 }

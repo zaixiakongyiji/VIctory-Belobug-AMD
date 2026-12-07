@@ -689,6 +689,8 @@ struct Snapshot {
     fg_mode: u8,
     fg_enabled: bool,
     fg_out_fps: Option<f64>,
+    /// Displayed 1% low FPS across actual `gen`+`real` flips when Direct FG is active.
+    fg_low1_fps: Option<f64>,
     /// Frame generation loaded (3, 4 ML), 0 none.
     fg_loaded: u8,
     /// The PC upscaler (FSR major version, 0 none) and its last upscale.
@@ -787,6 +789,32 @@ fn upscale_labels(s: &Snapshot) -> (String, String) {
     (format!("{}X{}>{}X{}", render[0], render[1], output[0], output[1]), format!("FSR{version} {mode}"))
 }
 
+/// Computes 1% low FPS from a ring of frame/flip intervals in milliseconds.
+fn low1_from_history(history: &VecDeque<f32>, fallback: f64) -> f64 {
+    if history.is_empty() {
+        return fallback;
+    }
+    let mut sorted: Vec<f32> = history.iter().copied().collect();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let idx = (sorted.len() * 99 / 100).min(sorted.len() - 1);
+    1e3 / f64::from(sorted[idx]).max(0.001)
+}
+
+/// Row 4 FPS & 1% low display tuple: `(shown_fps, shown_low1, low1_unit, native_note)`.
+/// Direct FG pairs 2x displayed FPS with displayed `gen`+`real` 1% low and appends `NAT avg/1%`;
+/// proxy FG (whose internal generated flip timestamps are opaque) tags the 1% unit as `N1%`.
+fn row4_pacing(s: &Snapshot) -> (f64, f64, &'static str, Option<String>) {
+    if let Some(out) = s.fg_out_fps {
+        let note = format!("NAT {:.0}/{:.0}", s.fps.round(), s.low1_fps.round());
+        match s.fg_low1_fps {
+            Some(fg_low1) => (out, fg_low1, "1%", Some(note)),
+            None => (out, s.low1_fps, "N1%", Some(note)),
+        }
+    } else {
+        (s.fps, s.low1_fps, "1%", None)
+    }
+}
+
 /// Paints the HUD in the style of a compact monitoring overlay (rows of
 /// value + small unit, an FPS row, a frame-time line), on a dark strip.
 fn paint_hud(s: &Snapshot) -> Canvas {
@@ -818,9 +846,12 @@ fn paint_hud(s: &Snapshot) -> Canvas {
 
     // Row 4: FPS | 1% low | GPU ms | frame time.
     c.text(col1, 62, 2, PINK, "FPS");
-    let shown_fps = s.fg_out_fps.unwrap_or(s.fps);
-    val(&mut c, 70, 58, WHITE, &format!("{:.0}", shown_fps.round()), "FPS");
-    val(&mut c, col2 + 4, 58, WHITE, &format!("{:.0}", s.low1_fps.round()), "1%");
+    let (shown_fps, shown_low1, low1_unit, native_note) = row4_pacing(s);
+    let x = val(&mut c, 70, 58, WHITE, &format!("{:.0}", shown_fps.round()), "FPS");
+    if let Some(note) = native_note {
+        c.text(x + 8, 65, 1, MUTED, &note);
+    }
+    val(&mut c, col2 + 4, 58, WHITE, &format!("{:.0}", shown_low1.round()), low1_unit);
     val(&mut c, col3, 58, WHITE, &format!("{:.1}", s.gpu_ms), "GPU");
     val(&mut c, col4, 58, WHITE, &format!("{:.1}", s.frame_ms), "MS");
 
@@ -1152,6 +1183,9 @@ pub(super) struct Panel {
     before: Counters,
     last_fg_generated: u64,
     history: VecDeque<f32>,
+    fg_display_last: Option<Instant>,
+    fg_display_history: VecDeque<f32>,
+    fg_display_gen_seen: bool,
     cpu: CpuMeter,
     last_size: (u32, u32),
     snap: Option<Snapshot>,
@@ -1180,6 +1214,9 @@ impl Panel {
             before: Counters::default(),
             last_fg_generated: 0,
             history: VecDeque::with_capacity(HISTORY),
+            fg_display_last: None,
+            fg_display_history: VecDeque::with_capacity(HISTORY * 2),
+            fg_display_gen_seen: false,
             cpu: CpuMeter::default(),
             last_size: (0, 0),
             snap: None,
@@ -1193,6 +1230,37 @@ impl Panel {
             compile_changed: false,
             banner: None,
             banner_failed: false,
+        }
+    }
+
+    /// Records an actual Direct FG swap-chain flip (`gen` or `real`) for displayed 1% low pacing.
+    pub(super) fn present_flip(&mut self, generated: bool) {
+        if !shown().load(Ordering::Relaxed) {
+            self.clear_fg_display_pacing();
+            return;
+        }
+        self.record_fg_flip_at(Instant::now(), generated);
+    }
+
+    fn clear_fg_display_pacing(&mut self) {
+        self.fg_display_last = None;
+        self.fg_display_history.clear();
+        self.fg_display_gen_seen = false;
+    }
+
+    fn record_fg_flip_at(&mut self, now: Instant, generated: bool) {
+        if generated {
+            self.fg_display_gen_seen = true;
+        }
+        if let Some(prev) = self.fg_display_last.replace(now) {
+            let gap = now.saturating_duration_since(prev);
+            if self.fg_display_history.is_empty() && gap > 2 * EVERY {
+                return;
+            }
+            if self.fg_display_history.len() == HISTORY * 2 {
+                self.fg_display_history.pop_front();
+            }
+            self.fg_display_history.push_back((gap.as_secs_f64() * 1e3) as f32);
         }
     }
 
@@ -1227,6 +1295,7 @@ impl Panel {
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
+            self.clear_fg_display_pacing();
             return;
         }
         let dt_ms = (now - self.last).as_secs_f64() * 1e3;
@@ -1261,15 +1330,8 @@ impl Panel {
         let gpu_pct = ((gpu_ms / ms.max(0.001)) * 100.0).clamp(0.0, 100.0).round() as u32;
         let submit_ms = c[0] / 1e3;
 
-        // 1% low FPS from recent history.
-        let low1_fps = if !self.history.is_empty() {
-            let mut sorted: Vec<f32> = self.history.iter().copied().collect();
-            sorted.sort_by(|a, b| a.total_cmp(b));
-            let idx = (sorted.len() * 99 / 100).min(sorted.len() - 1);
-            1e3 / f64::from(sorted[idx]).max(0.001)
-        } else {
-            fps
-        };
+        // 1% low FPS from recent native history.
+        let low1_fps = low1_from_history(&self.history, fps);
 
         let private = process_private_bytes();
         let [local, shared] = host.sample_video_memory();
@@ -1289,12 +1351,20 @@ impl Panel {
         self.last_fg_generated = fg_total;
         let fg_out_fps = (fg_mode != 0 && fg_delta > 0)
             .then(|| (frames + fg_delta as f64) / elapsed.as_secs_f64().max(0.001));
+        let fg_low1_fps = if let Some(out) = fg_out_fps {
+            (self.fg_display_gen_seen && !self.fg_display_history.is_empty())
+                .then(|| low1_from_history(&self.fg_display_history, out))
+        } else {
+            self.clear_fg_display_pacing();
+            None
+        };
 
         self.snap = Some(Snapshot {
             fps,
             fg_mode,
             fg_enabled: crate::framegen::enabled(),
             fg_out_fps,
+            fg_low1_fps,
             fg_loaded: crate::framegen::loaded_version(),
             fsr_version: upscaler.0,
             render_size: upscaler.1,
@@ -1437,6 +1507,7 @@ mod tests {
         fg_mode: 4,
         fg_enabled: true,
         fg_out_fps: Some(64.0),
+        fg_low1_fps: Some(48.0),
         fg_loaded: 4,
         fsr_version: 4,
         render_size: [1920, 1080],
@@ -1526,6 +1597,43 @@ mod tests {
         assert_eq!(fg_label(&s).0, "FG4 WAITING");
         s.fg_loaded = 0;
         assert_eq!(fg_label(&s).0, "FG OFF");
+    }
+
+    #[test]
+    fn row4_pacing_aligns_fg_display_low1_and_marks_proxy_native_low1() {
+        let mut s = test_snapshot();
+        // Direct FG: displayed FPS paired with displayed gen+real 1% low + native note.
+        assert_eq!(
+            row4_pacing(&s),
+            (64.0, 48.0, "1%", Some("NAT 32/14".to_owned()))
+        );
+        // Proxy FG (no per-flip display 1% low): mark native 1% low explicitly as N1%.
+        s.fg_low1_fps = None;
+        assert_eq!(
+            row4_pacing(&s),
+            (64.0, 14.0, "N1%", Some("NAT 32/14".to_owned()))
+        );
+        // FG OFF: unchanged native display without NAT note.
+        s.fg_out_fps = None;
+        assert_eq!(row4_pacing(&s), (32.0, 14.0, "1%", None));
+    }
+
+    #[test]
+    fn fg_display_flip_history_computes_display_low1() {
+        let mut panel = Panel::new();
+        let t0 = Instant::now();
+        let mut at = t0;
+        panel.record_fg_flip_at(at, true);
+        for i in 1..=99u64 {
+            at += Duration::from_millis(25);
+            panel.record_fg_flip_at(at, i % 2 == 0);
+        }
+        at += Duration::from_millis(50);
+        panel.record_fg_flip_at(at, false);
+        assert!(panel.fg_display_gen_seen);
+        assert_eq!(panel.fg_display_history.len(), 100);
+        let low1 = low1_from_history(&panel.fg_display_history, 0.0);
+        assert!((low1 - 20.0).abs() < 0.1, "expected 20 FPS display 1% low, got {low1}");
     }
 
     #[test]

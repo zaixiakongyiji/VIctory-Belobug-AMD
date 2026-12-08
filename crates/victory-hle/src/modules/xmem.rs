@@ -2167,6 +2167,30 @@ impl Op {
     }
 }
 
+/// 将一批等长页起始地址按升序去重并合并为连续 `(start, len)` 区间，
+/// 用于批量调用 `title_memory_unmapping` / `title_memory_remapped`，压缩 `GUARDS` 独占写锁次数。
+fn coalesce_page_runs(pages: &mut [usize], page_size: usize) -> Vec<(usize, usize)> {
+    if pages.is_empty() || page_size == 0 {
+        return Vec::new();
+    }
+    pages.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &at in pages.iter() {
+        if let Some(last) = runs.last_mut() {
+            let end = last.0.saturating_add(last.1);
+            if at < end {
+                continue;
+            }
+            if at == end {
+                last.1 = last.1.saturating_add(page_size);
+                continue;
+            }
+        }
+        runs.push((at, page_size));
+    }
+    runs
+}
+
 /// Does `ops`, each of another page, side by side: first what is noted of
 /// the pages goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
@@ -2190,6 +2214,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             return true;
         }
     }
+    let mut unmapping_pages: Vec<usize> = Vec::new();
     for op in &mut ops {
         let there = physical
             .views
@@ -2202,7 +2227,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
                 }
-                victory_gpu::title_memory_unmapping(op.at, PAGE);
+                unmapping_pages.push(op.at);
                 physical.holes.remove(&op.at);
                 (op.had, op.own) = (true, lean());
             }
@@ -2224,15 +2249,24 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             op.own = true;
         }
     }
+    for (start, len) in coalesce_page_runs(&mut unmapping_pages, PAGE) {
+        victory_gpu::title_memory_unmapping(start, len);
+    }
     let done = pool::all(ops);
     let mut ok = true;
+    let mut remapped_pages: Vec<usize> = Vec::new();
+    let mut mapped_views: Vec<(usize, usize, u64)> = Vec::new();
     for (op, done) in done {
         match op.slice {
             Some(slice) if done => {
-                // As in `map`.
+                // As in `map`: 先登记 `shown_mut`，再通知 `title_memory_remapped`，最后逐页登记 `title_memory_view`。
                 shown_mut().note(op.at, PAGE, &slice);
-                victory_gpu::title_memory_remapped(op.at, PAGE);
-                victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                remapped_pages.push(op.at);
+                mapped_views.push((
+                    op.at,
+                    slice.section.handle as usize,
+                    (slice.index * PAGE) as u64,
+                ));
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
@@ -2240,6 +2274,12 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             }
             _ => ok &= done,
         }
+    }
+    for (start, len) in coalesce_page_runs(&mut remapped_pages, PAGE) {
+        victory_gpu::title_memory_remapped(start, len);
+    }
+    for (at, section, offset) in mapped_views {
+        victory_gpu::title_memory_view(at, PAGE, section, offset);
     }
     ok
 }
@@ -2577,6 +2617,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     // the single-syscall path below.
     let parallel = side_by_side() > 1 && hit.len() >= 3;
     let mut single_ops: Vec<Op> = Vec::new();
+    let mut single_unmapping: Vec<usize> = Vec::new();
     let mut rest: Vec<usize> = Vec::new();
     for at in hit {
         if parallel
@@ -2588,7 +2629,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             if let Some((size, slice)) = physical.views.remove(&at) {
                 shown_mut().forget(at, size, &slice);
             }
-            victory_gpu::title_memory_unmapping(at, PAGE);
+            single_unmapping.push(at);
             physical.holes.remove(&at);
             single_ops.push(Op {
                 at,
@@ -2599,6 +2640,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         } else {
             rest.push(at);
         }
+    }
+    for (start, len) in coalesce_page_runs(&mut single_unmapping, PAGE) {
+        victory_gpu::title_memory_unmapping(start, len);
     }
     if !single_ops.is_empty() {
         let mut idx = 0;
@@ -2791,6 +2835,37 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesce_page_runs_merges_contiguous_and_deduplicates() {
+        assert_eq!(coalesce_page_runs(&mut [], PAGE), vec![]);
+        assert_eq!(
+            coalesce_page_runs(&mut [0x10_0000], PAGE),
+            vec![(0x10_0000, PAGE)]
+        );
+        // 连续 64 页合并为单个区间（压低 `GUARDS` 写锁 64 倍）。
+        let mut contiguous: Vec<usize> = (0..64).map(|i| 0x40_0000 + i * PAGE).collect();
+        assert_eq!(
+            coalesce_page_runs(&mut contiguous, PAGE),
+            vec![(0x40_0000, 64 * PAGE)]
+        );
+        // 乱序 + 空洞 + 重复页：去重并合并相邻区间，不跨空洞桥接。
+        let mut mixed = vec![
+            0x20_0000 + 5 * PAGE,
+            0x20_0000 + PAGE,
+            0x20_0000,
+            0x20_0000 + PAGE,
+            0x20_0000 + 6 * PAGE,
+            0x20_0000 + 2 * PAGE,
+        ];
+        assert_eq!(
+            coalesce_page_runs(&mut mixed, PAGE),
+            vec![
+                (0x20_0000, 3 * PAGE),
+                (0x20_0000 + 5 * PAGE, 2 * PAGE),
+            ]
+        );
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.

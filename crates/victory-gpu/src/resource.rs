@@ -1235,6 +1235,8 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// 提交期 GPU 写卡与已初始化子资源掩码（内嵌于宿主副本，随副本析构 O(1) 释放）。
+    pub(crate) card: crate::texture::CardState,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1287,6 +1289,8 @@ struct Hosted {
     reduced: std::sync::atomic::AtomicU32,
     /// 最近一次在 `TARGETS_AT` 锁内确认无兼容别名时对应分桶的世代（`0` 表示尚未缓存）。
     no_alias_seen: std::sync::atomic::AtomicU64,
+    /// 宿主 GPU 是否已通过 copy/resolve 写入该纹理（零锁原子标记，替代全局 `HOST_WRITTEN` 互斥集合）。
+    host_written: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -3357,6 +3361,7 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            card: crate::texture::CardState::default(),
         }
     }
 
@@ -3384,6 +3389,7 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            card: crate::texture::CardState::default(),
         }
     }
 }
@@ -3699,8 +3705,9 @@ impl OnDemand {
         let Some(tiled) = &self.0.tiled else {
             return false;
         };
-        // 原始显存高压态下仅允许池内空洞复用，不允许 `tiles` 经 `CreateHeap` 新开 WDDM 瓦片堆。
-        let memory_info = crate::host::host().and_then(|h| h.video_memory());
+        // 原始显存高压态下仅允许池内空洞复用，不允许 `tiles` 经 `CreateHeap` 新开 WDDM 瓦片堆；
+        // 同一提交批次内复用单次 `video_memory()` 采样，避免逐纹理重复 DXGI 内核查询。
+        let memory_info = submission_video_memory();
         let can_grow = room(memory_info) && allow_new_texture_heap_lately();
         let (changed, waiting) = tiled.uploaded(&self.0.texture, held, can_grow);
         if changed {
@@ -3722,6 +3729,51 @@ impl OnDemand {
             crate::descriptor::host::levels_changed(memory);
         }
     }
+}
+
+/// 按提交编号复用本线程的 `video_memory()` 采样，避免单次提交中多个 `OnDemand::uploaded` 重复发起 DXGI 查询。
+#[cfg(windows)]
+fn submission_video_memory() -> Option<[u64; 4]> {
+    let sub = crate::host::submissions().0;
+    thread_local! {
+        static CACHE: std::cell::Cell<(u64, Option<[u64; 4]>)> =
+            const { std::cell::Cell::new((u64::MAX, None)) };
+    }
+    if sub != 0 {
+        let (cached_sub, cached_mem) = CACHE.get();
+        if cached_sub == sub {
+            return cached_mem;
+        }
+    }
+    let mem = crate::host::host().and_then(|h| h.video_memory());
+    if sub != 0 {
+        CACHE.set((sub, mem));
+    }
+    mem
+}
+
+/// 查询标题资源是否已被宿主 GPU copy/resolve 写入（零锁原子读）。
+#[cfg(windows)]
+pub(crate) fn host_written_flag(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    resource(this)
+        .host
+        .host_written
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// 标记标题资源已被宿主 GPU copy/resolve 写入；返回本次是否为首次置位。
+#[cfg(windows)]
+pub(crate) fn mark_host_written(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    !resource(this)
+        .host
+        .host_written
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
 }
 
 /// A texture's console memory and description; `None` for buffers.
@@ -3800,6 +3852,7 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             reduced: std::sync::atomic::AtomicU32::new(0),
             no_alias_seen: std::sync::atomic::AtomicU64::new(0),
+            host_written: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3873,7 +3926,14 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        if self.desc.dimension != BUFFER {
+            let address = std::ptr::from_ref::<Resource>(self) as usize;
+            let was_host_written = self
+                .host
+                .host_written
+                .load(std::sync::atomic::Ordering::Acquire);
+            crate::texture::forget(address, was_host_written);
+        }
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(

@@ -1080,6 +1080,11 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        let mut due = due;
+        if due.len() > 1 {
+            // 按标题内存字节降序调度进 `wide_each`（LPT 调度），大纹理先起跑以压低并行尾延迟。
+            due.sort_unstable_by_key(|a| std::cmp::Reverse(a.memory().1));
+        }
         let groups = group_spans_by_shadow(&mut spans);
         let total = groups.len() + due.len();
         if total == 1 {
@@ -1279,7 +1284,8 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
-        let due = std::mem::take(&mut self.due);
+        let mut due = std::mem::take(&mut self.due);
+        due.sort_unstable_by_key(|a| std::cmp::Reverse(a.memory().1));
         crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);

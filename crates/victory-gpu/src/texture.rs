@@ -91,6 +91,11 @@ pub(crate) struct Staging {
     waiting: std::sync::atomic::AtomicU64,
 }
 
+/// 局部映射纹理在无页重映射变化时的常规复检冷却帧数。
+const PARTIAL_RECHECK_FRAMES: u64 = 30;
+/// 局部映射纹理检测到 `watch::remap_epoch()` 递增时的最短防抖帧数。
+const PARTIAL_REMAP_DEBOUNCE_FRAMES: u64 = 2;
+
 /// What a texture's staging buffer holds: the hash of the memory detiled
 /// (memory not watched), or the write-watch asking it was detiled after.
 #[derive(Default)]
@@ -101,6 +106,8 @@ struct Last {
     incomplete: bool,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// 上次读取局部映射纹理时观测到的 `watch::remap_epoch()`。
+    partial_remap_epoch: u64,
     /// Until this frame a guarded texture is hashed at every check: its
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
@@ -108,6 +115,32 @@ struct Last {
 }
 
 impl Last {
+    /// 判断局部映射纹理在 `frame` 与 `remap_epoch` 下是否仍应跳过复检：
+    /// 若期间 `remap_epoch` 推进且距上次读取至少间隔 `PARTIAL_REMAP_DEBOUNCE_FRAMES` 帧，
+    /// 立即提前结束 30 帧盲等以加速流式高 mip 升清。
+    fn partial_skip(&self, frame: u64, remap_epoch: u64) -> bool {
+        let Some(at) = self.partial else {
+            return false;
+        };
+        if frame < at.saturating_add(PARTIAL_REMAP_DEBOUNCE_FRAMES) {
+            return true;
+        }
+        if remap_epoch != self.partial_remap_epoch {
+            return false;
+        }
+        frame < at.saturating_add(PARTIAL_RECHECK_FRAMES)
+    }
+
+    fn note_partial(&mut self, frame: u64, remap_epoch: u64) {
+        self.partial = Some(frame);
+        self.partial_remap_epoch = remap_epoch;
+    }
+
+    fn clear_partial(&mut self) {
+        self.partial = None;
+        self.partial_remap_epoch = 0;
+    }
+
     /// True when this call produced a new complete staging image.
     /// Write-watched memory has no digest and always converts when due.
     fn convert(&mut self, hash: Option<Digest>, convert: impl FnOnce() -> bool) -> bool {
@@ -167,7 +200,89 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+/// `STAGING` 64 分片 `RwLock` 哈希表：热命中仅持单分片读锁，未命中在锁外完成布局与缓冲分配后再持单分片写锁 double-check 插入。
+const STAGING_SHARDS: usize = 64;
+
+#[inline]
+fn staging_shard_index(resource: usize) -> usize {
+    ((resource.wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> (usize::BITS - 6)) & (STAGING_SHARDS - 1)
+}
+
+enum InsertAction {
+    /// 保留表中现有项并返回现有项（调用方在锁外释放候选值）。
+    KeepExisting,
+    /// 保留表中更新的现有项，不覆写表，但返回候选值供调用方自用。
+    KeepExistingReturnNew,
+    /// 用候选值覆写表项（调用方在锁外释放被替换的旧项）。
+    Replace,
+}
+
+struct ShardedMap<V> {
+    shards: [std::sync::RwLock<crate::host::ByCopy<V>>; STAGING_SHARDS],
+}
+
+impl<V> ShardedMap<V> {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| std::sync::RwLock::new(crate::host::ByCopy::default())),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, key: usize) -> &std::sync::RwLock<crate::host::ByCopy<V>> {
+        &self.shards[staging_shard_index(key)]
+    }
+
+    fn contains(&self, key: usize) -> bool {
+        self.shard(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+    }
+
+    fn remove(&self, key: usize) -> Option<V> {
+        self.shard(key)
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+    }
+}
+
+impl<V: Clone> ShardedMap<V> {
+    fn get_cloned(&self, key: usize) -> Option<V> {
+        self.shard(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    fn insert_double_checked<F>(&self, key: usize, candidate: V, decide: F) -> (V, Option<V>)
+    where
+        F: FnOnce(&V, &V) -> InsertAction,
+    {
+        let mut map = self.shard(key).write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            return match decide(existing, &candidate) {
+                InsertAction::KeepExisting => (existing.clone(), Some(candidate)),
+                InsertAction::KeepExistingReturnNew => (candidate, None),
+                InsertAction::Replace => {
+                    let prev = map.insert(key, candidate.clone());
+                    (candidate, prev)
+                }
+            };
+        }
+        map.insert(key, candidate.clone());
+        (candidate, None)
+    }
+}
+
+static STAGING: std::sync::OnceLock<ShardedMap<Arc<Staging>>> = std::sync::OnceLock::new();
+
+#[inline]
+fn staging_table() -> &'static ShardedMap<Arc<Staging>> {
+    STAGING.get_or_init(ShardedMap::new)
+}
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -192,6 +307,8 @@ unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+/// `THROUGH` 是否非空（空表时免去 `forget` 抢锁）。
+static THROUGH_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -298,6 +415,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
+                THROUGH_ANY.store(true, std::sync::atomic::Ordering::Release);
                 through
             }
         }
@@ -549,11 +667,13 @@ impl Drop for Staging {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
-    let kept = STAGING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(0, |map| map.len() as u64);
+    let kept = STAGING.get().map_or(0, |table| {
+        table
+            .shards
+            .iter()
+            .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).len() as u64)
+            .sum()
+    });
     [STAGED[0].load(Relaxed), STAGED[1].load(Relaxed), kept]
 }
 
@@ -596,15 +716,11 @@ pub(crate) fn idle_ms(over: Option<u64>, computed: u64) -> u64 {
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
-    let emergency = crate::host::emergency_pressure();
-    let idle_frames = if emergency { 1 } else { 4 };
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
+    let Some(table) = STAGING.get() else {
         return;
     };
-    if map.is_empty() {
-        return;
-    }
+    let emergency = crate::host::emergency_pressure();
+    let idle_frames = if emergency { 1 } else { 4 };
     let idle_ms = if emergency {
         0
     } else {
@@ -612,41 +728,37 @@ pub(crate) fn let_go_idle() {
     };
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
-    // running.
+    // running. 待淘汰项收集到分片锁外再析构，避免持分片写锁触发 `pool::STAGING` 归还。
     let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, idle_frames);
-        if !keep {
-            LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
-            went += 1;
-            bytes += s.bytes;
+    let mut dropped: Vec<Arc<Staging>> = Vec::new();
+    for shard in &table.shards {
+        if shard.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            continue;
         }
-        keep
-    });
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, s| {
+            let keep = Arc::strong_count(s) > 1
+                || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, idle_frames);
+            if !keep {
+                LET_GO[0].fetch_add(1, Relaxed);
+                LET_GO[1].fetch_add(s.bytes, Relaxed);
+                went += 1;
+                bytes += s.bytes;
+                dropped.push(s.clone());
+            }
+            keep
+        });
+    }
+    drop(dropped);
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
 }
 
-/// Textures the host GPU wrote by a copy or resolve: their contents are on
-/// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
-/// 是否至少存在一条 `HOST_WRITTEN` 记录（空集快速短路，避免读路径无谓加锁）。
-static HOST_WRITTEN_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     before_card_copy(resource);
-    let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        let inserted = set.get_or_insert_with(Default::default).insert(resource as usize);
-        if inserted {
-            HOST_WRITTEN_ANY.store(true, std::sync::atomic::Ordering::Release);
-        }
-        inserted
-    };
+    let new = crate::resource::mark_host_written(resource);
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
@@ -654,10 +766,9 @@ pub(crate) fn host_written(resource: This) {
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            HOST_WRITTEN_AT_ANY.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -667,6 +778,8 @@ pub(crate) fn host_written(resource: This) {
 /// format).
 static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
     Mutex::new(std::collections::BTreeMap::new());
+/// `HOST_WRITTEN_AT` 是否非空（空集快速短路，避免 `placed_in_host_written` / `forget` 无谓加锁）。
+static HOST_WRITTEN_AT_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -675,6 +788,9 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// card in the other texture, where no shader that reads this view finds
 /// them.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
+    if !HOST_WRITTEN_AT_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let hit = {
         let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
@@ -706,16 +822,9 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 
 /// Whether the host GPU wrote `resource` by a copy or resolve
 /// ([`host_written`]): its host copy cannot be made again from title
-/// memory.
+/// memory. 零锁读取 `Resource.host.host_written` 原子标志。
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    if !HOST_WRITTEN_ANY.load(std::sync::atomic::Ordering::Acquire) {
-        return false;
-    }
-    HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&resource))
+    crate::resource::host_written_flag(resource as This)
 }
 
 /// A list is about to record a write of `resource`'s host copy by a copy or a
@@ -747,113 +856,105 @@ static LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// the same command list recording.
 static NEXT_REC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Per-`HostTexture::serial` submission-time tracking of which subresources
-/// have been initialized (`brought`) and which have been written by GPU
-/// copy/resolve/alias commands (`prev_card` / `last_writer`).
 #[derive(Default)]
-struct CardState {
-    resource: usize,
-    brought: u64,
+struct CardWriters {
     prev_card: u64,
     /// `(list_rec, write_seq, subs)` of the most recent list recording that ran
     /// its deferred card-write step for this texture.
     last_writer: Option<(u64, u64, u64)>,
 }
 
+/// 内嵌于 `HostTexture` 的提交期 GPU 写卡与初始化子资源状态：
+/// - 99.9%+ 未发生 GPU 写卡的标题纹理仅经 `card_written` / `brought` 无锁原子快路径；
+/// - 随 `HostTexture` 析构自动 O(1) 释放，彻底根除全局表泄漏与 `O(N) retain()`。
+#[derive(Default)]
+pub(crate) struct CardState {
+    card_written: std::sync::atomic::AtomicBool,
+    brought: std::sync::atomic::AtomicU64,
+    writers: Mutex<CardWriters>,
+}
+
 impl CardState {
-    fn note_card_write(&mut self, list_rec: u64, write_seq: u64, subs: u64, whole: u64) {
-        match &mut self.last_writer {
+    pub(crate) fn note_card_write(&self, list_rec: u64, write_seq: u64, subs: u64, whole: u64) {
+        let mut guard = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        let w = &mut *guard;
+        match &mut w.last_writer {
             Some((rec, seq, cur)) if *rec == list_rec => {
                 *seq = (*seq).max(write_seq);
                 *cur |= subs;
             }
             other => {
                 if let Some((_, _, old_subs)) = other.take() {
-                    self.prev_card |= old_subs;
+                    w.prev_card |= old_subs;
                 }
                 *other = Some((list_rec, write_seq, subs));
             }
         }
-        self.brought |= whole;
+        if whole != 0 {
+            self.brought.fetch_or(whole, std::sync::atomic::Ordering::Release);
+        }
+        // 在锁内完成 `writers` 与 `brought` 更新后再以 `Release` 置位，
+        // 保证 `skip_mask` 的 `Acquire` 观察到 `true` 时必定可见完整状态。
+        self.card_written.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Returns `(left, card)` for a prelude upload of `mine` subresources
     /// recorded on `list_rec` at `rec_seq`. A list recording's own later card
     /// write does not suppress its own prelude (the prelude executes ahead of
     /// the list), while card writes submitted by earlier list recordings do.
-    fn skip_mask(&self, list_rec: u64, rec_seq: u64, mine: u64) -> (u64, u64) {
-        let own_later = self
+    pub(crate) fn skip_mask(&self, list_rec: u64, rec_seq: u64, mine: u64) -> (u64, u64) {
+        if !self.card_written.load(std::sync::atomic::Ordering::Acquire) {
+            return (0, 0);
+        }
+        let w = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        let own_later = w
             .last_writer
             .is_some_and(|(rec, w_seq, _)| rec == list_rec && rec_seq < w_seq);
         let card = if own_later {
-            self.prev_card
+            w.prev_card
         } else {
-            self.prev_card | self.last_writer.map_or(0, |(_, _, subs)| subs)
+            w.prev_card | w.last_writer.map_or(0, |(_, _, subs)| subs)
         };
-        let left = mine & card & self.brought;
+        let brought = self.brought.load(std::sync::atomic::Ordering::Acquire);
+        let left = mine & card & brought;
         (left, card)
     }
 
-    fn note_brought(&mut self, mask: u64) {
-        self.brought |= mask;
+    pub(crate) fn note_brought(&self, mask: u64) {
+        if mask != 0 {
+            self.brought.fetch_or(mask, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
-static CARD_STATE: Mutex<Option<HashMap<u64, CardState>>> = Mutex::new(None);
 /// `(list_rec, host_texture_raw)` pairs that [`zeros`] initialized whole on
 /// `list_rec` before a subsequent [`card_writes`].
 static ZEROED: Mutex<Option<std::collections::HashSet<(u64, usize)>>> = Mutex::new(None);
 
-fn note_card_write(serial: u64, resource: usize, list_rec: u64, write_seq: u64, subs: u64, whole: u64) {
-    let mut map = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = map
-        .get_or_insert_with(HashMap::new)
-        .entry(serial)
-        .or_insert_with(|| CardState { resource, ..CardState::default() });
-    state.resource = resource;
-    state.note_card_write(list_rec, write_seq, subs, whole);
-}
-
-fn card_skip_mask(serial: u64, list_rec: u64, rec_seq: u64, mine: u64) -> (u64, u64) {
-    let map = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref()
-        .and_then(|m| m.get(&serial))
-        .map_or((0, 0), |s| s.skip_mask(list_rec, rec_seq, mine))
-}
-
-fn note_brought(serial: u64, resource: usize, mask: u64) {
-    if mask == 0 {
-        return;
+/// The title released a texture resource (`BUFFER` resources skip this call in `Resource::drop`).
+pub(crate) fn forget(resource: usize, host_written: bool) {
+    if let Some(table) = STAGING.get()
+        && table.contains(resource)
+    {
+        let removed = table.remove(resource);
+        drop(removed);
     }
-    let mut map = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = map
-        .get_or_insert_with(HashMap::new)
-        .entry(serial)
-        .or_insert_with(|| CardState { resource, ..CardState::default() });
-    state.resource = resource;
-    state.note_brought(mask);
-}
-
-/// The title released a resource.
-pub(crate) fn forget(resource: usize) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&resource);
+    // 仅当该纹理曾被 `host_written` 标记时才清理 `HOST_WRITTEN_AT`（消除 99.9% 普通释放的全局锁与遍历）。
+    if host_written && HOST_WRITTEN_AT_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, d| d.5 != resource);
+        if map.is_empty() {
+            HOST_WRITTEN_AT_ANY.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = set.as_mut() {
-        set.remove(&resource);
-    }
-    // Its memory may be given to other textures now (run 177: most of the
-    // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
-    let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(through) = through.as_mut() {
-        through.remove(&resource);
-    }
-    let mut card = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(card) = card.as_mut() {
-        card.retain(|_, state| state.resource != resource);
+    if THROUGH_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = through.as_mut() {
+            map.remove(&resource);
+            if map.is_empty() {
+                THROUGH_ANY.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 }
 
@@ -1091,7 +1192,7 @@ impl PreludeUpload {
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         let mine = (0..self.staging.footprints.len()).fold(0, |subs, i| subs | sub_bit(self.sub(i)));
-        let (left, card) = card_skip_mask(self.copy.serial, self.list_rec, self.rec_seq, mine);
+        let (left, card) = self.copy.card.skip_mask(self.list_rec, self.rec_seq, mine);
         self.skip[0].store(left, Relaxed);
         self.skip[1].store(card, Relaxed);
         if left != 0 && left == mine {
@@ -1149,7 +1250,7 @@ impl PreludeUpload {
         } else {
             mine & !sub_bit(SUBS)
         };
-        note_brought(self.copy.serial, self.resource, whole & !left);
+        self.copy.card.note_brought(whole & !left);
         Some(first_upload)
     }
 
@@ -1173,7 +1274,7 @@ impl PreludeUpload {
             let _p2_pf = crate::phase2_prof::span(crate::phase2_prof::t::PREL_PREFILL);
             if prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes) {
                 let prefilled_mask = (0..levels.min(SUBS - 1)).fold(0, |subs, level| subs | sub_bit(level));
-                note_brought(self.copy.serial, self.resource, prefilled_mask);
+                self.copy.card.note_brought(prefilled_mask);
                 crate::texlate::whole(self.resource);
             }
         }
@@ -1365,10 +1466,8 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         };
         let whole = if level.is_none() || zeroed { EVERY_SUB } else { 0 };
         let write_seq = NEXT_REC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let serial = copy.serial;
-        let res_key = resource as usize;
         list.defer_host(move || {
-            note_card_write(serial, res_key, list_rec, write_seq, subs, whole);
+            copy.card.note_card_write(list_rec, write_seq, subs, whole);
         });
     }
     let Some(on_demand) = crate::resource::host_tiled(resource) else {
@@ -1643,19 +1742,18 @@ impl Staging {
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
+        let remap_epoch = crate::watch::remap_epoch();
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // 当 `watch::remap_epoch()` 递增且满足 2 帧短防抖时立即提前唤醒复检，否则维持 30 帧保底间隔。
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            if last.partial_skip(frame, remap_epoch) {
                 return 0;
             }
-            last.partial = Some(frame);
+            last.note_partial(frame, remap_epoch);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1674,6 +1772,7 @@ impl Staging {
             }
             return size;
         }
+        last.clear_partial();
         let mut refresh_whole = |tiled: &[u8]| {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1735,6 +1834,7 @@ impl Staging {
     fn fill(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
+        let remap_epoch = crate::watch::remap_epoch();
         let mut there = 0;
         let got = with_read(size, |read| {
             let mut got = 0;
@@ -1751,7 +1851,7 @@ impl Staging {
             }
             got
         });
-        last.partial = Some(crate::frame::current());
+        last.note_partial(crate::frame::current(), remap_epoch);
         UNLOCKED[2].fetch_add(1, Relaxed);
         if got < there.max(self.expected.load(Relaxed)) {
             UNLOCKED[3].fetch_add(1, Relaxed);
@@ -1875,17 +1975,39 @@ fn detile_parts(
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
-    }
+    let Some(table) = STAGING.get() else {
+        return;
+    };
+    let removed = table.remove(resource as usize);
+    drop(removed);
 }
 
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
+    let table = STAGING.get()?;
+    let key = resource as usize;
+    let map = table.shard(key).read().unwrap_or_else(|e| e.into_inner());
+    let (at, len) = map.get(&key)?.memory();
     Some((at as u64, len as u64))
+}
+
+/// 单次分片写锁移除并返回标题纹理的 staging 摘要，合并 `staged()` + `staged_memory()` + `unstage()`：
+/// 返回 `Some((bytes, whole, memory))`，其中 `memory` 仅在 `need_memory` 为真时返回 `Some((at, len))`；
+/// `committed` 检查与 `Arc<Staging>` 析构均在释放分片写锁后执行。
+#[allow(dead_code)]
+pub(crate) fn take_staged_info(
+    resource: This,
+    ask_committed: bool,
+    need_memory: bool,
+) -> Option<(u64, bool, Option<(u64, u64)>)> {
+    let table = STAGING.get()?;
+    let s = table.remove(resource as usize)?;
+    let (at, len) = s.memory();
+    let bytes = len as u64;
+    let whole = !ask_committed || committed(s.memory, len);
+    let memory = need_memory.then_some((at as u64, bytes));
+    drop(s);
+    Some((bytes, whole, memory))
 }
 
 /// Most bytes [`fingerprint`] reads whole. It was 48 KiB, the three windows'
@@ -1931,18 +2053,22 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let staging = map.as_ref()?.get(&(resource as usize))?;
+    let table = STAGING.get()?;
+    let key = resource as usize;
+    let map = table.shard(key).read().unwrap_or_else(|e| e.into_inner());
+    let staging = map.get(&key)?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
 
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
 fn staged_from(resource: This) -> u32 {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref()
-        .and_then(|map| map.get(&(resource as usize)))
-        .map_or(u32::MAX, |s| s.first)
+    let Some(table) = STAGING.get() else {
+        return u32::MAX;
+    };
+    let key = resource as usize;
+    let map = table.shard(key).read().unwrap_or_else(|e| e.into_inner());
+    map.get(&key).map_or(u32::MAX, |s| s.first)
 }
 
 /// Whether the levels from `first` on of `resource`'s host copy were filled
@@ -1990,18 +2116,14 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
+    STAGING.get().is_some_and(|table| table.contains(resource as usize))
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
 /// if the texture has been staged for upload.
 /// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
-    let s = {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-        map.as_ref()?.get(&(resource as usize))?.clone()
-    };
+    let s = STAGING.get()?.get_cloned(resource as usize)?;
     Some((s.read as u64, !ask || committed(s.memory, s.read)))
 }
 
@@ -2168,19 +2290,25 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 }
 
 /// The staging state of a title texture, made on first use.
+/// 热命中仅持 64 分片之一的读锁；未命中时完全在分片锁外完成布局、footprints、
+/// `pool::staging`、`video_memory` 与 `upload_buffer` 分配，随后再持单分片写锁 double-check 插入。
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+    let key = resource as usize;
+    let table = staging_table();
+    let want_first = first.max(copy.base);
+    {
+        let map = table.shard(key).read().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.get(&key)
+            && s.first <= want_first
+            && s.serial == copy.serial
+        {
+            return Some(s.clone());
+        }
+    }
     let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
-        && s.serial == copy.serial
-    {
-        return Some(s.clone());
-    }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
@@ -2283,8 +2411,17 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
     });
-    map.insert(resource as usize, s.clone());
-    Some(s)
+    let (winner, dropped) = table.insert_double_checked(key, s, |existing, cand| {
+        if existing.serial == cand.serial && existing.first <= cand.first {
+            InsertAction::KeepExisting
+        } else if existing.serial > cand.serial {
+            InsertAction::KeepExistingReturnNew
+        } else {
+            InsertAction::Replace
+        }
+    });
+    drop(dropped);
+    Some(winner)
 }
 
 #[cfg(test)]
@@ -2888,7 +3025,11 @@ mod fingerprint_tests {
 
 #[cfg(test)]
 mod card_write_tests {
-    use super::{CardState, EVERY_SUB, sub_bit};
+    use super::{
+        CardState, EVERY_SUB, InsertAction, Last, STAGING_SHARDS, ShardedMap,
+        staging_shard_index, sub_bit, take_staged_info,
+    };
+    use std::sync::{Arc, Barrier};
 
     /// A list's own prelude upload ahead of its card copy runs and initializes
     /// `brought`, while a stale upload recorded earlier on another list (or a
@@ -2896,7 +3037,7 @@ mod card_write_tests {
     /// subresources instead of overwriting what the GPU baked.
     #[test]
     fn stale_cpu_upload_does_not_overwrite_card_written_subresources() {
-        let mut state = CardState { resource: 0x1000, ..CardState::default() };
+        let state = CardState::default();
         let list_a_rec1 = 101u64;
         let list_b_rec1 = 102u64;
         let mine = sub_bit(0) | sub_bit(1);
@@ -2926,5 +3067,151 @@ mod card_write_tests {
         // Any subsequent recording sees both subresources 0 and 1 protected.
         let list_c_rec1 = 104u64;
         assert_eq!(state.skip_mask(list_c_rec1, 25, mine), (mine, mine));
+    }
+
+    /// 内嵌 `CardState` 在未写卡时走零锁快退，随宿主副本析构自动归零无任何全局表残留。
+    #[test]
+    fn embedded_card_state_fast_path_and_drop_zero_residue() {
+        let holder = Arc::new(CardState::default());
+        let weak = Arc::downgrade(&holder);
+        let mine = sub_bit(0) | sub_bit(2);
+
+        // 未发生 GPU 写卡：即使多次 `note_brought`，`skip_mask` 始终零锁快退 `(0, 0)`。
+        holder.note_brought(mine);
+        assert!(!holder.card_written.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(holder.skip_mask(1, 1, mine), (0, 0));
+
+        // 发生写卡后立即可见先前 `note_brought` 累积的掩码。
+        holder.note_card_write(10, 5, sub_bit(2), 0);
+        assert!(holder.card_written.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(holder.skip_mask(11, 1, mine), (sub_bit(2), sub_bit(2)));
+
+        // 宿主副本析构后强引用归零，无全局表持有或泄漏。
+        drop(holder);
+        assert!(weak.upgrade().is_none());
+    }
+
+    /// 64 分片 `ShardedMap` 并发读命中、锁外构造后 double-check 插入与旧 serial 不覆写保护。
+    #[test]
+    fn staging_sharded_map_concurrent_hits_and_double_check() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Entry {
+            serial: u64,
+            first: u32,
+            id: usize,
+        }
+
+        // 对齐地址分布应分散至多个分片（远高于单锁）。
+        let mut shards_hit = [false; STAGING_SHARDS];
+        for i in 0..256usize {
+            let addr = 0x1_0000_0000usize + i * 0x100;
+            shards_hit[staging_shard_index(addr)] = true;
+        }
+        let distinct = shards_hit.iter().filter(|&&b| b).count();
+        assert!(distinct >= 32, "expected wide shard distribution, got {distinct}");
+
+        let table = Arc::new(ShardedMap::<Arc<Entry>>::new());
+        // 同键并发 double-check：8 线程同时插入同一 serial/first，仅 1 个成为表内赢家。
+        const THREADS: usize = 8;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let key = 0x2000_4000usize;
+        let winners: Vec<Arc<Entry>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let table = table.clone();
+                    let barrier = barrier.clone();
+                    s.spawn(move || {
+                        barrier.wait();
+                        let cand = Arc::new(Entry { serial: 7, first: 2, id: t });
+                        let (w, dropped) = table.insert_double_checked(key, cand, |e, c| {
+                            if e.serial == c.serial && e.first <= c.first {
+                                InsertAction::KeepExisting
+                            } else if e.serial > c.serial {
+                                InsertAction::KeepExistingReturnNew
+                            } else {
+                                InsertAction::Replace
+                            }
+                        });
+                        drop(dropped);
+                        w
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let first_id = winners[0].id;
+        assert!(winners.iter().all(|w| w.id == first_id));
+
+        // 并发读命中验证。
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let table = table.clone();
+                s.spawn(move || {
+                    for _ in 0..500 {
+                        let got = table.get_cloned(key).expect("hot hit");
+                        assert_eq!(got.id, first_id);
+                    }
+                });
+            }
+        });
+
+        // 同 serial 但更宽 mip (`first = 0 < 2`) 替换旧项，并返回旧项供锁外释放。
+        let wider = Arc::new(Entry { serial: 7, first: 0, id: 99 });
+        let (w, prev) = table.insert_double_checked(key, wider, |e, c| {
+            if e.serial == c.serial && e.first <= c.first {
+                InsertAction::KeepExisting
+            } else if e.serial > c.serial {
+                InsertAction::KeepExistingReturnNew
+            } else {
+                InsertAction::Replace
+            }
+        });
+        assert_eq!(w.first, 0);
+        assert_eq!(prev.expect("replaced narrower").first, 2);
+
+        // 旧 serial (`serial = 6 < 7`) 不得覆写表内更新项。
+        let stale = Arc::new(Entry { serial: 6, first: 0, id: 100 });
+        let (ret, prev) = table.insert_double_checked(key, stale, |e, c| {
+            if e.serial == c.serial && e.first <= c.first {
+                InsertAction::KeepExisting
+            } else if e.serial > c.serial {
+                InsertAction::KeepExistingReturnNew
+            } else {
+                InsertAction::Replace
+            }
+        });
+        assert_eq!(ret.serial, 6);
+        assert!(prev.is_none());
+        assert_eq!(table.get_cloned(key).unwrap().serial, 7);
+
+        // 移除后表内清空，同时核验 `take_staged_info` 空指针快退安全。
+        assert_eq!(table.remove(key).unwrap().serial, 7);
+        assert!(!table.contains(key));
+        assert_eq!(take_staged_info(std::ptr::null_mut(), false, true), None);
+    }
+
+    /// 局部映射纹理在 `remap_epoch` 递增且过 2 帧防抖后立即提前唤醒，无重映射时保持 30 帧冷却。
+    #[test]
+    fn partial_remap_epoch_wakes_early_after_debounce() {
+        let mut last = Last::default();
+        assert!(!last.partial_skip(100, 10));
+
+        last.note_partial(100, 10);
+        // 同帧或仅隔 1 帧：即使 remap_epoch 已递增，仍受 2 帧短防抖保护。
+        assert!(last.partial_skip(100, 10));
+        assert!(last.partial_skip(101, 10));
+        assert!(last.partial_skip(101, 11));
+
+        // 达到 2 帧防抖且 remap_epoch 递增：立即唤醒提前结束 30 帧盲等。
+        assert!(!last.partial_skip(102, 11));
+
+        // 若 remap_epoch 未变：维持 30 帧常规冷却，直至 frame == 130。
+        assert!(last.partial_skip(102, 10));
+        assert!(last.partial_skip(129, 10));
+        assert!(!last.partial_skip(130, 10));
+
+        // 全提交后清除 partial 状态，后续若再局部映射立即读取。
+        last.clear_partial();
+        assert!(!last.partial_skip(130, 10));
     }
 }

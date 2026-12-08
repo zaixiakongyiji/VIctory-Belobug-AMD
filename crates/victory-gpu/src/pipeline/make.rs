@@ -54,6 +54,11 @@ pub(crate) struct Pending {
     /// The last frame whose wait for it was counted into `waited_us`, plus
     /// one: the recording threads of a frame wait side by side.
     counted_frame: AtomicU64,
+    /// 首次进入同步等待的帧号（加 1 存储，`0` 表示尚未进入过同步等待），
+    /// 让同一帧内并发等待的计算管线共享首次放宽预算，后续帧不再重复触发首帧放宽。
+    first_wait_frame: AtomicU64,
+    /// 该非关键计算管线是否在累计等满首帧保护上限后仍未编完（避免后续连续多帧各硬卡 400 ms）。
+    timed_out: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -97,6 +102,8 @@ impl Pending {
             used: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
             counted_frame: AtomicU64::new(0),
+            first_wait_frame: AtomicU64::new(0),
+            timed_out: AtomicBool::new(false),
         }
     }
 
@@ -548,32 +555,130 @@ fn compute_late_budget() -> Duration {
     })
 }
 
+/// 首次遭遇尚未编完的晚到计算管线时的保底单次等待上限（毫秒），
+/// 避免新区域蒙皮/形变/烘焙管线在常规 400 ms 阈值处被截断丢派发。
+const FIRST_COMPUTE_WAIT_MIN_MS: u64 = 2_500;
+
+/// 计算单次计算管线等待的本帧预算与跨线程共享策略：
+/// - 关键计算管线（前 180 帧或头模着色器 `61e54e90adccaf6a`）：完整保留 `compute_budget` 且独占不共享；
+/// - 首次遭遇的新计算管线：放宽至 `compute_budget.min(late.max(2500 ms))` 且独占，尽量一次编成 `made=true`；
+/// - 极端超长/异常卡死导致首帧等满仍未编完：后续帧直接返回 0（交由后台异步完成），避免连续 18 帧硬卡。
+fn compute_wait_policy(
+    critical_compute: bool,
+    first_encounter: bool,
+    timed_out_before: bool,
+    compute_budget: Duration,
+    late_budget: Duration,
+    shared_on: bool,
+) -> (Duration, bool) {
+    if compute_budget.is_zero() {
+        return (Duration::ZERO, false);
+    }
+    if critical_compute {
+        return (compute_budget, false);
+    }
+    let base_late = if late_budget.is_zero() {
+        compute_budget
+    } else {
+        compute_budget.min(late_budget)
+    };
+    if first_encounter {
+        let relaxed = base_late
+            .max(Duration::from_millis(FIRST_COMPUTE_WAIT_MIN_MS))
+            .min(compute_budget);
+        return (relaxed, false);
+    }
+    if timed_out_before {
+        return (Duration::ZERO, false);
+    }
+    (base_late, shared_on)
+}
+
+/// 当等待线程需要某条计算管线、且该任务仍在队列中尚未被任何后台 worker 领走时，
+/// 由等待线程直接就地窃取并同步完成编译，消除排队在图形 PSO 之后干睡超时的饥饿。
+fn try_steal_and_compile_with(
+    queue_lock: &Mutex<Queue>,
+    waiting: &AtomicU64,
+    p: &Arc<Pending>,
+    notify_drain: bool,
+) -> bool {
+    let stolen = {
+        let mut queue = queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        queue.steal(p)
+    };
+    if !stolen {
+        return false;
+    }
+    let started = Instant::now();
+    p.make();
+    let elapsed = started.elapsed();
+    if waiting.fetch_sub(1, Ordering::Relaxed) == 1 {
+        if notify_drain {
+            drained();
+        }
+    } else if notify_drain {
+        super::library::save(false);
+    }
+    if elapsed > Duration::from_millis(50) {
+        tracing::info!(
+            ms = elapsed.as_millis() as u64,
+            made = p.made.get().is_some_and(Option::is_some),
+            stolen = true,
+            shaders = ?p.shaders,
+            "a compute dispatch compiled its host pipeline inline after stealing it from the queue"
+        );
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        crate::copystat::C::PipelineWaitUs,
+        elapsed.as_micros() as u64,
+    );
+    true
+}
+
+fn try_steal_and_compile(p: &Arc<Pending>) -> bool {
+    try_steal_and_compile_with(&QUEUE, &WAITING, p, true)
+}
+
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let compute = p.compute && !compute_budget().is_zero();
+    if compute && try_steal_and_compile(p) {
+        return;
+    }
     let screen = !compute && p.screen && !screen_budget().is_zero();
     // Critical once-only compute passes (startup world frames and the character
     // head blend-shape map `61e54e90adccaf6a`) always keep the full exclusive
-    // compute wait budget (`VICTORY_COMPUTE_WAIT_MS`). Later gameplay effect
-    // shaders use a capped shared budget so a single slow shader compiles in the
-    // background without freezing gameplay for 5 seconds.
+    // compute wait budget (`VICTORY_COMPUTE_WAIT_MS`). Later gameplay compute
+    // shaders get a one-time relaxed first-encounter budget when a worker is
+    // already compiling them, then fall back to non-blocking background finish
+    // if an extreme shader still exceeds that cap.
     let critical_compute = compute
         && (frame < 180
             || p.shaders
                 .iter()
                 .any(|s| s.hash == "61e54e90adccaf6a"));
     let (bucket, budget, shared) = if compute {
-        let b = if critical_compute {
-            compute_budget()
-        } else {
-            let late = compute_late_budget();
-            if late.is_zero() {
-                compute_budget()
-            } else {
-                compute_budget().min(late)
-            }
+        let frame_tag = frame.wrapping_add(1).max(1);
+        let first_encounter = match p.first_wait_frame.compare_exchange(
+            0,
+            frame_tag,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(prev) => prev == frame_tag,
         };
-        (2usize, b, !critical_compute && shared_budget())
+        let timed_out_before = p.timed_out.load(Ordering::Acquire);
+        let (b, s) = compute_wait_policy(
+            critical_compute,
+            first_encounter,
+            timed_out_before,
+            compute_budget(),
+            compute_late_budget(),
+            shared_budget(),
+        );
+        (2usize, b, s)
     } else if screen {
         (1usize, screen_budget(), shared_budget())
     } else {
@@ -583,6 +688,13 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     wait_in_bucket(p, frame, bucket, budget, shared, compute, screen);
+    if compute && !critical_compute && p.made.get().is_none() {
+        let relaxed_floor = Duration::from_millis(FIRST_COMPUTE_WAIT_MIN_MS).min(compute_budget());
+        let waited_total = Duration::from_micros(p.waited_us.load(Ordering::Relaxed));
+        if waited_total >= relaxed_floor {
+            p.timed_out.store(true, Ordering::Release);
+        }
+    }
 }
 
 fn wait_in_bucket(
@@ -708,6 +820,8 @@ struct Queue {
     /// Requested passes over the screen: before regular graphics, and taken by
     /// [`SCREEN_WORKERS`] alongside [`Queue::compute`].
     screen: VecDeque<Arc<Pending>>,
+    /// Prewarmed non-slow compute pipelines: prioritized ahead of graphics early prewarm.
+    early_compute: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -721,6 +835,7 @@ impl Queue {
         Self {
             compute: VecDeque::new(),
             screen: VecDeque::new(),
+            early_compute: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
@@ -740,7 +855,7 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.compute && !compute_budget().is_zero() {
+        if priority == REQUESTED && p.compute {
             self.compute.push_back(p.clone());
         } else if priority == REQUESTED && p.screen && !screen_budget().is_zero() {
             self.screen.push_back(p.clone());
@@ -748,20 +863,48 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
+        } else if p.compute {
+            self.early_compute.push_back(p.clone());
         } else {
             self.early.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
     }
 
+    /// 若 `target` 仍在队列中尚未被任何 worker 领走（`EARLY` 或 `REQUESTED`），
+    /// 则置为 `MAKING` 并移出高优队列，返回 `true` 交由当前等待线程就地助编。
+    fn steal(&mut self, target: &Arc<Pending>) -> bool {
+        let state = target.queue_state.load(Ordering::Relaxed);
+        if state == NOT_QUEUED || state >= MAKING || target.made.get().is_some() {
+            return false;
+        }
+        target.queue_state.store(MAKING, Ordering::Relaxed);
+        let not_target = |p: &Arc<Pending>| !Arc::ptr_eq(p, target);
+        self.compute.retain(not_target);
+        if state == REQUESTED {
+            self.screen.retain(not_target);
+            self.requested.retain(not_target);
+        } else {
+            self.early_compute.retain(not_target);
+        }
+        true
+    }
+
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        // An early entry can have been promoted and claimed already.
-        let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
-            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+        // 已由等待线程窃取（`MAKING`）或已晋升的重复条目直接跳过，绝不重复编译或重复扣减 `WAITING`。
+        let take_ready = |list: &mut VecDeque<Arc<Pending>>| {
+            std::iter::from_fn(|| list.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) < MAKING)
         };
-        let mut p = self.compute.pop_front().or_else(|| self.screen.pop_front());
+        let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
+            std::iter::from_fn(|| list.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+        };
+        let mut p = take_ready(&mut self.compute).or_else(|| take_ready(&mut self.screen));
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = take_ready(&mut self.requested)
+                .or_else(|| unclaimed(&mut self.early_compute))
+                .or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -796,7 +939,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let is_screen = priority == REQUESTED
-        && ((p.screen && !screen_budget().is_zero()) || (p.compute && !compute_budget().is_zero()));
+        && ((p.screen && !screen_budget().is_zero()) || p.compute);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
@@ -1079,5 +1222,132 @@ mod tests {
                 "waited again in frame {frame}"
             );
         }
+    }
+
+    /// 请求态计算管线严格优先于全屏 Pass 与普通图形 PSO；预热态计算管线优先于图形预热。
+    #[test]
+    fn compute_pipelines_preempt_screen_and_graphics_in_queue() {
+        let make_pending = |screen: bool, compute: bool| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.screen = screen;
+            p.compute = compute;
+            Arc::new(p)
+        };
+        let early_gfx = make_pending(false, false);
+        let early_cs = make_pending(false, true);
+        let req_gfx = make_pending(false, false);
+        let req_screen = make_pending(true, false);
+        let req_cs = make_pending(false, true);
+
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&early_gfx, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&early_cs, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&req_gfx, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&req_screen, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&req_cs, REQUESTED, false), Some(true));
+
+        // 严格顺序：`req_cs` > `req_screen` > `req_gfx` > `early_cs` > `early_gfx`。
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &req_cs));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &req_screen));
+        assert!(queue.pop(true, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &req_gfx));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early_cs));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early_gfx));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// 等待线程就地窃取仍在队列中的计算管线：置 `MAKING`、防 worker 重复领走，且未入队项不可被窃取。
+    #[test]
+    fn queue_steal_claims_pending_compute_once_and_skips_worker_duplicate() {
+        let make_compute = || {
+            let mut p = Pending::new(Vec::new(), None);
+            p.compute = true;
+            Arc::new(p)
+        };
+        let not_queued = make_compute();
+        let req_cs = make_compute();
+        let promoted_cs = make_compute();
+        let gfx = Arc::new(Pending::new(Vec::new(), None));
+
+        let mut queue = Queue::new();
+        assert!(!queue.steal(&not_queued));
+
+        assert_eq!(queue.push_as(&promoted_cs, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&promoted_cs, REQUESTED, true), Some(false));
+        assert_eq!(queue.push_as(&req_cs, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&gfx, REQUESTED, false), Some(true));
+
+        // 窃取 `req_cs` 与 `promoted_cs` 各成功一次，二次窃取返回 false。
+        assert!(queue.steal(&req_cs));
+        assert!(!queue.steal(&req_cs));
+        assert_eq!(req_cs.queue_state.load(Ordering::Relaxed), MAKING);
+
+        assert!(queue.steal(&promoted_cs));
+        assert!(!queue.steal(&promoted_cs));
+        assert_eq!(promoted_cs.queue_state.load(Ordering::Relaxed), MAKING);
+
+        // worker 消费时跳过已被窃取的条目（包括 `slow` 中的旧引用），只拿到 `gfx`。
+        assert!(queue.pop(true, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &gfx));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// 等待线程调用 `try_steal_and_compile_with` 就地完成编译并精准归还 `waiting` 计数。
+    #[test]
+    fn try_steal_and_compile_runs_inline_and_restores_waiting() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.compute = true;
+        let p = Arc::new(p);
+
+        let queue_lock = Mutex::new(Queue::new());
+        let waiting = AtomicU64::new(0);
+        {
+            let mut queue = queue_lock.lock().unwrap();
+            assert_eq!(queue.push_as(&p, REQUESTED, false), Some(true));
+            waiting.fetch_add(1, Ordering::Relaxed);
+        }
+        assert!(try_steal_and_compile_with(&queue_lock, &waiting, &p, false));
+        assert!(matches!(p.made.get(), Some(None)));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
+        // 二次尝试不再窃取，计数保持为 0。
+        assert!(!try_steal_and_compile_with(&queue_lock, &waiting, &p, false));
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
+    }
+
+    /// 首次遭遇晚到计算管线放宽至 >=2500ms（受 `compute_budget` 上限约束），首帧超时后后续帧不再连续硬卡；
+    /// 关键计算管线（前 180 帧/头模）始终完整保留 `compute_budget`。
+    #[test]
+    fn compute_wait_policy_relaxes_first_encounter_and_suppresses_repeat_stalls() {
+        let full = Duration::from_millis(5_000);
+        let late = Duration::from_millis(400);
+
+        // 关键计算管线（前 180 帧 / 头模）：始终满额 5000ms、独占，不受 `timed_out_before` 影响。
+        assert_eq!(compute_wait_policy(true, true, false, full, late, true), (full, false));
+        assert_eq!(compute_wait_policy(true, false, true, full, late, true), (full, false));
+
+        // 首次遭遇晚到计算管线：放宽至 max(400ms, 2500ms) = 2500ms，独占完成一次编译。
+        assert_eq!(
+            compute_wait_policy(false, true, false, full, late, true),
+            (Duration::from_millis(FIRST_COMPUTE_WAIT_MIN_MS), false)
+        );
+        // 若 `compute_budget` 低于 2500ms，则按 `compute_budget` 封顶。
+        assert_eq!(
+            compute_wait_policy(false, true, false, Duration::from_millis(1_200), late, true),
+            (Duration::from_millis(1_200), false)
+        );
+
+        // 首帧未满额超时时仍保留常规 late 预算；一旦标记超时则后续帧退至 0ms 交后台完成。
+        assert_eq!(compute_wait_policy(false, false, false, full, late, true), (late, true));
+        assert_eq!(
+            compute_wait_policy(false, false, true, full, late, true),
+            (Duration::ZERO, false)
+        );
+
+        // 关闭计算等待时一律 0ms。
+        assert_eq!(
+            compute_wait_policy(false, true, false, Duration::ZERO, late, true),
+            (Duration::ZERO, false)
+        );
     }
 }

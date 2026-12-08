@@ -37,6 +37,18 @@ param(
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
+# 多核大内存机（>= 12 逻辑线程且 > 32 GiB RAM，与 residency::limited_host_ram() 对齐）默认启用 4 条管线编译线程；
+# 16–32 GiB 内存机保持 3 条以守住主机内存余量。
+$hostRamBytes = [uint64]0
+try {
+    $osMem = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+    if ($osMem -and $osMem.TotalVisibleMemorySize) {
+        $hostRamBytes = [uint64]$osMem.TotalVisibleMemorySize * 1024
+    }
+} catch {}
+$limitedHostRam = ($env:VICTORY_RESIDENCY_LIMITED -eq '1') -or ($hostRamBytes -le [uint64]32GB)
+$pipelineWorkers = if ([Environment]::ProcessorCount -ge 12 -and -not $limitedHostRam) { '4' } else { '3' }
+
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
@@ -45,8 +57,8 @@ $settings = @{
     VICTORY_FILE_PHYSICAL = '0'; VICTORY_RESIDENCY = '1'; VICTORY_SEGMENT_TIGHT = '92'
     VICTORY_SWEEP_ASYNC = '1'; VICTORY_LIBRARY = '1'; VICTORY_LIBRARY_STORE_LATER = '1'; VICTORY_LIBRARY_SAVE_S = '60'
     VICTORY_SKIP_PIPELINES = '240cb516c1af0bc3'
-    # Keep compute wait at 5000ms (400ms late) so character/skinning compute pipelines never time out; cap workers at 3 on 8C/16T CPUs.
-    VICTORY_PIPELINE_WORKERS = '3'; VICTORY_SCREEN_WAIT_MS = '500'; VICTORY_COMPUTE_WAIT_MS = '5000'; VICTORY_COMPUTE_LATE_WAIT_MS = '400'
+    # Keep compute wait at 5000ms (400ms late) so character/skinning compute pipelines never time out; use 4 workers on >=12T & >32GB RAM hosts, else 3.
+    VICTORY_PIPELINE_WORKERS = $pipelineWorkers; VICTORY_SCREEN_WAIT_MS = '500'; VICTORY_COMPUTE_WAIT_MS = '5000'; VICTORY_COMPUTE_LATE_WAIT_MS = '400'
     # Cap regular graphics pipeline wait budget to 40ms/frame (leaves SCREEN=500ms and COMPUTE=5000ms/400ms untouched).
     VICTORY_PIPELINE_WAIT_MS = '40'
     # Keep MakeResident/mapped waits on textures & texture heaps while exempting plain buffers (avoids buffer residency stalls).

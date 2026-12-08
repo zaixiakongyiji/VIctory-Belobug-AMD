@@ -1237,8 +1237,8 @@ pub(crate) struct HostTexture {
     flags: u32,
     /// 提交期 GPU 写卡与已初始化子资源掩码（内嵌于宿主副本，随副本析构 O(1) 释放）。
     pub(crate) card: crate::texture::CardState,
-    /// 该纹理在 64 MiB 纹理池中的所属块号（非池化/保留纹理为 `None`），供聚块驱逐优先排空尾块。
-    pool_block: Option<usize>,
+    /// 从纹理池（64 MiB 大池或 16 MiB 小池）分配时的编码块号（[`crate::pool::encode_pool_block`]），独立提交为 `None`。
+    pool_block: Option<u32>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1293,7 +1293,7 @@ struct Hosted {
     no_alias_seen: std::sync::atomic::AtomicU64,
     /// 宿主 GPU 是否已通过 copy/resolve 写入该纹理（零锁原子标记，替代全局 `HOST_WRITTEN` 互斥集合）。
     host_written: std::sync::atomic::AtomicBool,
-    /// 当前活跃宿主副本所在的 64 MiB 纹理池块号（无副本或非池化时为 `u32::MAX`），供 `let_go_idle` 无锁读取。
+    /// 当前活跃宿主副本所在的纹理池编码块号（大池/小池由最高位区分，无副本或非池化时为 `u32::MAX`），供 `let_go_idle` 无锁读取。
     pool_block: std::sync::atomic::AtomicU32,
     /// 是否正登记于 `REDUCED_QUEUE` 待显存恢复后自动升清（析构快速跳过锁检查）。
     in_reduced_queue: std::sync::atomic::AtomicBool,
@@ -2053,10 +2053,7 @@ fn hosted_outcome(this: This, make: bool) -> HostedOutcome {
                 KINDS[5].fetch_add(host.bytes, Relaxed);
             }
             KINDS[6].fetch_add(1, Relaxed);
-            let block_u32 = host
-                .pool_block
-                .and_then(|b| u32::try_from(b).ok())
-                .unwrap_or(u32::MAX);
+            let block_u32 = host.pool_block.unwrap_or(u32::MAX);
             *made = Some((std::sync::Arc::new(host), twin));
             r.host.pool_block.store(block_u32, Relaxed);
             r.host.has_host.store(true, std::sync::atomic::Ordering::Release);
@@ -2453,6 +2450,13 @@ static REDUCED_QUEUE: std::sync::LazyLock<std::sync::Mutex<ReducedQueue>> =
 /// `REDUCED_QUEUE` 当前待恢复纹理数量的无锁快检镜像（稳态无降级纹理时零加锁跳过）。
 #[cfg(windows)]
 static REDUCED_QUEUED_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 返回 `REDUCED_QUEUE` 当前待自动升清的降级纹理实时深度，供周期遥测日志输出。
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn reduced_queued_len() -> usize {
+    REDUCED_QUEUED_LEN.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The texture placed at `address` with description `desc` is to be made
 /// without its `levels` largest levels (the card has no room for it whole).
@@ -3089,23 +3093,54 @@ fn can_evict_host_copy(
         && com_refs == 1
 }
 
-/// 计算高压驱逐阶段一的排序键 `(尾块优先级, 反转空闲 MiB, 最久未用时间戳)`：
-/// - 空闲 `>= 32 MiB`（半空以上）的非空 64 MiB 块排最前（tier 0），且越接近 64 MiB 排越前，
-///   集中清干少量最空尾块以促成 `whole(BLOCK)` 真正归还 WDDM 显存堆；
-/// - 空闲 `[16 MiB, 32 MiB)` 的非空块次之（tier 1）；
-/// - 高密块（`< 16 MiB` 空闲）与非池化独立纹理按纯 LRU 年龄排序（tier 2）。
+/// 计算大小双池驱逐阶段一的排序键 `(尾块优先级, 反转空闲指标, 最久未用时间戳)`：
+/// - **Tier 0**：64 MiB 大纹理池中空闲 `>= 32 MiB`（半空以上）的稀疏尾块排最前，按空闲 MiB 降序，
+///   清空 1 块即可向 WDDM 归还整整 64 MiB 物理显存；
+/// - **Tier 1**：64 MiB 大池 `[16, 32) MiB` 空闲块与 16 MiB 小池 `>= 8 MiB`（半空以上）尾块次之，按空闲占比降序；
+/// - **Tier 2**：高密块与非池化独立纹理按纯 LRU 年龄排序。
 #[cfg(windows)]
 #[inline]
-fn eviction_sort_key(block_free_bytes: u64, used_low32: u32) -> (u8, u64, u32) {
-    const HALF_EMPTY: u64 = 32 << 20;
-    const QUARTER_EMPTY: u64 = 16 << 20;
-    if block_free_bytes >= HALF_EMPTY {
-        (0, u64::MAX - (block_free_bytes >> 20), used_low32)
-    } else if block_free_bytes >= QUARTER_EMPTY {
-        (1, u64::MAX - (block_free_bytes >> 20), used_low32)
+fn eviction_sort_key_for_pool(
+    encoded_block: u32,
+    block_free: &crate::pool::BlockFreeSnapshot,
+    used_low32: u32,
+) -> (u8, u64, u32) {
+    const LARGE_HALF_EMPTY: u64 = 32 << 20;
+    const LARGE_QUARTER_EMPTY: u64 = 16 << 20;
+    const SMALL_HALF_EMPTY: u64 = crate::pool::BLOCK_SMALL / 2;
+    let Some((is_small, free_bytes)) = block_free.free_for(encoded_block) else {
+        return (2, 0, used_low32);
+    };
+    if !is_small {
+        if free_bytes >= LARGE_HALF_EMPTY {
+            (0, u64::MAX - (free_bytes >> 20), used_low32)
+        } else if free_bytes >= LARGE_QUARTER_EMPTY {
+            let pct = free_bytes.saturating_mul(100) / (64 << 20);
+            (1, u64::MAX - pct, used_low32)
+        } else {
+            (2, 0, used_low32)
+        }
+    } else if free_bytes >= SMALL_HALF_EMPTY {
+        let pct = free_bytes.saturating_mul(100) / crate::pool::BLOCK_SMALL;
+        (1, u64::MAX - pct, used_low32)
     } else {
         (2, 0, used_low32)
     }
+}
+
+#[cfg(all(windows, test))]
+#[inline]
+fn eviction_sort_key(block_free_bytes: u64, used_low32: u32) -> (u8, u64, u32) {
+    let snap = crate::pool::BlockFreeSnapshot {
+        large: vec![block_free_bytes],
+        small: Vec::new(),
+    };
+    let blk = if block_free_bytes > 0 {
+        crate::pool::encode_pool_block(0, false)
+    } else {
+        u32::MAX
+    };
+    eviction_sort_key_for_pool(blk, &snap, used_low32)
 }
 
 pub(crate) fn let_go_idle() {
@@ -3163,12 +3198,8 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    // 在获取 `LIVE_TEXTURES` 之前非阻塞采样 64 MiB 纹理池各块空闲字节，严禁形成锁序环。
-    let block_free = if most != u64::MAX {
-        crate::pool::try_block_free_bytes()
-    } else {
-        Vec::new()
-    };
+    // 在获取 `LIVE_TEXTURES` 之前非阻塞采样大小双纹理池各块空闲字节（高压与非压力态均按块聚拢排空），严禁形成锁序环。
+    let block_free = crate::pool::try_block_free_bytes();
     // 仅遍历活副本索引 `LIVE_TEXTURES`（避开 90%+ `made.is_none()` 死壳与诊断 `TEXTURES` 长锁）；
     // 紧急或高压态阻塞获取（`LIVE_TEXTURES` 仅由 ~100 ns 的插入/移除持有，绝不被 `census` 占用），
     // 防止高压清扫被并发创建短暂碰撞而白白跳过一整拍；常规非压力态仍用 `try_lock`。
@@ -3191,56 +3222,6 @@ pub(crate) fn let_go_idle() {
     let mut pressure_scanned = 0usize;
     // 收集本轮驱逐或发现已变 `None` 的惰性残留，待迭代结束后在释放 `LIVE_TEXTURES` 前统一移除。
     let mut to_remove: Vec<usize> = Vec::new();
-    // 阶段一：在独立 `SWEEP_SCAN_BUDGET_US`（1.5 ms）预算内扫查有界活副本窗口并按尾块聚块优先 + LRU 排序；
-    // 阶段一不获取 `HOST_WRITTEN` 互斥锁（留待阶段二二次核验），彻底避免扫表阶段饿死后续驱逐循环。
-    let mut by_age: Vec<((u8, u64, u32), usize)> = Vec::new();
-    if most != u64::MAX {
-        if full_len > 0 {
-            let scan_began = std::time::Instant::now();
-            let start_from = PRESSURE_FROM.load(Relaxed);
-            let mut last_at = None;
-            let mut broke_at = None;
-            for at in sweep_window(&live, start_from, LIVE_PRESSURE_SWEEP_WINDOW) {
-                if pressure_scanned > 0
-                    && (pressure_scanned & 63) == 0
-                    && sweep_phase_budget_exceeded(
-                        scan_began.elapsed().as_micros() as u64,
-                        SWEEP_SCAN_BUDGET_US,
-                        emergency,
-                    )
-                {
-                    broke_at = Some(at);
-                    break;
-                }
-                pressure_scanned += 1;
-                last_at = Some(at);
-                // SAFETY: 资源在 `Drop for Resource` 释放内存前必先获取 `LIVE_TEXTURES` 锁移除自身。
-                let r = unsafe { &*(at as *const Resource) };
-                if !r.host.has_host.load(std::sync::atomic::Ordering::Acquire) {
-                    to_remove.push(at);
-                    continue;
-                }
-                let used = r.host.used.load(Relaxed);
-                if used != 0
-                    && fills(&r.desc)
-                    && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-                {
-                    let blk = r.host.pool_block.load(Relaxed);
-                    let free_bytes = if blk != u32::MAX {
-                        block_free.get(blk as usize).copied().unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    by_age.push((eviction_sort_key(free_bytes, (used & 0xffff_ffff) as u32), at));
-                }
-            }
-            let next_from = next_sweep_cursor(full_len, pressure_scanned, last_at, broke_at);
-            PRESSURE_FROM.store(next_from, Relaxed);
-            by_age.sort_unstable();
-        } else {
-            PRESSURE_FROM.store(0, Relaxed);
-        }
-    }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next (`VICTORY_TEXTURE_SWEEP=whole`: all each time).
     const PART: usize = 8192;
@@ -3248,25 +3229,82 @@ pub(crate) fn let_go_idle() {
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let unpressured = most == u64::MAX;
-    let part = if !unpressured {
-        0
-    } else if whole || idle_ms < 60_000 {
-        full_len
-    } else {
-        PART
-    };
-    let from = if unpressured { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0usize;
-    let mut unpressured_last = None;
-    let mut unpressured_broke = None;
-    let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
+    // 阶段一：在独立 `SWEEP_SCAN_BUDGET_US`（1.5 ms）预算内扫查有界活副本窗口，
+    // 收集已满足淘汰条件的候选并按双池稀疏尾块优先（64 MiB 大尾块 > 16 MiB 小尾块 > 高密 LRU）排序；
+    // 高压与非压力态共用同一聚块排序，使离开区域后的稀疏 64 MiB 大块可真正整块排空归还 WDDM。
+    let mut candidates: Vec<((u8, u64, u32), usize, bool)> = Vec::new();
+    if full_len > 0 {
+        let scan_began = std::time::Instant::now();
+        let (start_from, scan_limit) = if !unpressured {
+            (PRESSURE_FROM.load(Relaxed), LIVE_PRESSURE_SWEEP_WINDOW)
+        } else {
+            let part = if whole || idle_ms < 60_000 { full_len } else { PART };
+            (FROM.load(Relaxed), part)
+        };
+        let mut scanned = 0usize;
+        let mut last_at = None;
+        let mut broke_at = None;
+        for at in sweep_window(&live, start_from, scan_limit) {
+            if scanned > 0
+                && (scanned & 63) == 0
+                && sweep_phase_budget_exceeded(
+                    scan_began.elapsed().as_micros() as u64,
+                    SWEEP_SCAN_BUDGET_US,
+                    emergency,
+                )
+            {
+                broke_at = Some(at);
+                break;
+            }
+            scanned += 1;
+            last_at = Some(at);
+            // SAFETY: 资源在 `Drop for Resource` 释放内存前必先获取 `LIVE_TEXTURES` 锁移除自身。
+            let r = unsafe { &*(at as *const Resource) };
+            if !r.host.has_host.load(std::sync::atomic::Ordering::Acquire) {
+                to_remove.push(at);
+                continue;
+            }
+            let used = r.host.used.load(Relaxed);
+            if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+                continue;
+            }
+            let long_idle = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
+            let stale = !long_idle
+                && idle_ms > STALE_MS
+                && stale_checks < STALE_CHECKS
+                && r.host.placed.load(Relaxed)
+                && crate::host::long_ago(used, STALE_MS, IDLE_FRAMES)
+                && {
+                    stale_checks += 1;
+                    !crate::texture::committed(r.data().cast_const(), 1)
+                };
+            if long_idle || stale {
+                let blk = r.host.pool_block.load(Relaxed);
+                let key = eviction_sort_key_for_pool(blk, &block_free, (used & 0xffff_ffff) as u32);
+                candidates.push((key, at, stale));
+            }
+        }
+        let next_from = next_sweep_cursor(full_len, scanned, last_at, broke_at);
+        if !unpressured {
+            pressure_scanned = scanned;
+            PRESSURE_FROM.store(next_from, Relaxed);
+        } else {
+            FROM.store(next_from, Relaxed);
+        }
+        candidates.sort_unstable_by_key(|&(key, _, _)| key);
+    } else if !unpressured {
+        PRESSURE_FROM.store(0, Relaxed);
+    } else {
+        FROM.store(0, Relaxed);
+    }
+    let mut lock_checks = 0usize;
     // 阶段二独立计时：确保即使阶段一扫描与排序耗尽其预算，真正执行驱逐的循环仍完整享有 `SWEEP_LOCK_BUDGET_US`。
     let evict_began = std::time::Instant::now();
     let mut evict_cut = false;
     // 先收集待淘汰宿主纹理，待释放全局 `LIVE_TEXTURES` 锁后再统一 `retire`，避免持锁同步 Drop 争抢 D3D12/池锁。
     let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
-    for at in sweep_window(&live, from, part).chain(by_age.iter().map(|&(_, at)| at)) {
+    for (looked, &(_, at, stale)) in candidates.iter().enumerate() {
         if bytes >= most {
             break;
         }
@@ -3282,16 +3320,10 @@ pub(crate) fn let_go_idle() {
                 emergency,
             )
         {
-            if unpressured {
-                unpressured_broke = Some(at);
-            } else {
+            if !unpressured {
                 evict_cut = true;
             }
             break;
-        }
-        looked += 1;
-        if unpressured {
-            unpressured_last = Some(at);
         }
         // SAFETY: 资源在释放内存前必先在 `Drop for Resource` 中获取 `LIVE_TEXTURES` 锁移除自身，
         // 本循环全程持有 `LIVE_TEXTURES` 锁，因此表内地址指向的 `Resource` 必存活。
@@ -3300,27 +3332,13 @@ pub(crate) fn let_go_idle() {
             to_remove.push(at);
             continue;
         }
-        // (Without its lock first: most were used lately or have none.)
-        let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
-            continue;
-        }
-        // A placed texture whose title memory is gone (its first page, where
-        // the smallest levels lie, is not committed any more) is not drawn
-        // again as it is: its copy goes after `STALE_MS`, not the minutes an
-        // idle one is kept while the card has room (the beach save held ~600
-        // MB of them, each byte video memory and as much commit).
-        let stale = idle_ms > STALE_MS
-            && stale_checks < STALE_CHECKS
-            && r.host.placed.load(Relaxed)
-            && crate::host::long_ago(used, STALE_MS, IDLE_FRAMES)
-            && !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-            && {
-                stale_checks += 1;
-                !crate::texture::committed(r.data().cast_const(), 1)
-            };
         let idle_here = if stale { STALE_MS } else { idle_ms };
-        if !crate::host::long_ago(used, idle_here, IDLE_FRAMES) {
+        let used = r.host.used.load(Relaxed);
+        if used == 0
+            || !fills(&r.desc)
+            || crate::texture::host_wrote(at)
+            || !crate::host::long_ago(used, idle_here, IDLE_FRAMES)
+        {
             continue;
         }
         lock_checks += 1;
@@ -3378,10 +3396,6 @@ pub(crate) fn let_go_idle() {
             }
             to_retire.push(host);
         }
-    }
-    if unpressured {
-        let next_from = next_sweep_cursor(full_len, looked, unpressured_last, unpressured_broke);
-        FROM.store(next_from, Relaxed);
     }
     for at in to_remove {
         // SAFETY: `at` 仍位于 `live` 内且本线程全程持有 `LIVE_TEXTURES` 锁，`Drop for Resource` 尚未释放它。
@@ -3747,7 +3761,7 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 /// VRAM pressure (must not set `refused`), and a permanent creation refusal.
 #[cfg(windows)]
 enum HostTextureOutcome {
-    Made(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<usize>),
+    Made(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<u32>),
     Deferred,
     Refused,
 }
@@ -7466,6 +7480,21 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(tail_40_old < mid_24);
         assert!(mid_24 < dense_old);
         assert!(dense_old < standalone_new);
+
+        // 双池聚块优先级：64 MiB 大稀疏尾块（Tier 0）> 16 MiB 小稀疏尾块与 64 MiB 中空块（Tier 1）> 高密/非池化（Tier 2）。
+        let snap = crate::pool::BlockFreeSnapshot {
+            large: vec![48 * MIB, 24 * MIB, 8 * MIB],
+            small: vec![12 * MIB, 4 * MIB],
+        };
+        let large_tail = eviction_sort_key_for_pool(crate::pool::encode_pool_block(0, false), &snap, 999);
+        let small_tail = eviction_sort_key_for_pool(crate::pool::encode_pool_block(0, true), &snap, 500);
+        let large_mid = eviction_sort_key_for_pool(crate::pool::encode_pool_block(1, false), &snap, 10);
+        let small_dense = eviction_sort_key_for_pool(crate::pool::encode_pool_block(1, true), &snap, 5);
+        let large_dense = eviction_sort_key_for_pool(crate::pool::encode_pool_block(2, false), &snap, 20);
+        assert!(large_tail < small_tail);
+        assert!(small_tail < large_mid);
+        assert!(large_mid < small_dense);
+        assert!(small_dense < large_dense);
     }
 
     #[cfg(windows)]

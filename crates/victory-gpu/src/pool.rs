@@ -25,9 +25,15 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Bytes of a block; pieces of more than half of one are not pooled (with
-/// blocks made ahead, [`ahead`]: of more than one).
+/// Bytes of a large texture / staging block; pieces of more than half of one
+/// are not pooled (with blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+/// 独立小纹理池单块大小：16 MiB（64 KiB 对齐×256，WDDM 归还粒度细 4×，彻底避免小常驻贴图钉死 64 MiB 大块）。
+pub(crate) const BLOCK_SMALL: u64 = 16 << 20;
+/// 路由至 `TEXTURES_SMALL` 小纹理池的字节上限（`<= 256 KiB` 归小池，`> 256 KiB` 归 64 MiB 大池）。
+pub(crate) const SMALL_TEX_MAX: u64 = 256 << 10;
+/// 编码 `Hosted::pool_block` 时的最高位标志：置位表示 `TEXTURES_SMALL` 块号，清零表示 `TEXTURES` 大块号。
+pub(crate) const POOL_BLOCK_SMALL_BIT: u32 = 1 << 31;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -39,8 +45,43 @@ const STAGING_KEPT: usize = 8;
 /// 充裕内存主机（`!limited_host_ram()`）保留的 64 MiB staging 块上限（12 × 64 MiB = 768 MiB），
 /// 覆盖跨区大纹理上传突发；16 GB RAM 主机仍由 `staging_spares_for` 严格限为 `<= 4`（256 MiB）。
 const STAGING_KEPT_ABUNDANT: usize = 12;
-/// How many are kept now.
+/// How many empty 64 MiB large texture blocks are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+/// How many empty 16 MiB small texture blocks are kept now.
+static SPARES_SMALL: AtomicUsize = AtomicUsize::new(1);
+
+/// 判断纹理对齐后尺寸是否路由至独立 16 MiB 小纹理池（`<= 256 KiB`）。
+#[inline]
+pub(crate) const fn is_small_texture_size(size: u64) -> bool {
+    size > 0 && size <= SMALL_TEX_MAX
+}
+
+/// 将 `(块索引, 是否小纹理池)` 编码为 `Hosted::pool_block` 使用的紧凑 `u32`（`u32::MAX` 保留表非池化）。
+#[inline]
+pub(crate) fn encode_pool_block(block: usize, is_small: bool) -> u32 {
+    let Ok(idx) = u32::try_from(block) else {
+        return u32::MAX;
+    };
+    if idx >= (POOL_BLOCK_SMALL_BIT - 1) {
+        return u32::MAX;
+    }
+    if is_small {
+        idx | POOL_BLOCK_SMALL_BIT
+    } else {
+        idx
+    }
+}
+
+/// 解码 `Hosted::pool_block` 为 `(是否小纹理池, 块索引)`；`u32::MAX` 返回 `None`。
+#[inline]
+pub(crate) fn decode_pool_block(encoded: u32) -> Option<(bool, usize)> {
+    if encoded == u32::MAX {
+        return None;
+    }
+    let is_small = (encoded & POOL_BLOCK_SMALL_BIT) != 0;
+    let idx = (encoded & !POOL_BLOCK_SMALL_BIT) as usize;
+    Some((is_small, idx))
+}
 
 /// `VICTORY_POOL_RECLAIM`: sweep empty 64 MiB texture blocks as soon as VRAM
 /// reaches 85 % of budget (even without `VICTORY_RESIDENCY=1`; `0`: as before;
@@ -69,30 +110,56 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
         policy.pool_spare_kept,
         raw_high,
     );
-    let stage_base = spares_for(
-        memory,
-        keep_textures,
-        policy.pool_reclaim_percent,
-        policy.pool_spare_kept,
-        false,
-    );
+    let limited_ram = crate::residency::limited_host_ram();
+    let small_limit = small_tex_spares_for(tex_limit, raw_high, limited_ram);
+    // `STAGING` 位于系统内存（非显存），其留存上限不再受显存 `policy.pool_spare_kept`（如 16 GB 档 6 块）误钳位；
+    // 16 GB RAM 基线仍由 `staging_spares_for` 严守 `<= 4` 块（256 MiB），紧绷/压力立即清零或降至 1 块。
+    let stage_base = if keep_textures { STAGING_KEPT_ABUNDANT } else { SPARE };
     SPARES.store(tex_limit, Ordering::Relaxed);
+    SPARES_SMALL.store(small_limit, Ordering::Relaxed);
     let tick = now();
-    if (residency || raw_high || (reclaim_on() && tex_limit < policy.pool_spare_kept))
-        && let Ok(mut pool) = TEXTURES.try_lock()
-    {
+    let sweep_tex = residency || raw_high || (reclaim_on() && tex_limit < policy.pool_spare_kept);
+    // 严格遵守“先释大池锁再取小池锁”零嵌套原则。
+    if sweep_tex && let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, tex_limit, true);
         let (whole, frag) = pool.spare_and_fragmented_room();
-        record_tex_room(whole, frag);
+        record_large_tex_room(whole, frag);
+    }
+    if sweep_tex && let Ok(mut pool) = TEXTURES_SMALL.try_lock() {
+        pool.reclaim(tick, small_limit, true);
+        let (whole, frag) = pool.spare_and_fragmented_room();
+        record_small_tex_room(whole, frag);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = staging_spares(stage_base, host_pressure, crate::residency::critical_commit());
+        let staging_limit = staging_spares(
+            stage_base,
+            host_pressure,
+            crate::residency::critical_commit(),
+            crate::host::is_shared_tight(),
+        );
         pool.reclaim(tick, staging_limit, true);
     }
 }
 
-fn staging_spares_for(limit: usize, host_pressure: bool, critical_commit: bool, limited_ram: bool) -> usize {
-    if critical_commit {
+/// 16 MiB 小纹理池整块空闲保留上限：原始显存高压归零；16 GB RAM 基线至多 1 块（16 MiB）；充裕内存至多 2 块（32 MiB）。
+fn small_tex_spares_for(large_limit: usize, raw_high: bool, limited_ram: bool) -> usize {
+    if raw_high || large_limit == 0 {
+        0
+    } else if limited_ram {
+        large_limit.min(1)
+    } else {
+        large_limit.min(2)
+    }
+}
+
+fn staging_spares_for(
+    limit: usize,
+    host_pressure: bool,
+    critical_commit: bool,
+    shared_tight: bool,
+    limited_ram: bool,
+) -> usize {
+    if critical_commit || shared_tight {
         0
     } else if host_pressure {
         limit.min(1)
@@ -103,8 +170,14 @@ fn staging_spares_for(limit: usize, host_pressure: bool, critical_commit: bool, 
     }
 }
 
-fn staging_spares(limit: usize, host_pressure: bool, critical_commit: bool) -> usize {
-    staging_spares_for(limit, host_pressure, critical_commit, crate::residency::limited_host_ram())
+fn staging_spares(limit: usize, host_pressure: bool, critical_commit: bool, shared_tight: bool) -> usize {
+    staging_spares_for(
+        limit,
+        host_pressure,
+        critical_commit,
+        shared_tight,
+        crate::residency::limited_host_ram(),
+    )
 }
 
 /// Empty-block retention cap: drops to `0` under raw physical VRAM hysteresis
@@ -181,6 +254,11 @@ impl Ripe {
         let (started, finished) = crate::host::submissions();
         // Not more than are kept ([`room`]): they would go and be made again.
         Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)) }
+    }
+
+    fn now_small() -> Ripe {
+        let (started, finished) = crate::host::submissions();
+        Ripe { started, finished, ahead: ahead().min(SPARES_SMALL.load(Ordering::Relaxed)) }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
@@ -292,6 +370,8 @@ struct Block<B> {
 }
 
 struct Pool<B> {
+    /// 单块字节大小（大纹理/staging 为 `64 MiB`，小纹理池为 `16 MiB`）。
+    block_size: u64,
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
@@ -309,11 +389,33 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Self::with_rest(most, REST)
+        Self::with_block_size(BLOCK, most, REST)
     }
 
     const fn with_rest(most: usize, rest: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), unavailable: 0, spare: 0, most, retry_growth_at: 0, rest }
+        Self::with_block_size(BLOCK, most, rest)
+    }
+
+    const fn with_block_size(block_size: u64, most: usize, rest: u64) -> Pool<B> {
+        Pool {
+            block_size,
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            unavailable: 0,
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            rest,
+        }
+    }
+
+    #[inline]
+    fn default_spare_limit(&self) -> usize {
+        if self.block_size == BLOCK_SMALL {
+            SPARES_SMALL.load(Ordering::Relaxed)
+        } else {
+            SPARES.load(Ordering::Relaxed)
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -346,7 +448,7 @@ impl<B: Clone> Pool<B> {
             if !ripe.is(block) || block.free_bytes < len {
                 continue;
             }
-            let is_empty = block.free.whole(BLOCK);
+            let is_empty = block.free.whole(self.block_size);
             if non_empty_only && is_empty {
                 continue;
             }
@@ -375,7 +477,7 @@ impl<B: Clone> Pool<B> {
                 if ripe.is(block) || block.free_bytes < len {
                     continue;
                 }
-                let is_empty = block.free.whole(BLOCK);
+                let is_empty = block.free.whole(self.block_size);
                 if non_empty_only && is_empty {
                     continue;
                 }
@@ -402,7 +504,7 @@ impl<B: Clone> Pool<B> {
     /// Returns whether any already-occupied block has a free span able to hold
     /// `(len, align)` without allocating a new block or touching whole-empty blocks.
     fn has_non_empty_hole(&self, len: u64, align: u64, ripe: Ripe) -> bool {
-        len > 0 && len <= BLOCK && self.pick_candidate(len, align, ripe, true).is_some()
+        len > 0 && len <= self.block_size && self.pick_candidate(len, align, ripe, true).is_some()
     }
 
     /// Sub-allocates only from existing non-empty blocks via best-fit clustering:
@@ -415,7 +517,7 @@ impl<B: Clone> Pool<B> {
         now: u64,
         ripe: Ripe,
     ) -> Option<(Piece, B, bool)> {
-        if len == 0 || len > BLOCK {
+        if len == 0 || len > self.block_size {
             return None;
         }
         self.rested(now);
@@ -451,7 +553,7 @@ impl<B: Clone> Pool<B> {
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 { self.block_size } else { self.block_size / 2 } {
             return None;
         }
         self.rested(now);
@@ -481,7 +583,7 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(self.block_size)).count();
             if empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
@@ -518,8 +620,8 @@ impl<B: Clone> Pool<B> {
         };
         self.blocks[i] = Some(Block {
             memory,
-            free: Ranges::new(BLOCK),
-            free_bytes: BLOCK,
+            free: Ranges::new(self.block_size),
+            free_bytes: self.block_size,
             used_to: 0,
             made,
             since: crate::host::now_ms(),
@@ -534,7 +636,8 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        let limit = self.default_spare_limit();
+        self.reclaim(now, limit, false);
     }
 
     /// [`Pool::rested`] with at most `limit` empty blocks kept; `sweep`: the
@@ -549,7 +652,7 @@ impl<B: Clone> Pool<B> {
                 block.free.give(piece.start, piece.len);
                 block.free_bytes += piece.len;
                 self.unavailable -= piece.len;
-                any |= block.free.whole(BLOCK);
+                any |= block.free.whole(self.block_size);
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -558,7 +661,7 @@ impl<B: Clone> Pool<B> {
             self.spare = most;
             let mut spare = 0;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if block.as_ref().is_some_and(|b| b.free.whole(self.block_size)) {
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -572,22 +675,26 @@ impl<B: Clone> Pool<B> {
         self.blocks.iter().flatten().count()
     }
 
+    fn total_bytes(&self) -> u64 {
+        self.blocks() as u64 * self.block_size
+    }
+
     fn reusable_bytes(&mut self, now: u64) -> u64 {
         // Admission can stop new allocations. Expire resting pieces here
         // too, so it can resume without needing a successful take first.
         self.rested(now);
-        self.blocks() as u64 * BLOCK - self.unavailable
+        self.total_bytes() - self.unavailable
     }
 
     /// Splits immediately free pool bytes into `(whole_spare_bytes, fragmented_free_bytes)`:
-    /// completely empty 64 MiB blocks returnable to WDDM vs. free holes scattered
+    /// completely empty blocks returnable to WDDM vs. free holes scattered
     /// inside partially occupied blocks (excluding pieces still in `resting`).
     fn spare_and_fragmented_room(&self) -> (u64, u64) {
         let mut whole_spare = 0u64;
         let mut fragmented = 0u64;
         for block in self.blocks.iter().flatten() {
-            if block.free.whole(BLOCK) {
-                whole_spare += BLOCK;
+            if block.free.whole(self.block_size) {
+                whole_spare += self.block_size;
             } else {
                 fragmented += block.free_bytes;
             }
@@ -595,13 +702,13 @@ impl<B: Clone> Pool<B> {
         (whole_spare, fragmented)
     }
 
-    /// 返回各 64 MiB 块槽当前的空闲字节快照（仅非空活跃块填入 `free_bytes`，空槽与整块空闲填 `0`），
+    /// 返回各块槽当前的空闲字节快照（仅非空活跃块填入 `free_bytes`，空槽与整块空闲填 `0`），
     /// 供 `resource::let_go_idle` 优先聚块驱逐最接近排空的尾块以促成整块堆归还 WDDM。
     fn block_free_bytes_snapshot(&self) -> Vec<u64> {
         self.blocks
             .iter()
             .map(|slot| match slot {
-                Some(b) if !b.free.whole(BLOCK) => b.free_bytes,
+                Some(b) if !b.free.whole(self.block_size) => b.free_bytes,
                 _ => 0,
             })
             .collect()
@@ -615,72 +722,138 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+/// 专收 `<= 256 KiB` 小贴图与局部 mip 贴图的 16 MiB 独立堆池，彻底隔离常驻小图与 64 MiB 大场景堆。
+static TEXTURES_SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_block_size(BLOCK_SMALL, SPARE_KEPT, REST));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT_ABUNDANT, STAGING_REST));
-/// 最近一次采样到的纹理池整块空闲与非空块碎片空洞字节数，供非阻塞清扫路径在锁竞争时回退。
-static LAST_TEX_WHOLE_FREE: AtomicU64 = AtomicU64::new(0);
-static LAST_TEX_FRAG_FREE: AtomicU64 = AtomicU64::new(0);
+/// 最近一次采样到的大小双池整块空闲与非空块碎片空洞字节数，供非阻塞清扫路径在单锁竞争时精确回退。
+static LAST_TEX_LARGE_WHOLE: AtomicU64 = AtomicU64::new(0);
+static LAST_TEX_LARGE_FRAG: AtomicU64 = AtomicU64::new(0);
+static LAST_TEX_SMALL_WHOLE: AtomicU64 = AtomicU64::new(0);
+static LAST_TEX_SMALL_FRAG: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
-fn record_tex_room(whole: u64, frag: u64) {
-    LAST_TEX_WHOLE_FREE.store(whole, Ordering::Relaxed);
-    LAST_TEX_FRAG_FREE.store(frag, Ordering::Relaxed);
+fn record_large_tex_room(whole: u64, frag: u64) {
+    LAST_TEX_LARGE_WHOLE.store(whole, Ordering::Relaxed);
+    LAST_TEX_LARGE_FRAG.store(frag, Ordering::Relaxed);
+}
+
+#[inline]
+fn record_small_tex_room(whole: u64, frag: u64) {
+    LAST_TEX_SMALL_WHOLE.store(whole, Ordering::Relaxed);
+    LAST_TEX_SMALL_FRAG.store(frag, Ordering::Relaxed);
 }
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Free bytes in existing texture blocks, excluding reservations and pieces
-/// still resting after release. Aggregate space, not a guarantee that one
-/// contiguous allocation of that size fits.
+/// 大小双纹理池非空块空闲字节快照，供 `resource::let_go_idle` 按池聚块排空稀疏尾块。
+pub(crate) struct BlockFreeSnapshot {
+    pub(crate) large: Vec<u64>,
+    pub(crate) small: Vec<u64>,
+}
+
+impl BlockFreeSnapshot {
+    /// 按编码块号查询 `(是否小纹理池, 该非空块当前空闲字节)`；非池化或空块返回 `None`。
+    #[inline]
+    pub(crate) fn free_for(&self, encoded_block: u32) -> Option<(bool, u64)> {
+        let (is_small, idx) = decode_pool_block(encoded_block)?;
+        let free = if is_small {
+            self.small.get(idx).copied().unwrap_or(0)
+        } else {
+            self.large.get(idx).copied().unwrap_or(0)
+        };
+        (free > 0).then_some((is_small, free))
+    }
+}
+
+/// Free bytes in existing texture blocks (64 MiB large + 16 MiB small), excluding
+/// reservations and pieces still resting after release.
 pub(crate) fn texture_room() -> u64 {
-    lock(&TEXTURES).reusable_bytes(now())
+    let t = now();
+    let large = lock(&TEXTURES).reusable_bytes(t);
+    let small = lock(&TEXTURES_SMALL).reusable_bytes(t);
+    large + small
 }
 
-/// Splits free texture-pool memory into `(whole_spare_bytes, fragmented_free_bytes)`:
-/// whole-empty 64 MiB blocks returnable to WDDM vs. free holes inside partially
-/// occupied blocks. Expires rested pieces first so admission can recover even
-/// while new allocations are paused.
+/// Splits free texture-pool memory across large (64 MiB) and small (16 MiB) pools
+/// into `(whole_spare_bytes, fragmented_free_bytes)`.
 pub(crate) fn spare_and_fragmented_room() -> (u64, u64) {
-    let mut pool = lock(&TEXTURES);
-    pool.rested(now());
-    let room = pool.spare_and_fragmented_room();
-    record_tex_room(room.0, room.1);
-    room
+    let t = now();
+    let (lw, lf) = {
+        let mut pool = lock(&TEXTURES);
+        pool.rested(t);
+        let r = pool.spare_and_fragmented_room();
+        record_large_tex_room(r.0, r.1);
+        r
+    };
+    let (sw, sf) = {
+        let mut pool = lock(&TEXTURES_SMALL);
+        pool.rested(t);
+        let r = pool.spare_and_fragmented_room();
+        record_small_tex_room(r.0, r.1);
+        r
+    };
+    (lw + sw, lf + sf)
 }
 
-/// 非阻塞采样纹理池 `(整块空闲字节, 碎片空洞字节)`；若 `TEXTURES` 锁正被 `CreateHeap`/驻留等待占用，
-/// 直接回退到最近一次已采样的缓存值，避免后台清扫线程被同步建堆阻塞。
+/// 非阻塞采样大小双纹理池 `(整块空闲字节, 碎片空洞字节)`；先释大池锁再采小池锁，单锁竞争时各自回退上次缓存值。
 pub(crate) fn try_spare_and_fragmented_room() -> (u64, u64) {
-    match TEXTURES.try_lock() {
+    let t = now();
+    let (lw, lf) = match TEXTURES.try_lock() {
         Ok(mut pool) => {
-            pool.rested(now());
-            let room = pool.spare_and_fragmented_room();
-            record_tex_room(room.0, room.1);
-            room
+            pool.rested(t);
+            let r = pool.spare_and_fragmented_room();
+            record_large_tex_room(r.0, r.1);
+            r
         }
         Err(std::sync::TryLockError::Poisoned(e)) => {
             let mut pool = e.into_inner();
-            pool.rested(now());
-            let room = pool.spare_and_fragmented_room();
-            record_tex_room(room.0, room.1);
-            room
+            pool.rested(t);
+            let r = pool.spare_and_fragmented_room();
+            record_large_tex_room(r.0, r.1);
+            r
         }
         Err(std::sync::TryLockError::WouldBlock) => (
-            LAST_TEX_WHOLE_FREE.load(Ordering::Relaxed),
-            LAST_TEX_FRAG_FREE.load(Ordering::Relaxed),
+            LAST_TEX_LARGE_WHOLE.load(Ordering::Relaxed),
+            LAST_TEX_LARGE_FRAG.load(Ordering::Relaxed),
         ),
-    }
+    };
+    let (sw, sf) = match TEXTURES_SMALL.try_lock() {
+        Ok(mut pool) => {
+            pool.rested(t);
+            let r = pool.spare_and_fragmented_room();
+            record_small_tex_room(r.0, r.1);
+            r
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut pool = e.into_inner();
+            pool.rested(t);
+            let r = pool.spare_and_fragmented_room();
+            record_small_tex_room(r.0, r.1);
+            r
+        }
+        Err(std::sync::TryLockError::WouldBlock) => (
+            LAST_TEX_SMALL_WHOLE.load(Ordering::Relaxed),
+            LAST_TEX_SMALL_FRAG.load(Ordering::Relaxed),
+        ),
+    };
+    (lw + sw, lf + sf)
 }
 
-/// 非阻塞采样纹理池各非空 64 MiB 块的空闲字节分布（索引对应块号）；
-/// 若 `TEXTURES` 锁正被 `CreateHeap`/驻留等待占用则立即返回空表，退化为纯 LRU 驱逐。
-pub(crate) fn try_block_free_bytes() -> Vec<u64> {
-    match TEXTURES.try_lock() {
+/// 非阻塞顺序采样大小双纹理池各非空块的空闲字节分布（零锁嵌套）。
+pub(crate) fn try_block_free_bytes() -> BlockFreeSnapshot {
+    let large = match TEXTURES.try_lock() {
         Ok(pool) => pool.block_free_bytes_snapshot(),
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().block_free_bytes_snapshot(),
         Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
-    }
+    };
+    let small = match TEXTURES_SMALL.try_lock() {
+        Ok(pool) => pool.block_free_bytes_snapshot(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().block_free_bytes_snapshot(),
+        Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+    };
+    BlockFreeSnapshot { large, small }
 }
 
 /// Returns whether an already-occupied texture-pool block has a reusable free
@@ -690,22 +863,61 @@ pub(crate) fn has_reusable_hole(size: u64, alignment: u64) -> bool {
     if !on() {
         return false;
     }
+    let t = now();
+    if is_small_texture_size(size) {
+        let small_hit = {
+            let ripe = Ripe::now_small();
+            let mut pool = lock(&TEXTURES_SMALL);
+            pool.rested(t);
+            pool.has_non_empty_hole(size, alignment, ripe)
+        };
+        if small_hit {
+            return true;
+        }
+    }
     let ripe = Ripe::now();
     let mut pool = lock(&TEXTURES);
-    pool.rested(now());
+    pool.rested(t);
     pool.has_non_empty_hole(size, alignment, ripe)
 }
 
-/// For the memory line: blocks of textures and of staging buffers, in MiB.
-/// Texture blocks and the bytes their pieces hold (resting ones too), for
-/// the card census.
+/// Texture blocks (large + small) and the bytes their pieces hold (resting ones too),
+/// for the card census.
 pub(crate) fn texture_fill() -> [u64; 2] {
-    let pool = lock(&TEXTURES);
-    [pool.blocks() as u64 * BLOCK, pool.unavailable]
+    let (lt, lu) = {
+        let pool = lock(&TEXTURES);
+        (pool.total_bytes(), pool.unavailable)
+    };
+    let (st, su) = {
+        let pool = lock(&TEXTURES_SMALL);
+        (pool.total_bytes(), pool.unavailable)
+    };
+    [lt + st, lu + su]
 }
 
+/// 返回大小双纹理池拆分遥测 `[大池总量MiB, 大池空闲MiB, 小池总量MiB, 小池空闲MiB]`（零锁嵌套）。
+#[allow(dead_code)]
+pub(crate) fn texture_pool_split_mb() -> [u64; 4] {
+    let t = now();
+    let (lt, lf) = {
+        let mut pool = lock(&TEXTURES);
+        let free = pool.reusable_bytes(t);
+        (pool.total_bytes() >> 20, free >> 20)
+    };
+    let (st, sf) = {
+        let mut pool = lock(&TEXTURES_SMALL);
+        let free = pool.reusable_bytes(t);
+        (pool.total_bytes() >> 20, free >> 20)
+    };
+    [lt, lf, st, sf]
+}
+
+/// For the memory line: blocks of textures (large + small) and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let large_bytes = lock(&TEXTURES).total_bytes();
+    let small_bytes = lock(&TEXTURES_SMALL).total_bytes();
+    let staging_bytes = lock(&STAGING).total_bytes();
+    [(large_bytes + small_bytes) >> 20, staging_bytes >> 20]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -816,6 +1028,8 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    /// `true` 归还至 16 MiB `TEXTURES_SMALL` 池，`false` 归还至 64 MiB `TEXTURES` 大池（位于尾部，保持 `methods` 偏移 0）。
+    small: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -852,7 +1066,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            lock(&TEXTURES).give(gone.piece, now());
+            let pool = if gone.small { &TEXTURES_SMALL } else { &TEXTURES };
+            lock(pool).give(gone.piece, now());
         }
         left
     }
@@ -1014,10 +1229,15 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
-/// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+/// Makes `texture` give `piece` back to its owning pool when the last reference to it goes.
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: bool) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        small,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -1073,7 +1293,7 @@ fn placement_layout(info: D3D12_RESOURCE_ALLOCATION_INFO) -> Option<(u64, u64)> 
 ///
 /// # Safety
 /// `desc` is a valid description.
-#[cfg(test)]
+#[cfg(all(test, feature = "diagnostics"))]
 pub(crate) unsafe fn texture(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
@@ -1083,7 +1303,8 @@ pub(crate) unsafe fn texture(
     unsafe { texture_in_block(device, desc, state) }.map(|(made, _)| made)
 }
 
-/// 与 [`texture`] 相同，但同时返回分配所落的 64 MiB 纹理池块号，供驱逐路径按块聚集排空尾块。
+/// 与 [`texture`] 相同，按尺寸严格分流至 16 MiB 小纹理池（`<= 256 KiB`）或 64 MiB 大纹理池（`> 256 KiB`），
+/// 并返回带池位标志编码的块号（[`encode_pool_block`]），供驱逐路径按块聚集排空稀疏尾块。
 ///
 /// # Safety
 /// `desc` is a valid description.
@@ -1091,7 +1312,7 @@ pub(crate) unsafe fn texture_in_block(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<(ID3D12Resource, usize)> {
+) -> Option<(ID3D12Resource, u32)> {
     if !on() {
         return None;
     }
@@ -1142,13 +1363,18 @@ pub(crate) unsafe fn texture_in_block(
         info.Alignment
     );
     let (size, align) = placement_layout(info)?;
+    let is_small = is_small_texture_size(size);
+    let (pool_mutex, block_size, ripe) = if is_small {
+        (&TEXTURES_SMALL, BLOCK_SMALL, Ripe::now_small())
+    } else {
+        (&TEXTURES, BLOCK, Ripe::now())
+    };
     let now_ms = now();
-    let ripe = Ripe::now();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = if crate::resource::allow_new_texture_heap_lately() {
-        lock(&TEXTURES).take_ripe(size, align, now_ms, ripe, || {
+        lock(pool_mutex).take_ripe(size, align, now_ms, ripe, || {
             let desc = D3D12_HEAP_DESC {
-                SizeInBytes: BLOCK,
+                SizeInBytes: block_size,
                 Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                 Alignment: 0,
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
@@ -1157,18 +1383,19 @@ pub(crate) unsafe fn texture_in_block(
             // SAFETY: plain creation.
             if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
                 crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, "no block of texture memory");
+                tracing::warn!(error = %e, block_mb = block_size >> 20, "no block of texture memory");
             }
             if let Some(h) = &heap
                 && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
             {
-                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                tracing::warn!(error = %e, block_mb = block_size >> 20, "a block of texture memory is not resident");
                 return None;
             }
             heap
         })?
     } else {
-        lock(&TEXTURES).take_existing_non_empty(size, align, now_ms, ripe)?
+        // 黄金不变量：高压空洞复用态下严格仅在本池查找现有非空块空洞，绝不让小纹理跨池写入 64 MiB 大块。
+        lock(pool_mutex).take_existing_non_empty(size, align, now_ms, ripe)?
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
@@ -1176,20 +1403,21 @@ pub(crate) unsafe fn texture_in_block(
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            give_back_with(&made, piece);
+            give_back_with(&made, piece, is_small);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, block_size);
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    let block = lock(pool_mutex).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
-                        "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
+                        "; piece {:#x}+{:#x} of {}block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
                         piece.start,
                         piece.len,
+                        if is_small { "small " } else { "" },
                         piece.block,
                         heap.as_raw() as usize,
                         now().saturating_sub(since) as f64 / 1e3,
@@ -1197,10 +1425,10 @@ pub(crate) unsafe fn texture_in_block(
                     )
                 });
             }
-            Some((made, piece.block))
+            Some((made, encode_pool_block(piece.block, is_small)))
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(pool_mutex).give(piece, now());
             None
         }
     }
@@ -1294,12 +1522,12 @@ mod tests {
         for i in 0..12 {
             pool.add(i, 0);
         }
-        pool.reclaim(0, staging_spares(SPARE_KEPT, false, false), true);
+        pool.reclaim(0, staging_spares(SPARE_KEPT, false, false, false), true);
         assert_eq!(pool.blocks(), STAGING_KEPT + 1);
-        pool.reclaim(REST - 1, staging_spares(SPARE_KEPT, true, false), true);
+        pool.reclaim(REST - 1, staging_spares(SPARE_KEPT, true, false, false), true);
         assert_eq!(pool.blocks(), 2);
         assert_eq!(pool.resting.len(), 1);
-        pool.reclaim(REST, staging_spares(SPARE_KEPT, true, true), true);
+        pool.reclaim(REST, staging_spares(SPARE_KEPT, true, true, false), true);
         assert_eq!(pool.blocks(), 1);
         assert!(pool.resting.is_empty());
         pool.give(held, REST);
@@ -1518,16 +1746,30 @@ mod tests {
             SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
+        // 256×256 RGBA8（256 KiB <= SMALL_TEX_MAX）应落入 16 MiB 小纹理池并在最终释引用时归还 `TEXTURES_SMALL`。
         // SAFETY: a valid description.
-        let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
+        let Some((t, blk_small)) = (unsafe { texture_in_block(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
+        assert_eq!(decode_pool_block(blk_small).map(|(s, _)| s), Some(true));
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
-        let resting = || lock(&TEXTURES).resting.len();
-        let before = resting();
+        let resting_small = || lock(&TEXTURES_SMALL).resting.len();
+        let before = resting_small();
         let other = t.clone();
         drop(t);
-        assert_eq!(resting(), before);
+        assert_eq!(resting_small(), before);
         drop(other);
-        assert_eq!(resting(), before + 1);
+        assert_eq!(resting_small(), before + 1);
+
+        // 512×512 RGBA8（1 MiB > SMALL_TEX_MAX）应落入 64 MiB 大纹理池并在最终释引用时归还 `TEXTURES`。
+        let mut big_desc = desc;
+        big_desc.Width = 512;
+        big_desc.Height = 512;
+        // SAFETY: a valid description.
+        let Some((tb, blk_large)) = (unsafe { texture_in_block(&host.device, &big_desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
+        assert_eq!(decode_pool_block(blk_large).map(|(s, _)| s), Some(false));
+        let resting_large = || lock(&TEXTURES).resting.len();
+        let before_l = resting_large();
+        drop(tb);
+        assert_eq!(resting_large(), before_l + 1);
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
             let (piece, _, at, data) = staging(host, 4096).unwrap();
@@ -2317,13 +2559,82 @@ void main() {
 
     #[test]
     fn staging_spares_scales_to_12_on_abundant_ram_and_keeps_16gb_cap() {
-        // 16 GB RAM 基线仍严格受限于 4 块（256 MiB），压力态 1 块，临界提交 0 块。
-        assert_eq!(staging_spares_for(SPARE_KEPT, false, false, true), 4);
-        assert_eq!(staging_spares_for(SPARE_KEPT, true, false, true), 1);
-        assert_eq!(staging_spares_for(SPARE_KEPT, false, true, true), 0);
-        // 充裕内存主机提升至 12 块（768 MiB），受压仍立即退回 1 / 0。
-        assert_eq!(staging_spares_for(SPARE_KEPT, false, false, false), 12);
-        assert_eq!(staging_spares_for(SPARE_KEPT, true, false, false), 1);
-        assert_eq!(staging_spares_for(SPARE_KEPT, false, true, false), 0);
+        // 16 GB RAM 基线仍严格受限于 4 块（256 MiB），压力态 1 块，临界提交或共享段紧绷 0 块。
+        assert_eq!(staging_spares_for(STAGING_KEPT_ABUNDANT, false, false, false, true), 4);
+        assert_eq!(staging_spares_for(STAGING_KEPT_ABUNDANT, true, false, false, true), 1);
+        assert_eq!(staging_spares_for(STAGING_KEPT_ABUNDANT, false, true, false, true), 0);
+        assert_eq!(staging_spares_for(STAGING_KEPT_ABUNDANT, false, false, true, true), 0);
+        // 充裕内存主机与 VRAM `pool_spare_kept` 解耦，真正放行至 12 块（768 MiB），受压/紧绷仍立即归 1 / 0。
+        assert_eq!(staging_spares_for(STAGING_KEPT_ABUNDANT, false, false, false, false), 12);
+        assert_eq!(staging_spares_for(STAGING_KEPT_ABUNDANT, true, false, false, false), 1);
+        assert_eq!(staging_spares_for(STAGING_KEPT_ABUNDANT, false, true, false, false), 0);
+        assert_eq!(staging_spares_for(STAGING_KEPT_ABUNDANT, false, false, true, false), 0);
+    }
+
+    #[test]
+    fn small_vs_large_pool_routing_block_encoding_and_16mib_reclaim() {
+        const MIB: u64 = 1 << 20;
+        // 路由阈值严格区分 `<= 256 KiB` 小纹理与 `> 256 KiB` 大纹理。
+        assert!(!is_small_texture_size(0));
+        assert!(is_small_texture_size(4096));
+        assert!(is_small_texture_size(SMALL_TEX_MAX));
+        assert!(!is_small_texture_size(SMALL_TEX_MAX + 1));
+        assert!(!is_small_texture_size(4 * MIB));
+
+        // 块号编码区分大/小池并保留 `u32::MAX` 为非池化。
+        let large_blk = encode_pool_block(7, false);
+        let small_blk = encode_pool_block(7, true);
+        assert_ne!(large_blk, small_blk);
+        assert_eq!(decode_pool_block(large_blk), Some((false, 7)));
+        assert_eq!(decode_pool_block(small_blk), Some((true, 7)));
+        assert_eq!(decode_pool_block(u32::MAX), None);
+
+        // 16 GB RAM 小池整块空闲严格 `<= 1`（16 MiB），充裕内存 `<= 2`（32 MiB），高压归零。
+        assert_eq!(small_tex_spares_for(6, true, false), 0);
+        assert_eq!(small_tex_spares_for(6, false, true), 1);
+        assert_eq!(small_tex_spares_for(6, false, false), 2);
+        assert_eq!(small_tex_spares_for(0, false, false), 0);
+
+        // 16 MiB 小池与 64 MiB 大池彻底隔离：小纹理耗尽小池后在高压空洞复用态绝不跨池污染大池；
+        // 大池清空全部大纹理即可达 `whole(64 MiB)` 并归还 WDDM。
+        let mut small_pool: Pool<u32> = Pool::with_block_size(BLOCK_SMALL, SPARE_KEPT, REST);
+        let mut large_pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        let mut sid = 0u32;
+        let mut lid = 0u32;
+        // 塞满 1 个 16 MiB 小池块（64 × 256 KiB = 16 MiB）。
+        let mut small_pieces = Vec::new();
+        for _ in 0..64 {
+            let (p, _, _) = small_pool.take(SMALL_TEX_MAX, 65536, 0, || {
+                sid += 1;
+                Some(sid)
+            }).unwrap();
+            small_pieces.push(p);
+        }
+        assert_eq!(small_pool.total_bytes(), BLOCK_SMALL);
+        // 大池有 48 MiB 空洞（1 块里放了 16 MiB 大纹理），但高压空洞复用态下小池满则拒绝，绝不跨池挤占大块。
+        let (big_p, _, _) = large_pool.take(16 * MIB, 65536, 0, || {
+            lid += 1;
+            Some(lid)
+        }).unwrap();
+        assert!(large_pool.has_non_empty_hole(SMALL_TEX_MAX, 65536, Ripe::ALL));
+        assert!(small_pool.take_existing_non_empty(SMALL_TEX_MAX, 65536, 0, Ripe::ALL).is_none());
+
+        // 释放大池大纹理后，因无任何小纹理钉住，大池立刻整块清空并可经 `reclaim(0)` 归还 WDDM（总量降至 0）。
+        large_pool.give(big_p, 10);
+        large_pool.reclaim(10 + REST, 0, true);
+        assert_eq!(large_pool.total_bytes(), 0);
+        // 同时 `BlockFreeSnapshot::free_for` 准确分辨大/小池块空闲字节。
+        let (s_half, _, _) = small_pool.take(SMALL_TEX_MAX, 65536, 20, || {
+            sid += 1;
+            Some(sid)
+        }).unwrap();
+        let snap = BlockFreeSnapshot {
+            large: vec![48 * MIB],
+            small: small_pool.block_free_bytes_snapshot(),
+        };
+        assert_eq!(snap.free_for(encode_pool_block(0, false)), Some((false, 48 * MIB)));
+        assert_eq!(snap.free_for(encode_pool_block(1, true)), Some((true, BLOCK_SMALL - SMALL_TEX_MAX)));
+        assert_eq!(snap.free_for(encode_pool_block(0, true)), None); // 满块空闲 0
+        let _ = (small_pieces, s_half);
     }
 }

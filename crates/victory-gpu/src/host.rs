@@ -1899,6 +1899,25 @@ impl Drop for PooledBudget {
     }
 }
 
+/// 列表级设备侧 UAV 缓冲（`card_budget` 256 B / `indirect_args` 64 KiB..4 MiB），
+/// 随 `HostList` 释放时若独占且在可池化分桶内则归还至 GPU fence 门控的 `SPARE_UAV`。
+struct PooledUav {
+    buffer: Option<ID3D12Resource>,
+    cap: u64,
+    pool_alloc: u64,
+}
+
+impl Drop for PooledUav {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take()
+            && self.pool_alloc > 0
+            && references(&buffer) == 1
+        {
+            shared_pool::give_uav(buffer, self.pool_alloc);
+        }
+    }
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
@@ -1935,10 +1954,10 @@ pub(crate) struct HostList {
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    card_budget: OnceLock<Option<PooledUav>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
-    indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    indirect_args: Mutex<Option<PooledUav>>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
@@ -3206,9 +3225,15 @@ fn take_upload(host: &Host, size: u64, shared: bool) -> Option<(ID3D12Resource, 
         }
     }
     let alloc = upload_alloc_size(size);
-    let (buffer, data) = if shared { host.shared_buffer(alloc)? } else { host.upload_buffer(alloc)? };
-    name(&buffer, || format!("list upload {alloc:#x}"));
-    Some((buffer, data, alloc))
+    let (buffer, data, final_alloc) = if shared {
+        let (b, d, pool_alloc) = host.take_shared_buffer(alloc)?;
+        (b, d, if pool_alloc > 0 { pool_alloc } else { alloc })
+    } else {
+        let (b, d) = host.upload_buffer(alloc)?;
+        (b, d, alloc)
+    };
+    name(&buffer, || format!("list upload {final_alloc:#x}"));
+    Some((buffer, data, final_alloc))
 }
 
 fn give_uploads(entries: Vec<UploadEntry>) {
@@ -3231,7 +3256,21 @@ fn give_uploads(entries: Vec<UploadEntry>) {
             }
         }
     }
-    drop(dropped);
+    // `UPLOAD_POOL` 溢出时，符合 `shared_pool` 分桶的写回共享缓冲回流至统一 `SPARE` 池。
+    if budget > 0 {
+        for entry in dropped {
+            if entry.shared
+                && entry.data != 0
+                && entry.size <= shared_pool::MAX_BUCKET
+                && entry.size.is_power_of_two()
+                && references(&entry.buffer) == 1
+            {
+                shared_pool::give(entry.buffer, entry.data as *mut u8, entry.size);
+            }
+        }
+    } else {
+        drop(dropped);
+    }
 }
 
 fn trim_upload_pool(budget: u64) {
@@ -8199,8 +8238,13 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
         self.textures_back();
-        let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((scratch, _)) = scratch {
+        let scratch = self
+            .indirect_args
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|u| u.buffer.clone());
+        if let Some(scratch) = scratch {
             self.indirect_common(&scratch);
         }
         self.batches_common();
@@ -9253,7 +9297,11 @@ impl HostList {
             .as_ref()?;
         let buffer = budget.buffer.as_ref()?;
         let data = &budget.data;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let card = self
+            .card_budget
+            .get_or_init(|| self.make_card_budget())
+            .as_ref()
+            .and_then(|u| u.buffer.as_ref());
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
@@ -9288,14 +9336,18 @@ impl HostList {
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
     /// the list can zero them itself (`WriteBufferImmediate`).
-    fn make_card_budget(&self) -> Option<ID3D12Resource> {
+    fn make_card_budget(&self) -> Option<PooledUav> {
         if !card_budget() {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        let (buffer, pool_alloc) = shared_pool::take_uav(host()?, shared_pool::UAV_BUDGET_SIZE)?;
         name(&buffer, || "indirect budget".to_owned());
-        Some(buffer)
+        Some(PooledUav {
+            buffer: Some(buffer),
+            cap: shared_pool::UAV_BUDGET_SIZE,
+            pool_alloc,
+        })
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
@@ -9337,12 +9389,12 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some(budget))) =
+        let (Some(Some(card_uav)), Some(Some(budget))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
         };
-        let Some(mapped) = budget.buffer.as_ref() else {
+        let (Some(card), Some(mapped)) = (card_uav.buffer.as_ref(), budget.buffer.as_ref()) else {
             return;
         };
         // SAFETY: an open list; both buffers are the list's own. The
@@ -9369,21 +9421,29 @@ impl HostList {
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((buffer, cap)) = &*slot
-            && *cap >= needed
+        if let Some(uav) = &*slot
+            && uav.cap >= needed
+            && let Some(buffer) = &uav.buffer
         {
             return Some(buffer.clone());
         }
-        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
+        let prev = slot.as_ref().map_or(0, |u| u.cap);
         let alloc = prev
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
+        let (buffer, pool_alloc) = shared_pool::take_uav(host()?, alloc)?;
+        let cap = if pool_alloc > 0 { pool_alloc } else { alloc };
+        name(&buffer, || format!("indirect arguments {cap:#x}"));
+        let old = slot.replace(PooledUav {
+            buffer: Some(buffer.clone()),
+            cap,
+            pool_alloc,
+        });
         drop(slot);
-        if let Some((old_buf, _)) = old {
+        if let Some(mut old_uav) = old
+            && let Some(old_buf) = old_uav.buffer.take()
+        {
             // It ends the list common, as every scratch buffer does.
             self.indirect_common(&old_buf);
             self.keep(&old_buf);

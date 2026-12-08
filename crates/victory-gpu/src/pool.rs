@@ -34,7 +34,11 @@ const SPARE: usize = 2;
 const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
+#[cfg(test)]
 const STAGING_KEPT: usize = 8;
+/// 充裕内存主机（`!limited_host_ram()`）保留的 64 MiB staging 块上限（12 × 64 MiB = 768 MiB），
+/// 覆盖跨区大纹理上传突发；16 GB RAM 主机仍由 `staging_spares_for` 严格限为 `<= 4`（256 MiB）。
+const STAGING_KEPT_ABUNDANT: usize = 12;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -87,16 +91,20 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     }
 }
 
-fn staging_spares(limit: usize, host_pressure: bool, critical_commit: bool) -> usize {
+fn staging_spares_for(limit: usize, host_pressure: bool, critical_commit: bool, limited_ram: bool) -> usize {
     if critical_commit {
         0
     } else if host_pressure {
         limit.min(1)
-    } else if crate::residency::limited_host_ram() {
+    } else if limited_ram {
         limit.min(4)
     } else {
-        limit
+        limit.min(STAGING_KEPT_ABUNDANT)
     }
+}
+
+fn staging_spares(limit: usize, host_pressure: bool, critical_commit: bool) -> usize {
+    staging_spares_for(limit, host_pressure, critical_commit, crate::residency::limited_host_ram())
 }
 
 /// Empty-block retention cap: drops to `0` under raw physical VRAM hysteresis
@@ -607,7 +615,7 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT, STAGING_REST));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT_ABUNDANT, STAGING_REST));
 /// 最近一次采样到的纹理池整块空闲与非空块碎片空洞字节数，供非阻塞清扫路径在锁竞争时回退。
 static LAST_TEX_WHOLE_FREE: AtomicU64 = AtomicU64::new(0);
 static LAST_TEX_FRAG_FREE: AtomicU64 = AtomicU64::new(0);
@@ -2305,5 +2313,17 @@ void main() {
         // 整块空闲块标记为 0（无需再驱逐纹理，待 reclaim 直接归还 WDDM）。
         assert_eq!(snap[2], 0);
         let _ = (p0a, p0b, p1_small);
+    }
+
+    #[test]
+    fn staging_spares_scales_to_12_on_abundant_ram_and_keeps_16gb_cap() {
+        // 16 GB RAM 基线仍严格受限于 4 块（256 MiB），压力态 1 块，临界提交 0 块。
+        assert_eq!(staging_spares_for(SPARE_KEPT, false, false, true), 4);
+        assert_eq!(staging_spares_for(SPARE_KEPT, true, false, true), 1);
+        assert_eq!(staging_spares_for(SPARE_KEPT, false, true, true), 0);
+        // 充裕内存主机提升至 12 块（768 MiB），受压仍立即退回 1 / 0。
+        assert_eq!(staging_spares_for(SPARE_KEPT, false, false, false), 12);
+        assert_eq!(staging_spares_for(SPARE_KEPT, true, false, false), 1);
+        assert_eq!(staging_spares_for(SPARE_KEPT, false, true, false), 0);
     }
 }

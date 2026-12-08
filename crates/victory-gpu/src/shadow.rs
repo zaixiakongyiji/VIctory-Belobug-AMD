@@ -245,6 +245,8 @@ struct Card {
     touched: std::sync::atomic::AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// 若 `cpu` 为经 `take_shared_buffer` 池化分配的 `CardCpu::Gpu`，记录精确分桶字节数（否则为 0）。
+    cpu_shared_alloc: u64,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -690,9 +692,9 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if size < least || size >= 1 << 30 {
         return None;
     }
-    // 准入上限与 `VRAM_RAW_BUFFER_REDLINE_PCT`（88%）对齐，防止缓冲副本持续扩张到 97% 挤爆纹理池。
+    // 准入上限与显存档位动态红线（16 GB RAM / 8–12 GB 档维持 88%，16/24 GB + 充裕内存放宽至 93%）对齐。
     let hundredths = if card_room_kept_on() {
-        crate::residency::VRAM_RAW_BUFFER_REDLINE_PCT
+        crate::residency::active_raw_vram_buffer_redline_pct()
     } else {
         80
     };
@@ -3318,6 +3320,14 @@ impl Drop for Shadow {
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
+            // 若卡侧副本持有池化分配的 CPU 共享暂存缓冲且独占，析构时归还至 GPU fence 门控池。
+            if card.cpu_shared_alloc > 0
+                && !self.data.is_null()
+                && let CardCpu::Gpu(ref cpu_buf) = card.cpu
+                && crate::host::references(cpu_buf) == 1
+            {
+                crate::host::return_shared_buffer(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
+            }
         }
         // 仅当独占且属于非 card/非 BAR/非 in-place 池化共享缓冲时归还至 GPU fence 门控池。
         if self.shared_alloc_size > 0
@@ -5815,6 +5825,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                cpu_shared_alloc: 0,
             });
         }
         let shadow = Arc::new(shadow);
@@ -5974,6 +5985,7 @@ mod land_tests {
             sent: Mutex::default(),
             touched: Default::default(),
             size: len as u64,
+            cpu_shared_alloc: 0,
         });
         Some(shadow)
     }
@@ -6736,6 +6748,7 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
             sent: Mutex::default(),
             touched: Default::default(),
             size,
+            cpu_shared_alloc: 0,
         };
         (on_card, data, Some(card), 0)
     } else {
@@ -6758,6 +6771,7 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                     touched: Default::default(),
                     size,
+                    cpu_shared_alloc: alloc_size,
                 };
                 (on_card, data, Some(card), 0)
             }
@@ -7176,6 +7190,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         size: len,
+        cpu_shared_alloc: 0,
     });
     let shadow = Arc::new(shadow);
     register_carded(&shadow);
@@ -7354,6 +7369,7 @@ fn loose(
             sent: Mutex::default(),
             touched: Default::default(),
             size: len,
+            cpu_shared_alloc: 0,
         });
         let shadow = Arc::new(shadow);
         register_carded(&shadow);
@@ -7373,6 +7389,7 @@ fn loose(
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len,
+                cpu_shared_alloc: alloc_size,
             };
             (on_card, Some(card), 0)
         }
@@ -7409,6 +7426,13 @@ static EXACT_SWEEP_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// 计算 `EXACT` 表的下一次线性清扫阈值：每次增量不超过 128 条（避免 2× 翻倍囤积上千条环形视图，
+/// 令失效视图平滑回流至 `shared_pool` 小桶而不突发溢出）。
+#[inline]
+fn next_exact_sweep_at(remaining: usize, min_many: usize) -> usize {
+    remaining.saturating_add(128).max(min_many)
+}
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -7478,7 +7502,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 evicted.push(shadow);
             }
         }
-        EXACT_SWEEP_AT.store((map.len() * 2).max(MANY), Ordering::Relaxed);
+        EXACT_SWEEP_AT.store(next_exact_sweep_at(map.len(), MANY), Ordering::Relaxed);
     }
     // The host buffer is made without the lock (a driver call), and the
     // map asked again after: a thread that made the same copy meanwhile wins.
@@ -8381,6 +8405,16 @@ mod sharded_buffer_tests {
         crate::watch::title_memory_freed(region, 0);
         // SAFETY: 释放测试分配。
         unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn exact_sweep_threshold_paces_linearly_by_128() {
+        assert_eq!(super::next_exact_sweep_at(0, 256), 256);
+        assert_eq!(super::next_exact_sweep_at(100, 256), 256);
+        assert_eq!(super::next_exact_sweep_at(128, 256), 256);
+        assert_eq!(super::next_exact_sweep_at(200, 256), 328);
+        assert_eq!(super::next_exact_sweep_at(600, 256), 728);
+        assert_eq!(super::next_exact_sweep_at(1000, 256), 1128);
     }
 }
 

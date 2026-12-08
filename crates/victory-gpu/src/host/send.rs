@@ -250,10 +250,31 @@ impl<T> Kept<T> {
 
     /// What nobody needed since the last trim, taken out; the time until
     /// the next begins.
+    #[cfg(test)]
     fn trim(&mut self) -> Vec<(T, u64)> {
+        self.trim_preserving_warm(0)
+    }
+
+    /// 按空闲水位淘汰自上次 trim 以来未被使用的缓冲；当 `max_warm_bytes > 0` 时，
+    /// 保留 1 块体积不超过 `max_warm_bytes` 的最大温热缓冲，防止切场景大上传缓冲被周期性误杀重建。
+    fn trim_preserving_warm(&mut self, max_warm_bytes: u64) -> Vec<(T, u64)> {
+        let warm_size = if max_warm_bytes > 0 {
+            self.things
+                .iter()
+                .map(|(_, s)| *s)
+                .filter(|&s| s <= max_warm_bytes)
+                .max()
+        } else {
+            None
+        };
         let mut out = Vec::new();
         for (size, idle) in std::mem::take(&mut self.low) {
-            for _ in 0..idle {
+            let mut drop_n = idle;
+            if warm_size == Some(size) {
+                let count = self.things.iter().filter(|(_, s)| *s == size).count();
+                drop_n = drop_n.min(count.saturating_sub(1));
+            }
+            for _ in 0..drop_n {
                 let Some(at) = self.things.iter().position(|(_, s)| *s == size) else {
                     break;
                 };
@@ -270,8 +291,39 @@ impl<T> Kept<T> {
 /// What submissions that have run gave back.
 static SPARE: Mutex<Kept<Memory>> = Mutex::new(Kept::new());
 
-/// Between two trims of the spare ones, milliseconds.
+/// Between two trims of the spare ones on limited-RAM or BAR hosts, milliseconds.
 const TRIM_EVERY: u64 = 10_000;
+/// 充裕内存主机上的常规空闲回收周期（ms）：避免 10 s 频繁清掉切场景大上传缓冲。
+const TRIM_EVERY_ABUNDANT: u64 = 60_000;
+/// 充裕内存主机在常规周期回收中保留的单块最大温热上传缓冲上限（256 MiB）。
+const WARM_LARGE_KEEP_MAX: u64 = 256 << 20;
+
+/// 按内存规模与是否走 BAR 解析空闲回收周期（16 GB RAM 基线维持 10 s 不变）。
+#[inline]
+fn trim_every_ms_for(limited_ram: bool, card: bool) -> u64 {
+    if limited_ram || card {
+        TRIM_EVERY
+    } else {
+        TRIM_EVERY_ABUNDANT
+    }
+}
+
+/// 按当前主机内存与压力状态解析常规周期回收时允许保留的最大温热缓冲体积（0 表示不保活）。
+#[inline]
+fn warm_keep_max_for(
+    limited_ram: bool,
+    card: bool,
+    pressured: bool,
+    critical_commit: bool,
+    emergency: bool,
+    shared_tight: bool,
+) -> u64 {
+    if limited_ram || card || pressured || critical_commit || emergency || shared_tight {
+        0
+    } else {
+        WARM_LARGE_KEEP_MAX
+    }
+}
 
 /// The spare ones, for the line. Under their lock.
 fn note_spare(spare: &Kept<Memory>) {
@@ -369,14 +421,25 @@ pub(super) fn give_back(memory: Memory) {
         COUNTS[OVER].fetch_add(over.len() as u64, Ordering::Relaxed);
         gone.extend(over);
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let limited = crate::residency::limited_host_ram();
+        let card = on_card();
+        let interval = trim_every_ms_for(limited, card);
         let now = now_ms();
         let last = LAST.load(Ordering::Relaxed);
-        if now >= last.saturating_add(TRIM_EVERY)
+        if now >= last.saturating_add(interval)
             && LAST
                 .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            let idle = spare.trim();
+            let warm_max = warm_keep_max_for(
+                limited,
+                card,
+                crate::residency::pressured(),
+                crate::residency::critical_commit(),
+                emergency_pressure(),
+                is_shared_tight(),
+            );
+            let idle = spare.trim_preserving_warm(warm_max);
             COUNTS[TRIMMED].fetch_add(idle.len() as u64, Ordering::Relaxed);
             gone.extend(idle);
         }
@@ -391,7 +454,7 @@ pub(super) fn give_back(memory: Memory) {
 
 pub(super) fn trim() {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::residency::critical_commit() {
+    if crate::residency::critical_commit() || emergency_pressure() || is_shared_tight() {
         let dropped = spare.drain_all();
         COUNTS[TRIMMED].fetch_add(dropped.len() as u64, Ordering::Relaxed);
         note_spare(&spare);
@@ -895,5 +958,37 @@ mod tests {
         let line = report();
         assert!(line.starts_with("bytes submissions send up:"));
         let _ = alive_bytes();
+    }
+
+    #[test]
+    fn warm_large_upload_buffer_is_preserved_on_abundant_ram_and_drained_under_pressure() {
+        const MIB: u64 = 1 << 20;
+        // 16 GB RAM 与 BAR 场景严格保持原 10 s 周期且不保活。
+        assert_eq!(trim_every_ms_for(true, false), TRIM_EVERY);
+        assert_eq!(trim_every_ms_for(false, true), TRIM_EVERY);
+        assert_eq!(trim_every_ms_for(false, false), TRIM_EVERY_ABUNDANT);
+        assert_eq!(warm_keep_max_for(true, false, false, false, false, false), 0);
+        assert_eq!(warm_keep_max_for(false, false, true, false, false, false), 0);
+        assert_eq!(warm_keep_max_for(false, false, false, false, true, false), 0);
+        assert_eq!(warm_keep_max_for(false, false, false, false, false, true), 0);
+        assert_eq!(warm_keep_max_for(false, false, false, false, false, false), WARM_LARGE_KEEP_MAX);
+
+        // 256 MiB 温热缓冲在常规 60 s 空闲回收中保留 1 块，其余闲置中小块及超限 512 MiB 块正常回收。
+        let mut kept = Kept::new();
+        kept.give("small1", 4 * MIB, u64::MAX);
+        kept.give("small2", 4 * MIB, u64::MAX);
+        kept.give("warm256", 256 * MIB, u64::MAX);
+        kept.give("oversize512", 512 * MIB, u64::MAX);
+        // 首轮建立低水位基线。
+        assert!(kept.trim_preserving_warm(WARM_LARGE_KEEP_MAX).is_empty());
+        // 第二轮全闲置：仅保留 1 块 256 MiB，其余全部淘汰。
+        let dropped = kept.trim_preserving_warm(WARM_LARGE_KEEP_MAX);
+        assert_eq!(sizes(&dropped), [4 * MIB, 4 * MIB, 512 * MIB]);
+        assert_eq!(sizes(&kept.things), [256 * MIB]);
+
+        // 压力/紧急态下 `warm_max = 0` 或 `drain_all()` 立即清空。
+        let emergency_dropped = kept.drain_all();
+        assert_eq!(sizes(&emergency_dropped), [256 * MIB]);
+        assert_eq!(kept.bytes(), 0);
     }
 }

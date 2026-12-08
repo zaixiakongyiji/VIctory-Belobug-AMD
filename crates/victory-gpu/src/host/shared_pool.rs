@@ -24,12 +24,38 @@ pub(super) const MAX_BUCKET: u64 = 16 << 20;
 const BUCKETS: usize = 17;
 /// 小桶上限索引：`0..=8` 对应 `256 B..=64 KiB`。
 const SMALL_END: usize = 8;
-/// 单个小桶最大缓存数量（9 个小桶全满亦 `< 8 MiB`）。
+/// 16 GB RAM 受限主机单个小桶最大缓存数量（9 个小桶全满亦 `< 8 MiB`）。
 const SMALL_BUCKET_MAX_COUNT: usize = 64;
-/// 在总预算中为小桶（`exact` / 短命小缓冲）保底预留的字节数。
+/// 充裕内存主机单个小桶最大缓存数量（接住 `shadow::exact` 瞬时突发，峰值 `< 32 MiB`）。
+const SMALL_BUCKET_MAX_ABUNDANT: usize = 256;
+/// 在总预算中为小桶（`exact` / 短命小缓冲）保底预留的基础字节数。
 const SMALL_RESERVE_BYTES: u64 = 8 << 20;
-/// 周期性空闲水位淘汰间隔（毫秒）。
+/// 充裕内存 256 MiB 档位为小桶保底预留的字节数。
+const SMALL_RESERVE_ABUNDANT: u64 = 32 << 20;
+/// 16 GB RAM 受限主机周期性空闲水位淘汰间隔（毫秒）。
 const TRIM_EVERY_MS: u64 = 10_000;
+/// 充裕内存主机周期性空闲水位淘汰间隔（毫秒，避免 10 s 频繁清零 4 MiB 窗口桶）。
+const TRIM_EVERY_MS_ABUNDANT: u64 = 60_000;
+
+/// 按主机内存规模返回单个小桶上限（16 GB RAM 基线维持 64）。
+#[inline]
+pub(super) fn small_bucket_max_for(limited_host_ram: bool) -> usize {
+    if limited_host_ram {
+        SMALL_BUCKET_MAX_COUNT
+    } else {
+        SMALL_BUCKET_MAX_ABUNDANT
+    }
+}
+
+/// 按主机内存规模返回周期水位淘汰间隔（16 GB RAM 基线维持 10 s）。
+#[inline]
+pub(super) fn trim_every_ms_for(limited_host_ram: bool) -> u64 {
+    if limited_host_ram {
+        TRIM_EVERY_MS
+    } else {
+        TRIM_EVERY_MS_ABUNDANT
+    }
+}
 
 /// 计算请求字节数对应的 2 的幂分桶大小；超过 `MAX_BUCKET` 返回 `None`（不入池）。
 #[inline]
@@ -81,7 +107,7 @@ pub(super) fn budget_for(
     } else if limited_host_ram {
         64 << 20
     } else {
-        128 << 20
+        256 << 20
     }
 }
 
@@ -154,7 +180,12 @@ impl<T> PoolCore<T> {
 
     #[inline]
     fn large_cap(budget: u64) -> u64 {
-        budget.saturating_sub(SMALL_RESERVE_BYTES.min(budget))
+        let reserve = if budget >= (256 << 20) {
+            SMALL_RESERVE_ABUNDANT
+        } else {
+            SMALL_RESERVE_BYTES
+        };
+        budget.saturating_sub(reserve.min(budget))
     }
 
     #[inline]
@@ -190,7 +221,7 @@ impl<T> PoolCore<T> {
     }
 
     /// 将 `ready_at <= finished` 的退役条目晋升到 `ready`，超预算或超小桶上限的直接移入 `dropped`。
-    fn promote(&mut self, finished: u64, budget: u64, dropped: &mut Vec<T>) {
+    fn promote(&mut self, finished: u64, budget: u64, small_max: usize, dropped: &mut Vec<T>) {
         let large_cap = Self::large_cap(budget);
         while let Some(front) = self.resting.front() {
             if front.ready_at > finished {
@@ -207,7 +238,7 @@ impl<T> PoolCore<T> {
                 continue;
             }
             if is_small(entry.bucket) {
-                if self.ready[entry.bucket].len() >= SMALL_BUCKET_MAX_COUNT
+                if self.ready[entry.bucket].len() >= small_max
                     || self.total_bytes().saturating_add(entry.size) > budget
                 {
                     dropped.push(entry.item);
@@ -265,10 +296,11 @@ impl<T> PoolCore<T> {
         bucket: usize,
         finished: u64,
         budget: u64,
+        small_max: usize,
         mut is_exclusive: impl FnMut(&T) -> bool,
         dropped: &mut Vec<T>,
     ) -> Option<T> {
-        self.promote(finished, budget, dropped);
+        self.promote(finished, budget, small_max, dropped);
         while let Some(item) = self.pop_ready_newest(bucket) {
             if is_exclusive(&item) {
                 return Some(item);
@@ -279,6 +311,7 @@ impl<T> PoolCore<T> {
     }
 
     /// 将条目归还至 `resting` 退役队列；若超出压力/容量上限则淘汰旧 `ready` 或拒绝入池。
+    #[allow(clippy::too_many_arguments)]
     fn give(
         &mut self,
         item: T,
@@ -286,20 +319,21 @@ impl<T> PoolCore<T> {
         ready_at: u64,
         finished: u64,
         budget: u64,
+        small_max: usize,
         dropped: &mut Vec<T>,
     ) {
         let Some(bucket) = bucket_idx(size) else {
             dropped.push(item);
             return;
         };
-        self.promote(finished, budget, dropped);
+        self.promote(finished, budget, small_max, dropped);
         if budget == 0 {
             self.enforce_budget(0, dropped);
             dropped.push(item);
             return;
         }
         if is_small(bucket) {
-            while self.resting_count[bucket] + self.ready[bucket].len() >= SMALL_BUCKET_MAX_COUNT {
+            while self.resting_count[bucket] + self.ready[bucket].len() >= small_max {
                 if let Some(old) = self.pop_ready_oldest(bucket) {
                     dropped.push(old);
                 } else {
@@ -351,20 +385,28 @@ impl<T> PoolCore<T> {
     }
 
     /// 立即按给定预算收缩池（不提前释放尚未过 GPU fence 的 `resting` 条目）。
-    fn trim(&mut self, finished: u64, budget: u64, dropped: &mut Vec<T>) {
-        self.promote(finished, budget, dropped);
+    fn trim(&mut self, finished: u64, budget: u64, small_max: usize, dropped: &mut Vec<T>) {
+        self.promote(finished, budget, small_max, dropped);
         self.enforce_budget(budget, dropped);
     }
 
-    /// 每秒清扫钩子：推进 fence 晋升、执行压力预算，并每 10 s 淘汰整窗未被取用的空闲水位。
-    fn tick(&mut self, now: u64, finished: u64, budget: u64, dropped: &mut Vec<T>) {
-        self.promote(finished, budget, dropped);
+    /// 每秒清扫钩子：推进 fence 晋升、执行压力预算，并按 `trim_every_ms` 淘汰整窗未被取用的空闲水位。
+    fn tick(
+        &mut self,
+        now: u64,
+        finished: u64,
+        budget: u64,
+        small_max: usize,
+        trim_every_ms: u64,
+        dropped: &mut Vec<T>,
+    ) {
+        self.promote(finished, budget, small_max, dropped);
         self.enforce_budget(budget, dropped);
         if budget == 0 {
             self.last_trim_ms = now;
             return;
         }
-        if now.saturating_sub(self.last_trim_ms) < TRIM_EVERY_MS {
+        if now.saturating_sub(self.last_trim_ms) < trim_every_ms {
             return;
         }
         self.last_trim_ms = now;
@@ -396,10 +438,11 @@ pub(super) fn take(host: &Host, requested: u64) -> Option<(ID3D12Resource, *mut 
     };
     let finished = FINISHED.load(Ordering::Acquire);
     let budget = shared_pool_budget();
+    let small_max = small_bucket_max_for(crate::residency::limited_host_ram());
     let mut dropped = Vec::new();
     let hit = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.take(bucket, finished, budget, |b| references(&b.buffer) == 1, &mut dropped)
+        pool.take(bucket, finished, budget, small_max, |b| references(&b.buffer) == 1, &mut dropped)
     };
     // 淘汰的 COM 对象一律在锁外释放。
     drop(dropped);
@@ -430,6 +473,7 @@ pub(super) fn give(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64) {
         .saturating_add(queued)
         .saturating_add(bury_lag());
     let finished = FINISHED.load(Ordering::Acquire);
+    let small_max = small_bucket_max_for(crate::residency::limited_host_ram());
     let entry = SharedBuf {
         buffer,
         data: data as usize,
@@ -438,7 +482,7 @@ pub(super) fn give(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64) {
     let mut dropped = Vec::new();
     {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.give(entry, alloc_size, ready_at, finished, budget, &mut dropped);
+        pool.give(entry, alloc_size, ready_at, finished, budget, small_max, &mut dropped);
     }
     drop(dropped);
 }
@@ -446,39 +490,429 @@ pub(super) fn give(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64) {
 /// 立即按 `budget` 收缩共享缓冲池（`emergency_reclaim` / `shared_tight` 传 `0` 主动排空）。
 pub(super) fn trim(budget: u64) {
     let finished = FINISHED.load(Ordering::Acquire);
+    let small_max = small_bucket_max_for(crate::residency::limited_host_ram());
     let mut dropped = Vec::new();
     {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.trim(finished, budget, &mut dropped);
+        pool.trim(finished, budget, small_max, &mut dropped);
     }
     drop(dropped);
+    if budget == 0 {
+        trim_uav(0);
+    }
 }
 
 /// 周期清扫入口（由 1s `host::sweep` 调用）。
 pub(super) fn tick() {
     let now = now_ms();
     let finished = FINISHED.load(Ordering::Acquire);
+    let limited = crate::residency::limited_host_ram();
     let budget = shared_pool_budget();
+    let small_max = small_bucket_max_for(limited);
+    let interval = trim_every_ms_for(limited);
     let mut dropped = Vec::new();
     {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.tick(now, finished, budget, &mut dropped);
+        pool.tick(now, finished, budget, small_max, interval, &mut dropped);
     }
     drop(dropped);
+    tick_uav(now, finished);
 }
 
 /// 紧急态下在 `bury_raw` 推进后同步晋升并丢弃已过 fence 的退役缓冲。
 pub(super) fn promote_after_bury(finished: u64) {
     let budget = shared_pool_budget();
+    let small_max = small_bucket_max_for(crate::residency::limited_host_ram());
     let mut dropped = Vec::new();
     {
         let Ok(mut pool) = POOL.try_lock() else {
             return;
         };
         if pool.resting.is_empty() && (budget > 0 || pool.ready_bytes == 0) {
+            drop(pool);
+            promote_uav_after_bury(finished);
             return;
         }
-        pool.trim(finished, budget, &mut dropped);
+        pool.trim(finished, budget, small_max, &mut dropped);
+    }
+    drop(dropped);
+    promote_uav_after_bury(finished);
+}
+
+// ---------------------------------------------------------------------------
+// GPU fence 门控的列表 UAV 复用池（`HostList::card_budget` 256 B + `indirect_args` 64 KiB..4 MiB）
+// ---------------------------------------------------------------------------
+
+/// `card_budget` UAV 专用分桶大小（256 B；D3D12 实际按 64 KiB 对齐提交，容量按物理页预算）。
+pub(super) const UAV_BUDGET_SIZE: u64 = 256;
+/// `indirect_args` 最小池化分桶：64 KiB。
+const UAV_INDIRECT_MIN: u64 = 64 << 10;
+/// `indirect_args` 最大池化分桶：4 MiB（2 的幂共 7 级：64K..=4M）。
+const UAV_INDIRECT_MAX: u64 = 4 << 20;
+/// 总桶数：桶 0 专供 `card_budget`（256 B），桶 `1..=7` 供 `indirect_args`（64 KiB..=4 MiB）。
+const UAV_BUCKETS: usize = 8;
+
+/// 将请求字节映射为 UAV 池分桶大小；超过 `UAV_INDIRECT_MAX` 不入池（返回 `None`）。
+#[inline]
+pub(super) fn uav_bucket_size(requested: u64) -> Option<u64> {
+    if requested == UAV_BUDGET_SIZE {
+        return Some(UAV_BUDGET_SIZE);
+    }
+    if requested > UAV_INDIRECT_MAX {
+        return None;
+    }
+    Some(requested.max(UAV_INDIRECT_MIN).next_power_of_two())
+}
+
+#[inline]
+fn uav_bucket_idx(alloc_size: u64) -> Option<usize> {
+    if alloc_size == UAV_BUDGET_SIZE {
+        return Some(0);
+    }
+    if !(UAV_INDIRECT_MIN..=UAV_INDIRECT_MAX).contains(&alloc_size) || !alloc_size.is_power_of_two() {
+        return None;
+    }
+    let idx = 1 + (alloc_size.trailing_zeros() - UAV_INDIRECT_MIN.trailing_zeros()) as usize;
+    (idx < UAV_BUCKETS).then_some(idx)
+}
+
+#[inline]
+const fn uav_physical_bytes(bucket: usize) -> u64 {
+    if bucket == 0 {
+        // D3D12 独立提交资源最小占用 64 KiB 物理显存页。
+        64 << 10
+    } else {
+        UAV_INDIRECT_MIN << (bucket - 1)
+    }
+}
+
+/// 按内存/压力状态计算 UAV 复用池容量 `(card_budget 个数上限, indirect 总字节上限)`。
+pub(super) fn uav_limits_for(
+    critical_commit: bool,
+    emergency: bool,
+    shared_tight: bool,
+    pressured: bool,
+    limited_host_ram: bool,
+) -> (usize, u64) {
+    if critical_commit || emergency || shared_tight {
+        (0, 0)
+    } else if pressured || limited_host_ram {
+        // 16 GB RAM 基线最多 2 MiB + 2 MiB = 4 MiB 显存，极保守。
+        (32, 2 << 20)
+    } else {
+        // 充裕内存主机最多 128 × 64 KiB（8 MiB）+ 8 MiB indirect = 16 MiB 显存。
+        (128, 8 << 20)
+    }
+}
+
+fn current_uav_limits() -> (usize, u64) {
+    uav_limits_for(
+        crate::residency::critical_commit(),
+        emergency_pressure(),
+        is_shared_tight(),
+        crate::residency::pressured(),
+        crate::residency::limited_host_ram(),
+    )
+}
+
+struct UavBuf(ID3D12Resource);
+// SAFETY: D3D12 资源为自由线程安全；仅在独占且处于 `D3D12_RESOURCE_STATE_COMMON` 并过 GPU fence 后复用。
+unsafe impl Send for UavBuf {}
+
+struct UavResting<T> {
+    ready_at: u64,
+    bucket: usize,
+    item: T,
+}
+
+struct UavPoolCore<T> {
+    resting: VecDeque<UavResting<T>>,
+    ready: [Vec<T>; UAV_BUCKETS],
+    resting_budget_count: usize,
+    resting_indirect_bytes: u64,
+    ready_indirect_bytes: u64,
+    last_ready_at: u64,
+    low: [usize; UAV_BUCKETS],
+    last_trim_ms: u64,
+}
+
+impl<T> UavPoolCore<T> {
+    const fn new() -> Self {
+        Self {
+            resting: VecDeque::new(),
+            ready: [const { Vec::new() }; UAV_BUCKETS],
+            resting_budget_count: 0,
+            resting_indirect_bytes: 0,
+            ready_indirect_bytes: 0,
+            last_ready_at: 0,
+            low: [0; UAV_BUCKETS],
+            last_trim_ms: 0,
+        }
+    }
+
+    fn pop_ready_oldest(&mut self, bucket: usize) -> Option<T> {
+        if self.ready[bucket].is_empty() {
+            return None;
+        }
+        let item = self.ready[bucket].remove(0);
+        if bucket > 0 {
+            self.ready_indirect_bytes = self.ready_indirect_bytes.saturating_sub(uav_physical_bytes(bucket));
+        }
+        self.low[bucket] = self.low[bucket].min(self.ready[bucket].len());
+        Some(item)
+    }
+
+    fn pop_ready_newest(&mut self, bucket: usize) -> Option<T> {
+        let item = self.ready[bucket].pop()?;
+        if bucket > 0 {
+            self.ready_indirect_bytes = self.ready_indirect_bytes.saturating_sub(uav_physical_bytes(bucket));
+        }
+        self.low[bucket] = self.low[bucket].min(self.ready[bucket].len());
+        Some(item)
+    }
+
+    fn promote(&mut self, finished: u64, budget_cap: usize, indirect_cap: u64, dropped: &mut Vec<T>) {
+        while let Some(front) = self.resting.front() {
+            if front.ready_at > finished {
+                break;
+            }
+            let entry = self.resting.pop_front().expect("checked front");
+            if entry.bucket == 0 {
+                self.resting_budget_count = self.resting_budget_count.saturating_sub(1);
+                if self.ready[0].len() >= budget_cap {
+                    dropped.push(entry.item);
+                    continue;
+                }
+            } else {
+                let sz = uav_physical_bytes(entry.bucket);
+                self.resting_indirect_bytes = self.resting_indirect_bytes.saturating_sub(sz);
+                if self.ready_indirect_bytes.saturating_add(sz) > indirect_cap {
+                    dropped.push(entry.item);
+                    continue;
+                }
+                self.ready_indirect_bytes = self.ready_indirect_bytes.saturating_add(sz);
+            }
+            self.ready[entry.bucket].push(entry.item);
+        }
+    }
+
+    fn enforce(&mut self, budget_cap: usize, indirect_cap: u64, dropped: &mut Vec<T>) {
+        while self.ready[0].len() > budget_cap {
+            if let Some(old) = self.pop_ready_oldest(0) {
+                dropped.push(old);
+            }
+        }
+        while self.ready_indirect_bytes > indirect_cap {
+            let Some(b) = (1..UAV_BUCKETS).rev().find(|&i| !self.ready[i].is_empty()) else {
+                break;
+            };
+            if let Some(old) = self.pop_ready_oldest(b) {
+                dropped.push(old);
+            }
+        }
+    }
+
+    fn take(
+        &mut self,
+        bucket: usize,
+        finished: u64,
+        budget_cap: usize,
+        indirect_cap: u64,
+        mut is_exclusive: impl FnMut(&T) -> bool,
+        dropped: &mut Vec<T>,
+    ) -> Option<T> {
+        self.promote(finished, budget_cap, indirect_cap, dropped);
+        while let Some(item) = self.pop_ready_newest(bucket) {
+            if is_exclusive(&item) {
+                return Some(item);
+            }
+            dropped.push(item);
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn give(
+        &mut self,
+        item: T,
+        bucket: usize,
+        ready_at: u64,
+        finished: u64,
+        budget_cap: usize,
+        indirect_cap: u64,
+        dropped: &mut Vec<T>,
+    ) {
+        self.promote(finished, budget_cap, indirect_cap, dropped);
+        if bucket == 0 {
+            if budget_cap == 0 {
+                self.enforce(0, indirect_cap, dropped);
+                dropped.push(item);
+                return;
+            }
+            while self.resting_budget_count + self.ready[0].len() >= budget_cap {
+                if let Some(old) = self.pop_ready_oldest(0) {
+                    dropped.push(old);
+                } else {
+                    dropped.push(item);
+                    return;
+                }
+            }
+            self.resting_budget_count += 1;
+        } else {
+            let sz = uav_physical_bytes(bucket);
+            if indirect_cap < sz {
+                self.enforce(budget_cap, indirect_cap, dropped);
+                dropped.push(item);
+                return;
+            }
+            while self
+                .resting_indirect_bytes
+                .saturating_add(self.ready_indirect_bytes)
+                .saturating_add(sz)
+                > indirect_cap
+            {
+                let Some(b) = (1..UAV_BUCKETS).rev().find(|&i| !self.ready[i].is_empty()) else {
+                    dropped.push(item);
+                    return;
+                };
+                if let Some(old) = self.pop_ready_oldest(b) {
+                    dropped.push(old);
+                }
+            }
+            self.resting_indirect_bytes = self.resting_indirect_bytes.saturating_add(sz);
+        }
+        let stamped = ready_at.max(self.last_ready_at);
+        self.last_ready_at = stamped;
+        self.resting.push_back(UavResting {
+            ready_at: stamped,
+            bucket,
+            item,
+        });
+    }
+
+    fn trim(&mut self, finished: u64, budget_cap: usize, indirect_cap: u64, dropped: &mut Vec<T>) {
+        self.promote(finished, budget_cap, indirect_cap, dropped);
+        self.enforce(budget_cap, indirect_cap, dropped);
+    }
+
+    fn tick(
+        &mut self,
+        now: u64,
+        finished: u64,
+        budget_cap: usize,
+        indirect_cap: u64,
+        trim_every_ms: u64,
+        dropped: &mut Vec<T>,
+    ) {
+        self.promote(finished, budget_cap, indirect_cap, dropped);
+        self.enforce(budget_cap, indirect_cap, dropped);
+        if budget_cap == 0 && indirect_cap == 0 {
+            self.last_trim_ms = now;
+            return;
+        }
+        if now.saturating_sub(self.last_trim_ms) < trim_every_ms {
+            return;
+        }
+        self.last_trim_ms = now;
+        for b in 0..UAV_BUCKETS {
+            let idle = self.low[b].min(self.ready[b].len());
+            for _ in 0..idle {
+                if let Some(old) = self.pop_ready_oldest(b) {
+                    dropped.push(old);
+                }
+            }
+            self.low[b] = self.ready[b].len();
+        }
+    }
+}
+
+static SPARE_UAV: Mutex<UavPoolCore<UavBuf>> = Mutex::new(UavPoolCore::new());
+
+/// 从 `SPARE_UAV` 池获取处于 `COMMON` 态的设备侧 UAV 缓冲（`256 B` 预算或 `64 KiB..4 MiB` 间接参数），
+/// 未命中则调用 `host.uav_buffer`。返回 `(buffer, pool_alloc_size)`（超大缓冲 `pool_alloc_size == 0`）。
+#[track_caller]
+pub(super) fn take_uav(host: &Host, requested: u64) -> Option<(ID3D12Resource, u64)> {
+    let Some(alloc) = uav_bucket_size(requested) else {
+        let buffer = host.uav_buffer(requested)?;
+        return Some((buffer, 0));
+    };
+    let Some(bucket) = uav_bucket_idx(alloc) else {
+        let buffer = host.uav_buffer(requested)?;
+        return Some((buffer, 0));
+    };
+    let finished = FINISHED.load(Ordering::Acquire);
+    let (budget_cap, indirect_cap) = current_uav_limits();
+    let mut dropped = Vec::new();
+    let hit = {
+        let mut pool = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner());
+        pool.take(bucket, finished, budget_cap, indirect_cap, |b| references(&b.0) == 1, &mut dropped)
+    };
+    drop(dropped);
+    if let Some(UavBuf(buffer)) = hit {
+        return Some((buffer, alloc));
+    }
+    let buffer = host.uav_buffer(alloc)?;
+    Some((buffer, alloc))
+}
+
+/// 归还独占且处于 `COMMON` 态的列表 UAV 缓冲至 GPU fence 门控的 `SPARE_UAV` 池。
+pub(super) fn give_uav(buffer: ID3D12Resource, alloc_size: u64) {
+    let Some(bucket) = uav_bucket_idx(alloc_size) else {
+        return;
+    };
+    let (budget_cap, indirect_cap) = current_uav_limits();
+    if budget_cap == 0 && indirect_cap == 0 {
+        trim_uav(0);
+        return;
+    }
+    let queued = crate::queue::queued();
+    let ready_at = STARTED
+        .load(Ordering::Acquire)
+        .saturating_add(queued)
+        .saturating_add(bury_lag());
+    let finished = FINISHED.load(Ordering::Acquire);
+    let mut dropped = Vec::new();
+    {
+        let mut pool = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner());
+        pool.give(UavBuf(buffer), bucket, ready_at, finished, budget_cap, indirect_cap, &mut dropped);
+    }
+    drop(dropped);
+}
+
+/// 立即排空或收缩 `SPARE_UAV`（`emergency_reclaim` / `shared_tight` 传 `0` 排空）。
+pub(super) fn trim_uav(indirect_cap: u64) {
+    let finished = FINISHED.load(Ordering::Acquire);
+    let budget_cap = if indirect_cap == 0 { 0 } else { current_uav_limits().0 };
+    let mut dropped = Vec::new();
+    {
+        let mut pool = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner());
+        pool.trim(finished, budget_cap, indirect_cap, &mut dropped);
+    }
+    drop(dropped);
+}
+
+fn tick_uav(now: u64, finished: u64) {
+    let (budget_cap, indirect_cap) = current_uav_limits();
+    let interval = trim_every_ms_for(crate::residency::limited_host_ram());
+    let mut dropped = Vec::new();
+    {
+        let mut pool = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner());
+        pool.tick(now, finished, budget_cap, indirect_cap, interval, &mut dropped);
+    }
+    drop(dropped);
+}
+
+fn promote_uav_after_bury(finished: u64) {
+    let (budget_cap, indirect_cap) = current_uav_limits();
+    let mut dropped = Vec::new();
+    {
+        let Ok(mut pool) = SPARE_UAV.try_lock() else {
+            return;
+        };
+        if pool.resting.is_empty() && (budget_cap > 0 || pool.ready[0].is_empty()) && (indirect_cap > 0 || pool.ready_indirect_bytes == 0) {
+            return;
+        }
+        pool.trim(finished, budget_cap, indirect_cap, &mut dropped);
     }
     drop(dropped);
 }
@@ -512,17 +946,17 @@ mod tests {
         let mut dropped = Vec::new();
         let b4m = bucket_idx(4 << 20).unwrap();
 
-        pool.give(101, 4 << 20, 20, 5, 64 << 20, &mut dropped);
+        pool.give(101, 4 << 20, 20, 5, 64 << 20, SMALL_BUCKET_MAX_COUNT, &mut dropped);
         assert!(dropped.is_empty());
         assert_eq!(pool.resting_bytes, 4 << 20);
         assert_eq!(pool.ready_bytes, 0);
 
         // fence 未到 20 前禁止复用。
-        assert_eq!(pool.take(b4m, 19, 64 << 20, |_| true, &mut dropped), None);
+        assert_eq!(pool.take(b4m, 19, 64 << 20, SMALL_BUCKET_MAX_COUNT, |_| true, &mut dropped), None);
         assert_eq!(pool.resting_bytes, 4 << 20);
 
         // fence 到达 20 后晋升并可复用。
-        assert_eq!(pool.take(b4m, 20, 64 << 20, |_| true, &mut dropped), Some(101));
+        assert_eq!(pool.take(b4m, 20, 64 << 20, SMALL_BUCKET_MAX_COUNT, |_| true, &mut dropped), Some(101));
         assert_eq!(pool.resting_bytes, 0);
         assert_eq!(pool.ready_bytes, 0);
     }
@@ -534,10 +968,10 @@ mod tests {
         let b1k = bucket_idx(1024).unwrap();
 
         // 模拟一条仍有外部引用（refcount=2）的条目与一条独占条目（refcount=1）。
-        pool.give((1, 1), 1024, 10, 10, 64 << 20, &mut dropped);
-        pool.give((2, 2), 1024, 10, 10, 64 << 20, &mut dropped);
+        pool.give((1, 1), 1024, 10, 10, 64 << 20, SMALL_BUCKET_MAX_COUNT, &mut dropped);
+        pool.give((2, 2), 1024, 10, 10, 64 << 20, SMALL_BUCKET_MAX_COUNT, &mut dropped);
 
-        let picked = pool.take(b1k, 10, 64 << 20, |&(_, refs)| refs == 1, &mut dropped);
+        let picked = pool.take(b1k, 10, 64 << 20, SMALL_BUCKET_MAX_COUNT, |&(_, refs)| refs == 1, &mut dropped);
         assert_eq!(picked, Some((1, 1)));
         assert_eq!(dropped, vec![(2, 2)]);
     }
@@ -550,15 +984,15 @@ mod tests {
 
         // 放入 4 个 64 KiB 小缓冲并晋升为 ready。
         for i in 0..4 {
-            pool.give(i, 64 << 10, 1, 10, budget, &mut dropped);
+            pool.give(i, 64 << 10, 1, 10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
         }
-        pool.promote(10, budget, &mut dropped);
+        pool.promote(10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
         assert_eq!(pool.ready[SMALL_END].len(), 4);
 
         // 灌入 8 个 4 MiB（32 MiB）大缓冲：应仅保留 6 个（24 MiB），小桶 4 个纹丝不动。
         for i in 100..108 {
-            pool.give(i, 4 << 20, 1, 10, budget, &mut dropped);
-            pool.promote(10, budget, &mut dropped);
+            pool.give(i, 4 << 20, 1, 10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
+            pool.promote(10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
         }
         assert_eq!(pool.ready[SMALL_END].len(), 4);
         assert_eq!(pool.ready_large_bytes, 24 << 20);
@@ -573,34 +1007,34 @@ mod tests {
         let b4m = bucket_idx(4 << 20).unwrap();
 
         for i in 0..4 {
-            pool.give(i, 4 << 20, 1, 10, budget, &mut dropped);
+            pool.give(i, 4 << 20, 1, 10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
         }
         // 首轮 10s：晋升 4 个后将 low 记为 4（尚不淘汰）。
-        pool.tick(10_000, 10, budget, &mut dropped);
+        pool.tick(10_000, 10, budget, SMALL_BUCKET_MAX_COUNT, TRIM_EVERY_MS, &mut dropped);
         assert!(dropped.is_empty());
         assert_eq!(pool.ready[b4m].len(), 4);
 
         // 期间仅取走 1 个又还回：low 降至 3。
-        let got = pool.take(b4m, 10, budget, |_| true, &mut dropped).unwrap();
-        pool.give(got, 4 << 20, 10, 10, budget, &mut dropped);
+        let got = pool.take(b4m, 10, budget, SMALL_BUCKET_MAX_COUNT, |_| true, &mut dropped).unwrap();
+        pool.give(got, 4 << 20, 10, 10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
         assert_eq!(pool.low[b4m], 3);
 
         // 满下一个 10s：淘汰 3 个全程未动的条目，仅保留 1 个热条目。
-        pool.tick(20_000, 10, budget, &mut dropped);
+        pool.tick(20_000, 10, budget, SMALL_BUCKET_MAX_COUNT, TRIM_EVERY_MS, &mut dropped);
         assert_eq!(dropped.len(), 3);
         assert_eq!(pool.ready[b4m].len(), 1);
 
         // 再放一个尚未过 fence 的 resting 条目，随后触发 0 MiB 紧急排空：
         // ready 立即清零，未过 fence 的 resting 保留至 fence 完成后再释放。
         dropped.clear();
-        pool.give(99, 4 << 20, 50, 10, budget, &mut dropped);
-        pool.trim(10, 0, &mut dropped);
+        pool.give(99, 4 << 20, 50, 10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
+        pool.trim(10, 0, SMALL_BUCKET_MAX_COUNT, &mut dropped);
         assert_eq!(pool.ready_bytes, 0);
         assert_eq!(pool.resting_bytes, 4 << 20);
         assert_eq!(dropped.len(), 1);
 
         dropped.clear();
-        pool.trim(50, 0, &mut dropped);
+        pool.trim(50, 0, SMALL_BUCKET_MAX_COUNT, &mut dropped);
         assert_eq!(pool.resting_bytes, 0);
         assert_eq!(dropped, vec![99]);
     }
@@ -613,6 +1047,55 @@ mod tests {
         assert_eq!(budget_for(false, false, false, true, 50, false), 32 << 20);
         assert_eq!(budget_for(false, false, false, false, 70, false), 32 << 20);
         assert_eq!(budget_for(false, false, false, false, 50, true), 64 << 20);
-        assert_eq!(budget_for(false, false, false, false, 50, false), 128 << 20);
+        assert_eq!(budget_for(false, false, false, false, 50, false), 256 << 20);
+        assert_eq!(small_bucket_max_for(true), 64);
+        assert_eq!(small_bucket_max_for(false), 256);
+        assert_eq!(trim_every_ms_for(true), 10_000);
+        assert_eq!(trim_every_ms_for(false), 60_000);
+    }
+
+    #[test]
+    fn spare_uav_pool_gates_on_fence_reuses_buckets_and_drains_on_emergency() {
+        assert_eq!(uav_bucket_size(UAV_BUDGET_SIZE), Some(UAV_BUDGET_SIZE));
+        assert_eq!(uav_bucket_size(1), Some(UAV_INDIRECT_MIN));
+        assert_eq!(uav_bucket_size(64 << 10), Some(64 << 10));
+        assert_eq!(uav_bucket_size(192 << 10), Some(256 << 10));
+        assert_eq!(uav_bucket_size(4 << 20), Some(4 << 20));
+        assert_eq!(uav_bucket_size((4 << 20) + 1), None);
+
+        assert_eq!(uav_limits_for(true, false, false, false, false), (0, 0));
+        assert_eq!(uav_limits_for(false, true, false, false, false), (0, 0));
+        assert_eq!(uav_limits_for(false, false, true, false, false), (0, 0));
+        assert_eq!(uav_limits_for(false, false, false, false, true), (32, 2 << 20));
+        assert_eq!(uav_limits_for(false, false, false, false, false), (128, 8 << 20));
+
+        let mut pool: UavPoolCore<u32> = UavPoolCore::new();
+        let mut dropped = Vec::new();
+        let b_budget = uav_bucket_idx(UAV_BUDGET_SIZE).unwrap();
+        let b_64k = uav_bucket_idx(64 << 10).unwrap();
+
+        // 归还 1 个 card_budget 与 1 个 64 KiB indirect_args，未过 fence 前不可复用。
+        pool.give(10, b_budget, 30, 10, 128, 8 << 20, &mut dropped);
+        pool.give(20, b_64k, 30, 10, 128, 8 << 20, &mut dropped);
+        assert!(dropped.is_empty());
+        assert_eq!(pool.take(b_budget, 29, 128, 8 << 20, |_| true, &mut dropped), None);
+        assert_eq!(pool.take(b_64k, 29, 128, 8 << 20, |_| true, &mut dropped), None);
+
+        // fence 到达后立即复用。
+        assert_eq!(pool.take(b_budget, 30, 128, 8 << 20, |_| true, &mut dropped), Some(10));
+        assert_eq!(pool.take(b_64k, 30, 128, 8 << 20, |_| true, &mut dropped), Some(20));
+
+        // 紧急态排空：已过 fence 的 ready 立即清空，未过 fence 的 resting 等过 fence 后再清。
+        pool.give(30, b_budget, 30, 30, 128, 8 << 20, &mut dropped);
+        pool.give(40, b_64k, 80, 30, 128, 8 << 20, &mut dropped);
+        pool.trim(30, 0, 0, &mut dropped);
+        assert_eq!(dropped, vec![30]);
+        assert!(pool.ready[b_budget].is_empty());
+        assert_eq!(pool.resting_indirect_bytes, 64 << 10);
+
+        dropped.clear();
+        pool.trim(80, 0, 0, &mut dropped);
+        assert_eq!(dropped, vec![40]);
+        assert_eq!(pool.resting_indirect_bytes, 0);
     }
 }

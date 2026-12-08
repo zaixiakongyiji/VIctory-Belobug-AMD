@@ -586,6 +586,18 @@ impl<B: Clone> Pool<B> {
         }
         (whole_spare, fragmented)
     }
+
+    /// 返回各 64 MiB 块槽当前的空闲字节快照（仅非空活跃块填入 `free_bytes`，空槽与整块空闲填 `0`），
+    /// 供 `resource::let_go_idle` 优先聚块驱逐最接近排空的尾块以促成整块堆归还 WDDM。
+    fn block_free_bytes_snapshot(&self) -> Vec<u64> {
+        self.blocks
+            .iter()
+            .map(|slot| match slot {
+                Some(b) if !b.free.whole(BLOCK) => b.free_bytes,
+                _ => 0,
+            })
+            .collect()
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -650,6 +662,16 @@ pub(crate) fn try_spare_and_fragmented_room() -> (u64, u64) {
             LAST_TEX_WHOLE_FREE.load(Ordering::Relaxed),
             LAST_TEX_FRAG_FREE.load(Ordering::Relaxed),
         ),
+    }
+}
+
+/// 非阻塞采样纹理池各非空 64 MiB 块的空闲字节分布（索引对应块号）；
+/// 若 `TEXTURES` 锁正被 `CreateHeap`/驻留等待占用则立即返回空表，退化为纯 LRU 驱逐。
+pub(crate) fn try_block_free_bytes() -> Vec<u64> {
+    match TEXTURES.try_lock() {
+        Ok(pool) => pool.block_free_bytes_snapshot(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().block_free_bytes_snapshot(),
+        Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
     }
 }
 
@@ -1043,11 +1065,25 @@ fn placement_layout(info: D3D12_RESOURCE_ALLOCATION_INFO) -> Option<(u64, u64)> 
 ///
 /// # Safety
 /// `desc` is a valid description.
+#[cfg(test)]
 pub(crate) unsafe fn texture(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    // SAFETY: 同调用方前置条件。
+    unsafe { texture_in_block(device, desc, state) }.map(|(made, _)| made)
+}
+
+/// 与 [`texture`] 相同，但同时返回分配所落的 64 MiB 纹理池块号，供驱逐路径按块聚集排空尾块。
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_in_block(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<(ID3D12Resource, usize)> {
     if !on() {
         return None;
     }
@@ -1153,7 +1189,7 @@ pub(crate) unsafe fn texture(
                     )
                 });
             }
-            Some(made)
+            Some((made, piece.block))
         }
         _ => {
             lock(&TEXTURES).give(piece, now());
@@ -2240,5 +2276,34 @@ void main() {
             assert!(compared > 100);
             assert!(failures.is_empty(), "{failures:#?}");
         }
+    }
+
+    #[test]
+    fn block_free_bytes_snapshot_exposes_non_empty_tail_blocks_and_zeros_whole_empty() {
+        const MIB: u64 = 1 << 20;
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        let mut next = 0u32;
+        let mut make = || {
+            next += 1;
+            Some(next)
+        };
+        // 块 0 塞满 60 MiB（仅剩 4 MiB）；块 1 仅放 8 MiB（剩 56 MiB 尾块）；块 2 先放后释放成整块空闲。
+        let (p0a, _, _) = pool.take(32 * MIB, 65536, 0, &mut make).unwrap();
+        let (p0b, _, _) = pool.take(28 * MIB, 65536, 0, &mut make).unwrap();
+        let (p1, _, _) = pool.take(32 * MIB, 65536, 0, &mut make).unwrap();
+        let (p1_small, _, _) = pool.take(8 * MIB, 65536, 0, &mut make).unwrap();
+        let (p2, _, _) = pool.take(32 * MIB, 65536, 0, &mut make).unwrap();
+        assert_eq!((p0a.block, p0b.block, p1.block, p1_small.block, p2.block), (0, 0, 1, 1, 2));
+        pool.give(p1, 10);
+        pool.give(p2, 10);
+        pool.rested(10 + REST);
+
+        let snap = pool.block_free_bytes_snapshot();
+        assert_eq!(snap.len(), 3);
+        assert_eq!(snap[0], 4 * MIB);
+        assert_eq!(snap[1], 56 * MIB);
+        // 整块空闲块标记为 0（无需再驱逐纹理，待 reclaim 直接归还 WDDM）。
+        assert_eq!(snap[2], 0);
+        let _ = (p0a, p0b, p1_small);
     }
 }

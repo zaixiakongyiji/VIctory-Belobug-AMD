@@ -626,29 +626,102 @@ pub(crate) fn raw_vram_safety_margin(budget: u64) -> u64 {
     (budget / 32).clamp(MIN_MARGIN, MAX_MARGIN).min(budget / 8)
 }
 
-/// 统一计算原始物理显存高压的 `(进入字节线, 退出字节线)`。
-///
-/// 准入侧（`resource::raw_vram_high_for`）与驱逐侧（`apply_raw_local_guardrail`）共用同一对阈值，
-/// 彻底消灭 82%–86% 间的死锁带。
-pub(crate) fn raw_vram_bounds(budget: u64) -> (u64, u64) {
+/// 按显存档位、主机内存规模与运行模式解析独立卡上缓冲的原始物理显存红线（% of budget）：
+/// - `legacy`、受限内存主机（`<= 20 GiB` RAM）及 8/12 GB 显存档严格保持保守 `88%` 护栏；
+/// - 充裕内存的 16/24 GB 显存档对齐 `vram_policy`（`min(keep_pct + 2, 93%)`），
+///   避免 16 GB 显卡被硬编码 88% 红线与 82%..86% 回差死带锁死在 ~11 GB。
+pub(crate) fn raw_vram_buffer_redline_for(
+    tier: VramTier,
+    keep_pct: u64,
+    limited_ram: bool,
+    legacy: bool,
+) -> u64 {
+    if legacy || limited_ram || matches!(tier, VramTier::Gb8 | VramTier::Gb12) {
+        VRAM_RAW_BUFFER_REDLINE_PCT
+    } else {
+        keep_pct
+            .saturating_add(2)
+            .clamp(VRAM_RAW_BUFFER_REDLINE_PCT, 93)
+    }
+}
+
+/// 运行时生效的卡上缓冲原始显存红线百分比（供缓冲准入与显存压力策略共享）。
+#[allow(dead_code)]
+pub(crate) fn active_raw_vram_buffer_redline_pct() -> u64 {
+    let policy = vram_policy();
+    raw_vram_buffer_redline_for(
+        policy.tier,
+        base_texture_keep_percent(),
+        limited_host_ram(),
+        legacy_vram_mode(),
+    )
+}
+
+/// 按显存档位与内存规模纯计算原始物理显存高压的 `(进入字节线, 退出字节线)`：
+/// - `legacy`、受限内存主机（16 GB RAM 基线）及 8/12 GB 档严格维持原 `86%/82%`（红线 `88%`）；
+/// - 充裕内存 16/24 GB 档按 `redline = min(keep_pct + 2, 93%)` 展开为
+///   `enter = redline - margin`（16 GB 约 `89.9%`）、`exit = (redline - 4%) - margin`（约 `85.9%`），
+///   保持完整 4% 回差且严格低于 `VRAM_RAW_HOLE_REUSE_REDLINE_PCT`（95%）。
+pub(crate) fn raw_vram_bounds_for(
+    budget: u64,
+    tier: VramTier,
+    keep_pct: u64,
+    limited_ram: bool,
+    legacy: bool,
+) -> (u64, u64) {
     if budget == 0 {
         return (0, 0);
     }
     let share = |percent: u64| budget / 100 * percent;
     let margin = raw_vram_safety_margin(budget);
-    let enter = share(VRAM_RAW_SOFT_ENTER_PCT)
-        .min(share(VRAM_RAW_BUFFER_REDLINE_PCT).saturating_sub(margin));
-    let exit = share(VRAM_RAW_SOFT_EXIT_PCT)
-        .min(share(VRAM_RAW_BUFFER_EXIT_PCT).saturating_sub(margin));
+    if legacy || limited_ram || matches!(tier, VramTier::Gb8 | VramTier::Gb12) {
+        let enter = share(VRAM_RAW_SOFT_ENTER_PCT)
+            .min(share(VRAM_RAW_BUFFER_REDLINE_PCT).saturating_sub(margin));
+        let exit = share(VRAM_RAW_SOFT_EXIT_PCT)
+            .min(share(VRAM_RAW_BUFFER_EXIT_PCT).saturating_sub(margin));
+        return (enter, exit);
+    }
+    let redline_pct = raw_vram_buffer_redline_for(tier, keep_pct, limited_ram, legacy);
+    let enter = share(redline_pct).saturating_sub(margin);
+    let exit = share(redline_pct.saturating_sub(4))
+        .saturating_sub(margin)
+        .min(enter.saturating_sub(1));
     (enter, exit)
 }
 
-/// 纯逻辑评估下一帧的原始物理显存高压回差态（`resource` 与 `residency`/`host` 共享唯一真值源）。
-pub(crate) fn raw_vram_high_for(budget: u64, raw_used: u64, was_high: bool) -> bool {
+/// 保守基线（16 GB RAM / legacy / 8–12 GB 档）原始物理显存高压 `(进入字节线, 退出字节线)`。
+///
+/// 准入侧（`resource::raw_vram_high_for`）与驱逐侧（`apply_raw_local_guardrail`）共用同一对阈值，
+/// 彻底消灭 82%–86% 间的死锁带。
+pub(crate) fn raw_vram_bounds(budget: u64) -> (u64, u64) {
+    raw_vram_bounds_for(budget, VramTier::Gb8, VRAM_RAW_SOFT_ENTER_PCT, true, true)
+}
+
+/// 运行时生效的档位感知原始显存高压 `(进入字节线, 退出字节线)`：
+/// 供准入侧（`resource::vram_pressure_snapshot_with`）与驱逐侧（`apply_latched_raw_local_guardrail_with_raw`）
+/// 共享唯一真值源，消除跨档位漂移与回差死锁。
+pub(crate) fn active_raw_vram_bounds(budget: u64) -> (u64, u64) {
+    let policy = vram_policy();
+    raw_vram_bounds_for(
+        budget,
+        policy.tier,
+        base_texture_keep_percent(),
+        limited_host_ram(),
+        legacy_vram_mode(),
+    )
+}
+
+/// 按给定 `(enter, exit)` 边界纯逻辑评估下一帧的原始物理显存高压回差态。
+pub(crate) fn raw_vram_high_with_bounds(
+    budget: u64,
+    raw_used: u64,
+    was_high: bool,
+    bounds: (u64, u64),
+) -> bool {
     if budget == 0 {
         return false;
     }
-    let (enter, exit) = raw_vram_bounds(budget);
+    let (enter, exit) = bounds;
     if raw_used >= enter {
         true
     } else if raw_used <= exit {
@@ -658,14 +731,21 @@ pub(crate) fn raw_vram_high_for(budget: u64, raw_used: u64, was_high: bool) -> b
     }
 }
 
-/// 以原子回差更新共享的原始物理显存高压锁存态，并返回更新后的状态。
+/// 纯逻辑评估保守基线下的下一帧原始物理显存高压回差态（`resource` 与 `residency`/`host` 共享唯一真值源）。
+#[cfg(test)]
+pub(crate) fn raw_vram_high_for(budget: u64, raw_used: u64, was_high: bool) -> bool {
+    raw_vram_high_with_bounds(budget, raw_used, was_high, raw_vram_bounds(budget))
+}
+
+/// 以原子回差更新共享的原始物理显存高压锁存态（按当前显存档位生效边界判定），并返回更新后的状态。
 pub(crate) fn update_raw_vram_pressure(budget: u64, raw_used: u64) -> bool {
     if budget == 0 {
         return false;
     }
+    let bounds = active_raw_vram_bounds(budget);
     let mut prev = RAW_LOCAL_PRESSURE.load(Ordering::Relaxed);
     loop {
-        let next = raw_vram_high_for(budget, raw_used, prev);
+        let next = raw_vram_high_with_bounds(budget, raw_used, prev, bounds);
         if next == prev {
             return next;
         }
@@ -692,12 +772,13 @@ pub(crate) fn raw_local_used_for(budget: u64) -> Option<u64> {
     (cached_budget == budget).then_some(cached_used)
 }
 
-/// 在有效显存驱逐决策 `(idle_ms, max_evict_bytes)` 之上叠加与 `raw_vram_high_for` 一致的原始显存护栏。
-pub(crate) fn apply_raw_local_guardrail(
+/// 按显式 `(enter, exit)` 边界在有效显存驱逐决策之上叠加原始显存护栏。
+pub(crate) fn apply_raw_local_guardrail_with_bounds(
     budget: u64,
     eff_decision: (u64, u64),
     raw_used: Option<u64>,
     prev_raw_pressure: bool,
+    bounds: (u64, u64),
 ) -> ((u64, u64), bool) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
@@ -707,10 +788,10 @@ pub(crate) fn apply_raw_local_guardrail(
     let Some(raw) = raw_used else {
         return (eff_decision, false);
     };
-    if !raw_vram_high_for(budget, raw, prev_raw_pressure) {
+    if !raw_vram_high_with_bounds(budget, raw, prev_raw_pressure, bounds) {
         return (eff_decision, false);
     }
-    let (_, exit_line) = raw_vram_bounds(budget);
+    let (_, exit_line) = bounds;
     let raw_evict = raw.saturating_sub(exit_line);
     let (eff_idle, eff_evict) = eff_decision;
     let (idle, evict) = if eff_idle == KEPT_MS {
@@ -721,7 +802,23 @@ pub(crate) fn apply_raw_local_guardrail(
     ((idle, evict), true)
 }
 
-/// 使用显式 `raw_override`（或最近一次 DXGI 采样）与共享锁存态执行原始显存护栏判定。
+/// 在有效显存驱逐决策 `(idle_ms, max_evict_bytes)` 之上叠加与 `raw_vram_high_for` 一致的原始显存护栏。
+pub(crate) fn apply_raw_local_guardrail(
+    budget: u64,
+    eff_decision: (u64, u64),
+    raw_used: Option<u64>,
+    prev_raw_pressure: bool,
+) -> ((u64, u64), bool) {
+    apply_raw_local_guardrail_with_bounds(
+        budget,
+        eff_decision,
+        raw_used,
+        prev_raw_pressure,
+        raw_vram_bounds(budget),
+    )
+}
+
+/// 使用显式 `raw_override`（或最近一次 DXGI 采样）与共享锁存态、按当前档位生效边界执行原始显存护栏判定。
 pub(crate) fn apply_latched_raw_local_guardrail_with_raw(
     budget: u64,
     eff_decision: (u64, u64),
@@ -731,8 +828,9 @@ pub(crate) fn apply_latched_raw_local_guardrail_with_raw(
     let Some(raw) = raw_used else {
         return eff_decision;
     };
+    let bounds = active_raw_vram_bounds(budget);
     let active = update_raw_vram_pressure(budget, raw);
-    apply_raw_local_guardrail(budget, eff_decision, Some(raw), active).0
+    apply_raw_local_guardrail_with_bounds(budget, eff_decision, Some(raw), active, bounds).0
 }
 
 /// Pure texture-eviction helper matching [`vram_keep_for`] plus the unified
@@ -933,5 +1031,63 @@ mod tests {
         assert!(active_hard);
         assert_eq!(idle_hard, 3_000);
         assert_eq!(evict_hard, 80 * GIB - (100 * GIB / 100 * 56));
+    }
+
+    #[test]
+    fn raw_vram_bounds_scales_by_tier_and_preserves_16gb_ram_guardrail() {
+        let budget = 13_400 * MIB;
+        let base = raw_vram_bounds(budget);
+
+        // 16 GB RAM（limited_ram=true）、legacy 及 8/12 GB 显存档严格保持原 86%/82% 保守护栏。
+        assert_eq!(raw_vram_bounds_for(budget, VramTier::Gb8, 68, false, false), base);
+        assert_eq!(raw_vram_bounds_for(budget, VramTier::Gb12, 83, false, false), base);
+        assert_eq!(raw_vram_bounds_for(budget, VramTier::Gb16, 86, true, false), base);
+        assert_eq!(raw_vram_bounds_for(budget, VramTier::Gb16, 91, false, true), base);
+        assert_eq!(raw_vram_buffer_redline_for(VramTier::Gb16, 86, true, false), VRAM_RAW_BUFFER_REDLINE_PCT);
+
+        // 充裕内存 16 GB 显存档（keep_pct=91）：红线抬至 93%，enter≈89.9%、exit≈85.9%，解锁 ~1 GiB+ 显存。
+        let redline_16 = raw_vram_buffer_redline_for(VramTier::Gb16, 91, false, false);
+        assert_eq!(redline_16, 93);
+        let bounds_16 = raw_vram_bounds_for(budget, VramTier::Gb16, 91, false, false);
+        assert!(bounds_16.0 > base.0 + 500 * MIB);
+        assert!(bounds_16.1 > base.1 + 500 * MIB);
+        assert!(bounds_16.1 < bounds_16.0);
+        assert!(bounds_16.0 < budget / 100 * VRAM_RAW_HOLE_REUSE_REDLINE_PCT);
+
+        // 83% 实机稳态（11,122 MiB）不再误锁死在 16 GB+64 GB RAM 档的高压回差带中。
+        let used_83 = budget / 100 * 83;
+        assert!(!raw_vram_high_with_bounds(budget, used_83, false, bounds_16));
+        assert!(!raw_vram_high_with_bounds(budget, used_83, true, bounds_16));
+
+        // 触发进入与退出仍保持无死锁同频一致。
+        assert!(raw_vram_high_with_bounds(budget, bounds_16.0, false, bounds_16));
+        assert!(raw_vram_high_with_bounds(budget, bounds_16.1 + 1, true, bounds_16));
+        assert!(!raw_vram_high_with_bounds(budget, bounds_16.1, true, bounds_16));
+        let ((idle_enter, evict_enter), active_enter) = apply_raw_local_guardrail_with_bounds(
+            budget,
+            (600_000, u64::MAX),
+            Some(bounds_16.0),
+            false,
+            bounds_16,
+        );
+        assert!(active_enter);
+        assert_eq!(idle_enter, 5_000);
+        assert_eq!(evict_enter, bounds_16.0 - bounds_16.1);
+        assert!(!raw_vram_high_with_bounds(
+            budget,
+            bounds_16.0.saturating_sub(evict_enter),
+            true,
+            bounds_16
+        ));
+
+        // 24 GB 显存档同样严格低于 95% 空洞复用紧急红线且保持 4% 回差。
+        let b24 = 23_200 * MIB;
+        let bounds_24 = raw_vram_bounds_for(b24, VramTier::Gb24, 92, false, false);
+        assert_eq!(raw_vram_buffer_redline_for(VramTier::Gb24, 92, false, false), 93);
+        assert!(bounds_24.1 < bounds_24.0 && bounds_24.0 < b24 / 100 * VRAM_RAW_HOLE_REUSE_REDLINE_PCT);
+
+        // 运行时查询接口可安全调用且单调一致。
+        let active_pct = active_raw_vram_buffer_redline_pct();
+        assert!((VRAM_RAW_BUFFER_REDLINE_PCT..=93).contains(&active_pct));
     }
 }

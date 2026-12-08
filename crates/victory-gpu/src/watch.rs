@@ -798,18 +798,49 @@ fn spread() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").is_some_and(|v| v == "1"))
 }
 
+/// 供 [`spread_each_with`] 使用的并发写入槽位：`land::each_under` 保证每个下标
+/// `0..n` 至多被一个线程写入一次，且在全部工作线程汇合后才由调用线程读取，免除每项 `Mutex` 堆分配。
+#[repr(transparent)]
+struct SyncSlot<T>(std::cell::UnsafeCell<Option<T>>);
+
+// SAFETY: 并行阶段每个下标仅由唯一线程写入一次，批次同步结束后才按值取回。
+unsafe impl<T: Send> Sync for SyncSlot<T> {}
+
+/// 并行 `GetWriteWatch` 的大跨度门槛（16 MiB，按 64 KiB 页计）。
+const SPREAD_MIN_PAGES: usize = (16 << 20) / PAGE;
+
+/// 是否通过 `land::each_under` 并行分发 `n` 批写监视询问：
+/// 保留原 `n >= 4` 并行路径，并将大跨度并行门槛下调至 `n >= 2 && total_pages >= 16 MiB`。
+fn should_spread(enabled: bool, n: usize, total_pages: usize) -> bool {
+    enabled && (n >= 4 || (n >= 2 && total_pages >= SPREAD_MIN_PAGES))
+}
+
 /// `each(i)` for every `i` below `n`, on the threads kept for landing if
-/// [`spread`] and there are enough; what each returns, in order.
-fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    if !spread() || n < 4 {
+/// [`should_spread`] holds; what each returns, in order.
+fn spread_each_with<T: Send>(
+    enabled: bool,
+    n: usize,
+    total_pages: usize,
+    each: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    if !should_spread(enabled, n, total_pages) {
         return (0..n).map(each).collect();
     }
-    let out: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let out: Vec<SyncSlot<T>> = (0..n)
+        .map(|_| SyncSlot(std::cell::UnsafeCell::new(None)))
+        .collect();
     crate::land::each_under(n, &|i| {
         let v = each(i);
-        *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+        // SAFETY: `land::each_under` 通过原子计数保证每个 `i in 0..n` 仅分发给单一线程一次。
+        unsafe { *out[i].0.get() = Some(v) };
     });
-    out.into_iter().filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+    out.into_iter().filter_map(|slot| slot.0.into_inner()).collect()
+}
+
+/// `each(i)` for every `i` below `n`, on the threads kept for landing if
+/// [`spread`] and [`should_spread`]; what each returns, in order.
+fn spread_each<T: Send>(n: usize, total_pages: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    spread_each_with(spread(), n, total_pages, each)
 }
 
 /// The pages of `[first, last)` the kernel says were written since it was
@@ -1209,7 +1240,11 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     }
     let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for (a, w) in spread_each(runs.len(), |r| {
+    let total_pages: usize = runs
+        .iter()
+        .map(|r| resolved[r.end - 1].1.saturating_sub(resolved[r.start].0))
+        .sum();
+    for (a, w) in spread_each(runs.len(), total_pages, |r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
         ask_run(&resolved[runs[r].clone()], &mut a, &mut w);
         (a, w)
@@ -1466,7 +1501,11 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::with_capacity(runs.len()), Vec::new());
     let (mut alone_asked, mut alone_empty) = (0u64, 0u64);
-    for (a, w, aa, ae) in spread_each(runs.len(), |r| {
+    let total_pages: usize = runs
+        .iter()
+        .map(|r| resolved[r.end - 1].1.saturating_sub(resolved[r.start].0))
+        .sum();
+    for (a, w, aa, ae) in spread_each(runs.len(), total_pages, |r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
         let (mut aa, mut ae) = (0u64, 0u64);
         ask_run_unified(&resolved[runs[r].clone()], &mut a, &mut w, &mut aa, &mut ae);
@@ -1534,7 +1573,8 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         }
     }
     let mut ahead = held_ahead.take();
-    let answers = spread_each(alone_ranges.len(), |r| {
+    let total_pages: usize = alone_ranges.iter().map(|&(f, l)| l.saturating_sub(f)).sum();
+    let answers = spread_each(alone_ranges.len(), total_pages, |r| {
         let (first, last) = alone_ranges[r];
         #[cfg(feature = "diagnostics")]
         let asking = std::time::Instant::now();
@@ -6957,5 +6997,31 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn spread_each_threshold_and_lockfree_slot_order() {
+        assert_eq!(AHEAD_GAP * PAGE, 8 << 20);
+        assert_eq!(SPREAD_MIN_PAGES * PAGE, 16 << 20);
+
+        assert!(!should_spread(false, 8, SPREAD_MIN_PAGES * 2));
+        assert!(!should_spread(true, 0, SPREAD_MIN_PAGES * 2));
+        assert!(!should_spread(true, 1, SPREAD_MIN_PAGES * 2));
+        assert!(!should_spread(true, 2, SPREAD_MIN_PAGES - 1));
+        assert!(!should_spread(true, 3, SPREAD_MIN_PAGES - 1));
+        assert!(should_spread(true, 2, SPREAD_MIN_PAGES));
+        assert!(should_spread(true, 3, SPREAD_MIN_PAGES + 1));
+        assert!(should_spread(true, 4, 4));
+
+        // 串行路径与并行无锁 `SyncSlot` 路径必须按原始下标顺序返回完全一致结果。
+        let serial: Vec<(usize, Vec<u64>)> =
+            spread_each_with(false, 32, SPREAD_MIN_PAGES * 2, |i| (i, vec![i as u64, (i * i) as u64]));
+        let parallel: Vec<(usize, Vec<u64>)> =
+            spread_each_with(true, 32, SPREAD_MIN_PAGES * 2, |i| (i, vec![i as u64, (i * i) as u64]));
+        assert_eq!(parallel, serial);
+
+        // 2 批大跨度（>= 16 MiB）走并行无锁路径同样保序完整。
+        let two_big: Vec<usize> = spread_each_with(true, 2, SPREAD_MIN_PAGES, |i| i * 100 + 7);
+        assert_eq!(two_big, vec![7, 107]);
     }
 }

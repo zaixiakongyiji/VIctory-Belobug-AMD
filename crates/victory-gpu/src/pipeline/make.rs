@@ -54,10 +54,7 @@ pub(crate) struct Pending {
     /// The last frame whose wait for it was counted into `waited_us`, plus
     /// one: the recording threads of a frame wait side by side.
     counted_frame: AtomicU64,
-    /// 首次进入同步等待的帧号（加 1 存储，`0` 表示尚未进入过同步等待），
-    /// 让同一帧内并发等待的计算管线共享首次放宽预算，后续帧不再重复触发首帧放宽。
-    first_wait_frame: AtomicU64,
-    /// 该非关键计算管线是否在累计等满首帧保护上限后仍未编完（避免后续连续多帧各硬卡 400 ms）。
+    /// 该非关键计算管线是否在累计等满首次编译保护上限后仍未编完（避免后续连续多帧各硬卡 400 ms）。
     timed_out: AtomicBool,
 }
 
@@ -102,7 +99,6 @@ impl Pending {
             used: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
             counted_frame: AtomicU64::new(0),
-            first_wait_frame: AtomicU64::new(0),
             timed_out: AtomicBool::new(false),
         }
     }
@@ -556,42 +552,84 @@ fn compute_late_budget() -> Duration {
 }
 
 /// 首次遭遇尚未编完的晚到计算管线时的保底单次等待上限（毫秒），
-/// 避免新区域蒙皮/形变/烘焙管线在常规 400 ms 阈值处被截断丢派发。
-const FIRST_COMPUTE_WAIT_MIN_MS: u64 = 2_500;
+/// 对齐常见 `VICTORY_COMPUTE_WAIT_MS=5000`，覆盖重型计算管线 3.2–4.8 s 首次编译，
+/// 避免兄弟录制线程在跨帧或 2.5 s 处被提前截断丢派发。
+const FIRST_COMPUTE_WAIT_MIN_MS: u64 = 5_000;
+
+/// 计算管线等待策略决策。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ComputeWaitDecision {
+    budget: Duration,
+    shared: bool,
+    /// 免扣同帧其他计算管线已消耗的 `SPENT[2]` 预算，避免无关管线等待提前削减首次/关键管线额度。
+    ignore_frame_spent: bool,
+}
+
+/// 非关键计算管线首次遭遇时的放宽下限（仍受 `compute_budget` 封顶）。
+fn compute_relaxed_floor(compute_budget: Duration, late_budget: Duration) -> Duration {
+    let base_late = if late_budget.is_zero() {
+        compute_budget
+    } else {
+        compute_budget.min(late_budget)
+    };
+    base_late
+        .max(Duration::from_millis(FIRST_COMPUTE_WAIT_MIN_MS))
+        .min(compute_budget)
+}
 
 /// 计算单次计算管线等待的本帧预算与跨线程共享策略：
-/// - 关键计算管线（前 180 帧或头模着色器 `61e54e90adccaf6a`）：完整保留 `compute_budget` 且独占不共享；
-/// - 首次遭遇的新计算管线：放宽至 `compute_budget.min(late.max(2500 ms))` 且独占，尽量一次编成 `made=true`；
-/// - 极端超长/异常卡死导致首帧等满仍未编完：后续帧直接返回 0（交由后台异步完成），避免连续 18 帧硬卡。
+/// - 关键计算管线（前 180 帧或头模着色器 `61e54e90adccaf6a`）：完整保留 `compute_budget`、独占且免扣 `SPENT[2]`；
+/// - 已标记首轮超时（`timed_out_before == true`）：直接返回 0 交由后台异步完成，防止坏着色器连续多帧硬卡；
+/// - 处于首次编译生命周期内（`!timed_out_before && waited_so_far < relaxed`）：允许跨 `F/F+1` 帧的兄弟线程
+///   以剩余放宽额度独占且免扣 `SPENT[2]` 等完本次编译，消除兄弟线程被截断导致的 `made=false`；
+/// - 其余退回常规 `late` 共享预算。
 fn compute_wait_policy(
     critical_compute: bool,
-    first_encounter: bool,
+    waited_so_far: Duration,
     timed_out_before: bool,
     compute_budget: Duration,
     late_budget: Duration,
     shared_on: bool,
-) -> (Duration, bool) {
+) -> ComputeWaitDecision {
     if compute_budget.is_zero() {
-        return (Duration::ZERO, false);
+        return ComputeWaitDecision {
+            budget: Duration::ZERO,
+            shared: false,
+            ignore_frame_spent: false,
+        };
     }
     if critical_compute {
-        return (compute_budget, false);
+        return ComputeWaitDecision {
+            budget: compute_budget,
+            shared: false,
+            ignore_frame_spent: true,
+        };
+    }
+    if timed_out_before {
+        return ComputeWaitDecision {
+            budget: Duration::ZERO,
+            shared: false,
+            ignore_frame_spent: false,
+        };
+    }
+    let relaxed = compute_relaxed_floor(compute_budget, late_budget);
+    if waited_so_far < relaxed {
+        return ComputeWaitDecision {
+            budget: relaxed.saturating_sub(waited_so_far),
+            shared: false,
+            ignore_frame_spent: true,
+        };
     }
     let base_late = if late_budget.is_zero() {
         compute_budget
     } else {
         compute_budget.min(late_budget)
     };
-    if first_encounter {
-        let relaxed = base_late
-            .max(Duration::from_millis(FIRST_COMPUTE_WAIT_MIN_MS))
-            .min(compute_budget);
-        return (relaxed, false);
+    ComputeWaitDecision {
+        budget: base_late,
+        shared: shared_on,
+        ignore_frame_spent: false,
     }
-    if timed_out_before {
-        return (Duration::ZERO, false);
-    }
-    (base_late, shared_on)
 }
 
 /// 当等待线程需要某条计算管线、且该任务仍在队列中尚未被任何后台 worker 领走时，
@@ -658,55 +696,90 @@ fn wait(p: &Arc<Pending>, frame: u64) {
             || p.shaders
                 .iter()
                 .any(|s| s.hash == "61e54e90adccaf6a"));
-    let (bucket, budget, shared) = if compute {
-        let frame_tag = frame.wrapping_add(1).max(1);
-        let first_encounter = match p.first_wait_frame.compare_exchange(
-            0,
-            frame_tag,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => true,
-            Err(prev) => prev == frame_tag,
-        };
+    let (bucket, budget, shared, ignore_frame_spent, relaxed_floor) = if compute {
+        let waited_so_far = Duration::from_micros(p.waited_us.load(Ordering::Relaxed));
         let timed_out_before = p.timed_out.load(Ordering::Acquire);
-        let (b, s) = compute_wait_policy(
+        let full = compute_budget();
+        let late = compute_late_budget();
+        let decision = compute_wait_policy(
             critical_compute,
-            first_encounter,
+            waited_so_far,
             timed_out_before,
-            compute_budget(),
-            compute_late_budget(),
+            full,
+            late,
             shared_budget(),
         );
-        (2usize, b, s)
+        (
+            2usize,
+            decision.budget,
+            decision.shared,
+            decision.ignore_frame_spent,
+            compute_relaxed_floor(full, late),
+        )
     } else if screen {
-        (1usize, screen_budget(), shared_budget())
+        (1usize, screen_budget(), shared_budget(), false, Duration::ZERO)
     } else {
-        (0usize, wait_budget(), shared_budget())
+        (0usize, wait_budget(), shared_budget(), false, Duration::ZERO)
     };
     if budget.is_zero() {
         return;
     }
-    wait_in_bucket(p, frame, bucket, budget, shared, compute, screen);
-    if compute && !critical_compute && p.made.get().is_none() {
-        let relaxed_floor = Duration::from_millis(FIRST_COMPUTE_WAIT_MIN_MS).min(compute_budget());
-        let waited_total = Duration::from_micros(p.waited_us.load(Ordering::Relaxed));
-        if waited_total >= relaxed_floor {
-            p.timed_out.store(true, Ordering::Release);
+    let abort_on_timeout = compute && !critical_compute;
+    wait_in_bucket(
+        p,
+        bucket,
+        WaitSpec {
+            frame,
+            budget,
+            shared,
+            ignore_frame_spent,
+            abort_on_timeout,
+            compute,
+            screen,
+        },
+    );
+    if abort_on_timeout {
+        mark_compute_timed_out_if_exhausted(p, relaxed_floor);
+    }
+}
+
+/// 当非关键计算管线在累计等满 `relaxed_floor` 后仍未编译完成时置位 `timed_out`，
+/// 并立即唤醒同在等待该管线的跨帧兄弟线程，防止坏着色器持续拖慢后续帧。
+fn mark_compute_timed_out_if_exhausted(p: &Pending, relaxed_floor: Duration) {
+    if p.made.get().is_some() {
+        return;
+    }
+    let waited_us = p.waited_us.load(Ordering::Relaxed);
+    if waited_us >= relaxed_floor.as_micros() as u64 && !p.timed_out.swap(true, Ordering::AcqRel) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if WAITERS.load(Ordering::Relaxed) > 0 {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
         }
     }
 }
 
-fn wait_in_bucket(
-    p: &Pending,
+#[derive(Clone, Copy)]
+struct WaitSpec {
     frame: u64,
-    bucket: usize,
     budget: Duration,
     shared: bool,
+    ignore_frame_spent: bool,
+    abort_on_timeout: bool,
     compute: bool,
     screen: bool,
-) {
-    let own_left = if compute {
+}
+
+fn wait_in_bucket(p: &Pending, bucket: usize, spec: WaitSpec) {
+    // The frame the budget belongs to, and what was waited of it (or is
+    // taken by a thread waiting now): 0 graphics, 1 screen passes, 2 compute.
+    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    wait_in_bucket_on(p, &SPENT[bucket], spec);
+}
+
+fn wait_in_bucket_on(p: &Pending, spent_of: &Mutex<(u64, Duration)>, spec: WaitSpec) {
+    let own_left = if spec.compute {
         let left = pipeline_left(
             compute_each(),
             Duration::from_micros(p.waited_us.load(Ordering::Relaxed)),
@@ -718,17 +791,15 @@ fn wait_in_bucket(
     } else {
         Duration::MAX
     };
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now): 0 graphics, 1 screen passes, 2 compute.
-    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
-    let spent_of = &SPENT[bucket];
-    let left = {
+    let left = if spec.ignore_frame_spent {
+        spec.budget.min(own_left)
+    } else {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
+        if spent.0 != spec.frame {
+            *spent = (spec.frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1).min(own_left);
-        if shared {
+        let left = spec.budget.saturating_sub(spent.1).min(own_left);
+        if spec.shared {
             spent.1 += left;
         }
         left
@@ -742,6 +813,9 @@ fn wait_in_bucket(
     WAITERS.fetch_add(1, Ordering::SeqCst);
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
+        if spec.abort_on_timeout && p.timed_out.load(Ordering::Acquire) {
+            break;
+        }
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -753,17 +827,20 @@ fn wait_in_bucket(
     let waited = started.elapsed().min(left);
     waiting.end();
     // (Once a frame, not once a thread: they wait at the same time.)
-    if compute && p.counted_frame.swap(frame.wrapping_add(1), Ordering::Relaxed) != frame.wrapping_add(1) {
+    if spec.compute
+        && p.counted_frame.swap(spec.frame.wrapping_add(1), Ordering::Relaxed)
+            != spec.frame.wrapping_add(1)
+    {
         p.waited_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
-    if screen && waited > Duration::from_millis(500) {
+    if spec.screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
             made = p.made.get().is_some(),
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
-    } else if compute && waited > Duration::from_millis(50) {
+    } else if spec.compute && waited > Duration::from_millis(50) {
         tracing::info!(
             ms = waited.as_millis() as u64,
             made = p.made.get().is_some(),
@@ -771,11 +848,11 @@ fn wait_in_bucket(
             "a compute dispatch waited for its host pipeline (VICTORY_COMPUTE_WAIT_MS=0: off)"
         );
     }
-    {
+    if !spec.ignore_frame_spent {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
-            if shared {
+        if spent.0 == spec.frame {
+            if spec.shared {
                 spent.1 = spent.1.saturating_sub(left - waited);
             } else {
                 spent.1 += waited;
@@ -1194,7 +1271,21 @@ mod tests {
         // Never queued, so never made.
         std::thread::scope(|s| {
             for _ in 0..4 {
-                s.spawn(|| wait_in_bucket(&p, u64::MAX - 200, 2, budget, false, true, false));
+                s.spawn(|| {
+                    wait_in_bucket(
+                        &p,
+                        2,
+                        WaitSpec {
+                            frame: u64::MAX - 200,
+                            budget,
+                            shared: false,
+                            ignore_frame_spent: false,
+                            abort_on_timeout: false,
+                            compute: true,
+                            screen: false,
+                        },
+                    )
+                });
             }
         });
         let one = Duration::from_micros(p.waited_us.load(Ordering::Relaxed));
@@ -1208,7 +1299,19 @@ mod tests {
             Ordering::Relaxed,
         );
         let started = Instant::now();
-        wait_in_bucket(&p, u64::MAX - 199, 2, Duration::from_millis(500), false, true, false);
+        wait_in_bucket(
+            &p,
+            2,
+            WaitSpec {
+                frame: u64::MAX - 199,
+                budget: Duration::from_millis(500),
+                shared: false,
+                ignore_frame_spent: false,
+                abort_on_timeout: false,
+                compute: true,
+                screen: false,
+            },
+        );
         assert!(
             started.elapsed() < Duration::from_millis(200),
             "past its own limit: {:?}",
@@ -1216,7 +1319,19 @@ mod tests {
         );
         for frame in [u64::MAX - 198, u64::MAX - 197] {
             let started = Instant::now();
-            wait_in_bucket(&p, frame, 2, Duration::from_millis(500), false, true, false);
+            wait_in_bucket(
+                &p,
+                2,
+                WaitSpec {
+                    frame,
+                    budget: Duration::from_millis(500),
+                    shared: false,
+                    ignore_frame_spent: false,
+                    abort_on_timeout: false,
+                    compute: true,
+                    screen: false,
+                },
+            );
             assert!(
                 started.elapsed() < Duration::from_millis(10),
                 "waited again in frame {frame}"
@@ -1315,39 +1430,253 @@ mod tests {
         assert_eq!(waiting.load(Ordering::Relaxed), 0);
     }
 
-    /// 首次遭遇晚到计算管线放宽至 >=2500ms（受 `compute_budget` 上限约束），首帧超时后后续帧不再连续硬卡；
-    /// 关键计算管线（前 180 帧/头模）始终完整保留 `compute_budget`。
+    /// 首次遭遇晚到计算管线对齐 5000ms（受 `compute_budget` 封顶）、免扣同帧 `SPENT[2]`，
+    /// 跨 `F/F+1` 帧仍共享未耗尽的首次放宽额度，超时后立即降 0ms 防连续硬卡；
+    /// 关键计算管线（前 180 帧/头模）始终完整保留 `compute_budget` 且免扣 `SPENT[2]`。
     #[test]
     fn compute_wait_policy_relaxes_first_encounter_and_suppresses_repeat_stalls() {
         let full = Duration::from_millis(5_000);
+        let full_10s = Duration::from_millis(10_000);
         let late = Duration::from_millis(400);
 
-        // 关键计算管线（前 180 帧 / 头模）：始终满额 5000ms、独占，不受 `timed_out_before` 影响。
-        assert_eq!(compute_wait_policy(true, true, false, full, late, true), (full, false));
-        assert_eq!(compute_wait_policy(true, false, true, full, late, true), (full, false));
-
-        // 首次遭遇晚到计算管线：放宽至 max(400ms, 2500ms) = 2500ms，独占完成一次编译。
+        // 关键计算管线（前 180 帧 / 头模）：始终满额、独占且免扣 `SPENT[2]`，不受 `timed_out_before` 影响。
         assert_eq!(
-            compute_wait_policy(false, true, false, full, late, true),
-            (Duration::from_millis(FIRST_COMPUTE_WAIT_MIN_MS), false)
+            compute_wait_policy(true, Duration::ZERO, false, full, late, true),
+            ComputeWaitDecision {
+                budget: full,
+                shared: false,
+                ignore_frame_spent: true,
+            }
         );
-        // 若 `compute_budget` 低于 2500ms，则按 `compute_budget` 封顶。
         assert_eq!(
-            compute_wait_policy(false, true, false, Duration::from_millis(1_200), late, true),
-            (Duration::from_millis(1_200), false)
+            compute_wait_policy(true, full, true, full, late, true),
+            ComputeWaitDecision {
+                budget: full,
+                shared: false,
+                ignore_frame_spent: true,
+            }
         );
 
-        // 首帧未满额超时时仍保留常规 late 预算；一旦标记超时则后续帧退至 0ms 交后台完成。
-        assert_eq!(compute_wait_policy(false, false, false, full, late, true), (late, true));
+        // 首次遭遇晚到计算管线：对齐 5000ms（在 10s 配置下也为 5000ms），独占且免扣 `SPENT[2]`。
         assert_eq!(
-            compute_wait_policy(false, false, true, full, late, true),
-            (Duration::ZERO, false)
+            compute_wait_policy(false, Duration::ZERO, false, full, late, true),
+            ComputeWaitDecision {
+                budget: Duration::from_millis(FIRST_COMPUTE_WAIT_MIN_MS),
+                shared: false,
+                ignore_frame_spent: true,
+            }
+        );
+        assert_eq!(
+            compute_wait_policy(false, Duration::ZERO, false, full_10s, late, true),
+            ComputeWaitDecision {
+                budget: Duration::from_millis(FIRST_COMPUTE_WAIT_MIN_MS),
+                shared: false,
+                ignore_frame_spent: true,
+            }
+        );
+        // 首次编译期间已累计部分等待（如跨 `F/F+1`），仍享有剩余 5000ms 放宽额度。
+        assert_eq!(
+            compute_wait_policy(false, Duration::from_millis(1_200), false, full, late, true),
+            ComputeWaitDecision {
+                budget: Duration::from_millis(3_800),
+                shared: false,
+                ignore_frame_spent: true,
+            }
+        );
+        // 若 `compute_budget` 低于 5000ms，则按 `compute_budget` 封顶。
+        assert_eq!(
+            compute_wait_policy(false, Duration::ZERO, false, Duration::from_millis(1_200), late, true),
+            ComputeWaitDecision {
+                budget: Duration::from_millis(1_200),
+                shared: false,
+                ignore_frame_spent: true,
+            }
+        );
+
+        // 未标记超时且已满放宽下限时回退常规 `late` 共享预算；一旦标记超时则直接 0ms。
+        assert_eq!(
+            compute_wait_policy(false, full, false, full, late, true),
+            ComputeWaitDecision {
+                budget: late,
+                shared: true,
+                ignore_frame_spent: false,
+            }
+        );
+        assert_eq!(
+            compute_wait_policy(false, Duration::ZERO, true, full, late, true),
+            ComputeWaitDecision {
+                budget: Duration::ZERO,
+                shared: false,
+                ignore_frame_spent: false,
+            }
         );
 
         // 关闭计算等待时一律 0ms。
         assert_eq!(
-            compute_wait_policy(false, true, false, Duration::ZERO, late, true),
-            (Duration::ZERO, false)
+            compute_wait_policy(false, Duration::ZERO, false, Duration::ZERO, late, true),
+            ComputeWaitDecision {
+                budget: Duration::ZERO,
+                shared: false,
+                ignore_frame_spent: false,
+            }
         );
+    }
+
+    /// 跨 `F/F+1` 帧的兄弟录制线程等待处于 `MAKING` 的首次计算管线时，
+    /// 即使 `SPENT[2]` 已被同帧其他管线耗尽，也不被提前截断且随编译完成同步唤醒。
+    #[test]
+    fn sibling_threads_across_frames_finish_first_compute_without_spent_deduction() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.compute = true;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = Arc::new(p);
+
+        let frame_f = 500u64;
+        // 模拟同帧 `F` 已有无关计算管线先花掉 400ms 的 `SPENT[2]`。
+        let spent_of = Mutex::new((frame_f, Duration::from_millis(400)));
+        let spent_ref = &spent_of;
+        let relaxed_floor = Duration::from_millis(250);
+
+        std::thread::scope(|s| {
+            let p_done = Arc::clone(&p);
+            s.spawn(move || {
+                // 编译耗时超过常规 `late` 阈值，但在 `relaxed_floor` 之内。
+                std::thread::sleep(Duration::from_millis(80));
+                p_done.make();
+            });
+
+            let p_f = Arc::clone(&p);
+            let h_f = s.spawn(move || {
+                let d = compute_wait_policy(
+                    false,
+                    Duration::from_micros(p_f.waited_us.load(Ordering::Relaxed)),
+                    p_f.timed_out.load(Ordering::Acquire),
+                    relaxed_floor,
+                    Duration::from_millis(20),
+                    true,
+                );
+                assert_eq!(d.budget, relaxed_floor);
+                assert!(d.ignore_frame_spent);
+                wait_in_bucket_on(
+                    &p_f,
+                    spent_ref,
+                    WaitSpec {
+                        frame: frame_f,
+                        budget: d.budget,
+                        shared: d.shared,
+                        ignore_frame_spent: d.ignore_frame_spent,
+                        abort_on_timeout: true,
+                        compute: true,
+                        screen: false,
+                    },
+                );
+                p_f.made.get().is_some()
+            });
+
+            let p_f1 = Arc::clone(&p);
+            let h_f1 = s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let d = compute_wait_policy(
+                    false,
+                    Duration::from_micros(p_f1.waited_us.load(Ordering::Relaxed)),
+                    p_f1.timed_out.load(Ordering::Acquire),
+                    relaxed_floor,
+                    Duration::from_millis(20),
+                    true,
+                );
+                assert_eq!(d.budget, relaxed_floor);
+                assert!(d.ignore_frame_spent);
+                wait_in_bucket_on(
+                    &p_f1,
+                    spent_ref,
+                    WaitSpec {
+                        frame: frame_f + 1,
+                        budget: d.budget,
+                        shared: d.shared,
+                        ignore_frame_spent: d.ignore_frame_spent,
+                        abort_on_timeout: true,
+                        compute: true,
+                        screen: false,
+                    },
+                );
+                p_f1.made.get().is_some()
+            });
+
+            assert!(h_f.join().unwrap(), "frame F thread should observe completed pipeline");
+            assert!(h_f1.join().unwrap(), "frame F+1 sibling thread should observe completed pipeline");
+        });
+        assert!(!p.timed_out.load(Ordering::Acquire));
+    }
+
+    /// 永不完成的异常计算管线等满一次放宽上限后置 `timed_out`，
+    /// 立刻唤醒跨帧兄弟线程，且后续帧直接返回 0ms 不再重复卡顿。
+    #[test]
+    fn hung_compute_marks_timed_out_wakes_sibling_and_skips_next_frames() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.compute = true;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = Arc::new(p);
+
+        let spent_of = Mutex::new((u64::MAX, Duration::ZERO));
+        let spent_ref = &spent_of;
+        let floor = Duration::from_millis(60);
+
+        let sibling_elapsed = std::thread::scope(|s| {
+            let p1 = Arc::clone(&p);
+            let h1 = s.spawn(move || {
+                wait_in_bucket_on(
+                    &p1,
+                    spent_ref,
+                    WaitSpec {
+                        frame: 700,
+                        budget: floor,
+                        shared: false,
+                        ignore_frame_spent: true,
+                        abort_on_timeout: true,
+                        compute: true,
+                        screen: false,
+                    },
+                );
+                mark_compute_timed_out_if_exhausted(&p1, floor);
+            });
+
+            let p2 = Arc::clone(&p);
+            let h2 = s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let started = Instant::now();
+                wait_in_bucket_on(
+                    &p2,
+                    spent_ref,
+                    WaitSpec {
+                        frame: 701,
+                        budget: Duration::from_millis(500),
+                        shared: false,
+                        ignore_frame_spent: true,
+                        abort_on_timeout: true,
+                        compute: true,
+                        screen: false,
+                    },
+                );
+                started.elapsed()
+            });
+
+            h1.join().unwrap();
+            h2.join().unwrap()
+        });
+
+        assert!(p.timed_out.load(Ordering::Acquire));
+        assert!(
+            sibling_elapsed < Duration::from_millis(250),
+            "sibling should wake promptly on timed_out instead of waiting 500ms: {sibling_elapsed:?}"
+        );
+        let next = compute_wait_policy(
+            false,
+            Duration::from_micros(p.waited_us.load(Ordering::Relaxed)),
+            p.timed_out.load(Ordering::Acquire),
+            Duration::from_millis(5_000),
+            Duration::from_millis(400),
+            true,
+        );
+        assert_eq!(next.budget, Duration::ZERO);
     }
 }

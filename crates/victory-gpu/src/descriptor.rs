@@ -439,9 +439,8 @@ fn sync_heaps_inner(early: bool) {
             if !before.is_empty() {
                 let phase = crate::timeline::span("the heaps' records: those that waited");
                 crate::land::each_view(true, before.len().div_ceil(make_grain), &|n| {
-                    for &index in before.chunks(make_grain).nth(n).unwrap_or_default() {
-                        host.mirror(index, start + u64::from(index) * step, false);
-                    }
+                    let chunk = before.chunks(make_grain).nth(n).unwrap_or_default();
+                    host.mirror_chunk(chunk, start, step);
                 });
                 phase.end();
                 mirrored += before.len() as u64;
@@ -686,9 +685,8 @@ fn sync_heaps_inner(early: bool) {
             let phase = crate::timeline::span("the heaps' records: made");
             let _p2_mir = crate::phase2_prof::span(crate::phase2_prof::t::HS_MIRROR);
             crate::land::each_view(true, make.len().div_ceil(make_grain), &|n| {
-                for &index in make.chunks(make_grain).nth(n).unwrap_or_default() {
-                    host.mirror(index, start + u64::from(index) * step, false);
-                }
+                let chunk = make.chunks(make_grain).nth(n).unwrap_or_default();
+                host.mirror_chunk(chunk, start, step);
             });
             phase.end();
         }

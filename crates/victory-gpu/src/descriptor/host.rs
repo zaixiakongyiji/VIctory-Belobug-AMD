@@ -291,6 +291,9 @@ pub(crate) struct HostHeap {
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
+    /// 非采样器标题槽（`0..count`）当前是否已装入预烘焙静态空描述符及其种类（受 `Made` 槽锁保护）：
+    /// `0` = 非空/真实视图/中性图/特化空视图，`1` = 2D 空纹理 SRV，`2` = 空缓冲 SRV，`3` = 空缓冲 UAV。
+    null_kind: Vec<std::sync::atomic::AtomicU8>,
     /// The records of the title's heap as the pass over records copied in
     /// as bytes last saw them ([`Copied::changes`]). Made on first
     /// use.
@@ -2180,6 +2183,9 @@ impl HostHeap {
                 .collect(),
             made: Made::new(count as usize),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            null_kind: (0..if sampler { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicU8::new(NULL_NONE))
+                .collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
@@ -2215,6 +2221,11 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
+        } else if !sampler {
+            // `fill_null` 已用 `null_view` 填满全部标题槽（`0..count`），标记初始态为 2D 空纹理 SRV。
+            for nk in &h.null_kind {
+                nk.store(NULL_TEX2D_SRV, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
@@ -2912,6 +2923,7 @@ impl HostHeap {
         note_before(index, shown, "at once (listed)");
         self.quick_is(index, 0);
         self.made.set(index, key);
+        self.clear_null_kind(index);
         let src_handle = views.slot_handle(made.at);
         if let Some(host) = host() {
             crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
@@ -3434,6 +3446,7 @@ impl HostHeap {
         };
         let emit_batch_and_keep =
             |at: u32, twin_ok: bool, kept_ref: Option<&ID3D12Resource>, batch: &mut CopyBatch| {
+                self.clear_null_kind(index);
                 batch.push_main(self, index, slot_h(at));
                 if twin_ok && twins {
                     batch.push_twin(self, self.raw + index, slot_h(at + 1));
@@ -3887,33 +3900,105 @@ impl HostHeap {
         }
     }
 
-    /// Makes slot `index` read nothing: a null view, or a plain sampler.
-    pub(crate) fn make_null(&self, index: u32) {
+    #[inline]
+    fn clear_null_kind(&self, index: u32) {
+        if let Some(nk) = self.null_kind.get(index as usize)
+            && nk.load(std::sync::atomic::Ordering::Relaxed) != NULL_NONE
+        {
+            nk.store(NULL_NONE, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn set_null_kind(&self, index: u32, kind: u8) {
+        if let Some(nk) = self.null_kind.get(index as usize) {
+            nk.store(kind, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn null_kind_is(&self, index: u32, want: u8) -> bool {
+        want != NULL_NONE
+            && self
+                .null_kind
+                .get(index as usize)
+                .is_some_and(|nk| nk.load(std::sync::atomic::Ordering::Acquire) == want)
+    }
+
+    #[cfg(test)]
+    fn null_kind_of(&self, index: u32) -> u8 {
+        self.null_kind
+            .get(index as usize)
+            .map_or(NULL_NONE, |nk| nk.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    #[inline]
+    fn keep_none_fast(&self, index: u32) {
+        if self
+            .kept_raw
+            .get(index as usize)
+            .is_some_and(|r| r.load(std::sync::atomic::Ordering::Acquire) == 0)
+        {
+            return;
+        }
+        self.keep(index, None);
+    }
+
+    /// 将指定种类的预烘焙静态空视图写入主槽 `index`（若传入 `batch` 则推入批拷贝队列），
+    /// 并在完成后更新 `self.null_kind[index] = kind`（须在 `Made` 锁保护下调用）。
+    fn write_static_null(
+        &self,
+        index: u32,
+        kind: u8,
+        fallback_view: Option<&View>,
+        batch: Option<&mut CopyBatch>,
+    ) {
+        if let Some(src) = static_null_handle(kind) {
+            if let Some(batch) = batch {
+                batch.push_main(self, index, src);
+                self.set_null_kind(index, kind);
+                return;
+            }
+            if let Some(host) = host() {
+                crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
+                // SAFETY: 目标为本堆有效槽位，源为预烘焙只读非着色器可见 `StaticNulls` 句柄。
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        self.cpu(index),
+                        src,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get(index as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.set_null_kind(index, kind);
+                return;
+            }
+        }
+        match fallback_view {
+            Some(view) => null_for(view, self.at(index)),
+            None => null_view(self.at(index)),
+        }
+        self.put(index);
+        self.set_null_kind(index, kind);
+    }
+
+    fn make_null_batched(&self, index: u32, mut batch: Option<&mut CopyBatch>) {
         if self.sampler {
             self.null_sampler(index);
-        } else if let Some(src) = static_null_tex2d_srv()
-            && let Some(host) = host()
-        {
-            crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
-            // SAFETY: 本堆有效槽位与预烘焙非着色器可见 2D 空纹理 SRV 句柄。
-            unsafe {
-                host.device.CopyDescriptorsSimple(
-                    1,
-                    self.cpu(index),
-                    src,
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
-            }
-            #[cfg(feature = "diagnostics")]
-            if let Some(written) = self.written.get(index as usize) {
-                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
-            }
-        } else {
-            null_view(self.at(index));
-            self.put(index);
+        } else if !self.null_kind_is(index, NULL_TEX2D_SRV) {
+            self.write_static_null(index, NULL_TEX2D_SRV, None, batch.as_deref_mut());
         }
-        self.clear_twin(index);
-        self.keep(index, None);
+        self.clear_twin_batched(index, batch);
+        self.keep_none_fast(index);
+    }
+
+    /// Makes slot `index` read nothing: a null view, or a plain sampler.
+    pub(crate) fn make_null(&self, index: u32) {
+        self.make_null_batched(index, None);
     }
 
     /// Where the raw twin of slot `index` is made.
@@ -3933,29 +4018,38 @@ impl HostHeap {
         }
     }
 
-    /// The raw twin of slot `index` is a null view again.
-    fn clear_twin(&self, index: u32) {
+    /// The raw twin of slot `index` is a null view again (batched when `batch` is provided).
+    fn clear_twin_batched(&self, index: u32, batch: Option<&mut CopyBatch>) {
         if let Some(made) = self.twins.get(index as usize)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            if let Some(src) = static_null_buffer_srv()
-                && let Some(host) = host()
-            {
-                crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
-                // SAFETY: 本堆有效 raw twin 槽位与预烘焙非着色器可见空缓冲 SRV 句柄。
-                unsafe {
-                    host.device.CopyDescriptorsSimple(
-                        1,
-                        self.cpu(self.raw + index),
-                        src,
-                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    );
+            if let Some(src) = static_null_buffer_srv() {
+                if let Some(batch) = batch {
+                    batch.push_twin(self, self.raw + index, src);
+                    return;
                 }
-            } else {
-                null_buffer_view(self.at(self.raw + index));
-                self.put(self.raw + index);
+                if let Some(host) = host() {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
+                    // SAFETY: 本堆有效 raw twin 槽位与预烘焙非着色器可见空缓冲 SRV 句柄。
+                    unsafe {
+                        host.device.CopyDescriptorsSimple(
+                            1,
+                            self.cpu(self.raw + index),
+                            src,
+                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        );
+                    }
+                    return;
+                }
             }
+            null_buffer_view(self.at(self.raw + index));
+            self.put(self.raw + index);
         }
+    }
+
+    /// The raw twin of slot `index` is a null view again.
+    fn clear_twin(&self, index: u32) {
+        self.clear_twin_batched(index, None);
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's), avoiding
@@ -3976,10 +4070,10 @@ impl HostHeap {
         let old = {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().map_or(0usize, |r| r.as_raw() as usize) == want_raw {
-                self.kept_raw[idx].store(want_raw, Relaxed);
+                self.kept_raw[idx].store(want_raw, std::sync::atomic::Ordering::Release);
                 return;
             }
-            self.kept_raw[idx].store(want_raw, Relaxed);
+            self.kept_raw[idx].store(want_raw, std::sync::atomic::Ordering::Release);
             std::mem::replace(&mut *slot, resource.cloned())
         };
         if let Some(old) = old {
@@ -4003,10 +4097,10 @@ impl HostHeap {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
             if slot.as_ref().map_or(0usize, |r| r.as_raw() as usize) == want_raw {
-                self.kept_raw[idx].store(want_raw, Relaxed);
+                self.kept_raw[idx].store(want_raw, std::sync::atomic::Ordering::Release);
                 return;
             }
-            self.kept_raw[idx].store(want_raw, Relaxed);
+            self.kept_raw[idx].store(want_raw, std::sync::atomic::Ordering::Release);
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -4279,6 +4373,7 @@ impl HostHeap {
     /// The descriptor this thread made last ([`HostHeap::at`]) goes to slot
     /// `index`.
     fn put(&self, index: u32) {
+        self.clear_null_kind(index);
         self.copy_to(index, 0);
     }
 
@@ -4469,6 +4564,32 @@ impl HostHeap {
             return Some(view);
         }
         let held = self.made.lock(index);
+        let mut flushed_quick = Vec::new();
+        let (view, stale) = self.mirror_slot_locked(index, handle, for_draw, None, &mut flushed_quick);
+        drop(held);
+        if !stale.is_empty() {
+            self.unmake_stale(index, stale);
+        }
+        view
+    }
+
+    /// 已持有 `self.made` 槽锁的统一镜像内核（供单槽 `mirror` 与 `for_draw == false` 批镜像 `mirror_chunk` 共用）：
+    /// - 对 `later == true` 且归属 3 种静态空视图的槽位：若 `shown == 0 && null_kind == want` 直接零 COM 跳过，
+    ///   否则经 `batch`（批模式）或 `CopyDescriptorsSimple`（单槽模式）写入并记录 `null_kind`；
+    /// - 写入真实视图、灰图或非静态空视图时均强制清 `null_kind = NULL_NONE`；
+    /// - 返回待锁外处理的 `(view, stale)`，绝不在持 `Made` 锁期间调用 `unmake_stale`。
+    fn mirror_slot_locked(
+        &self,
+        index: u32,
+        handle: u64,
+        for_draw: bool,
+        mut batch: Option<&mut CopyBatch>,
+        flushed_quick: &mut Vec<(u32, u64)>,
+    ) -> (Option<View>, Vec<(u32, u64)>) {
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        // Generations start at 1, so a made slot's key is never 0.
+        let key = u64::from(generation) << 32 | u64::from(i);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
@@ -4477,141 +4598,244 @@ impl HostHeap {
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
-                self.make_null(index);
+                self.make_null_batched(index, batch);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 let _ = self.note_buffer(index, None, false);
             }
-            return None;
+            return (None, Vec::new());
         };
-        if shown != key {
-            // Views of other textures in the memory this one describes
-            // are stale: their host slots read nothing from here on, and
-            // let go of the host copies they held.
-            // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer(index, Some(&view), for_draw);
-            // A view of a texture object that has no host copy yet waits
-            // for it, as buffer views wait for a draw: the slot is made
-            // when the texture is first used (`super::make_waiting`), or
-            // here when a draw reads the slot through a table.
-            let waiting = if for_draw { None } else { view.waiting_texture() };
-            if let Some(texture) = waiting {
-                super::wait_for(texture, handle);
+        if shown == key {
+            return (Some(view), Vec::new());
+        }
+        // Views of other textures in the memory this one describes
+        // are stale: their host slots read nothing from here on, and
+        // let go of the host copies they held.
+        // (When this slot's lock is let go: a lock at a time.)
+        let stale = self.note_buffer(index, Some(&view), for_draw);
+        // A view of a texture object that has no host copy yet waits
+        // for it, as buffer views wait for a draw: the slot is made
+        // when the texture is first used (`super::make_waiting`), or
+        // here when a draw reads the slot through a table.
+        let waiting = if for_draw { None } else { view.waiting_texture() };
+        if let Some(texture) = waiting {
+            super::wait_for(texture, handle);
+        }
+        let later = !for_draw && (view.defer_until_use() || waiting.is_some());
+        // Another view of the placed texture the slot shows already (a
+        // title that streams a texture in writes its view again with
+        // more mips each time some arrive): the slot goes on showing
+        // the old view until a draw or the texture pass makes the new
+        // one and uploads what it shows. Made null here, the texture
+        // read as nothing for as long as it waited in the queue, every
+        // time it got sharper.
+        if later
+            && keep_views()
+            && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+        {
+            let kin = kin(&old, &view);
+            if kin == Kin::Same {
+                KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return (Some(view), stale);
             }
-            let later = !for_draw && (view.defer_until_use() || waiting.is_some());
-            // Another view of the placed texture the slot shows already (a
-            // title that streams a texture in writes its view again with
-            // more mips each time some arrive): the slot goes on showing
-            // the old view until a draw or the texture pass makes the new
-            // one and uploads what it shows. Made null here, the texture
-            // read as nothing for as long as it waited in the queue, every
-            // time it got sharper.
-            if later
-                && keep_views()
-                && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
-            {
-                let kin = kin(&old, &view);
-                if kin == Kin::Same {
-                    KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    drop(held);
-                    self.unmake_stale(index, stale);
-                    return Some(view);
+            // And of another texture that can stand for it
+            // ([`keep_shown`]): black, then grey for a frame or two is
+            // what popped.
+            if is_texture_view(&old) {
+                let keep = keep_shown();
+                let eligible = kin.kept(keep);
+                // Never drop an already-resident Same/Moved/Sized texture to NULL
+                // on a transient `!room_lately()` dip — keeping the existing GPU
+                // texture costs zero extra VRAM. `VICTORY_KEEP_SHOWN=3` also keeps
+                // `Other` regardless of room.
+                let room_ok =
+                    matches!(kin, Kin::Moved | Kin::Sized) || keep >= 3 || crate::resource::room_lately();
+                let kept = room_ok && eligible;
+                if !room_ok && eligible {
+                    TEX_HEALTH[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                // And of another texture that can stand for it
-                // ([`keep_shown`]): black, then grey for a frame or two is
-                // what popped.
-                if is_texture_view(&old) {
-                    let keep = keep_shown();
-                    let eligible = kin.kept(keep);
-                    // Never drop an already-resident Same/Moved/Sized texture to NULL
-                    // on a transient `!room_lately()` dip — keeping the existing GPU
-                    // texture costs zero extra VRAM. `VICTORY_KEEP_SHOWN=3` also keeps
-                    // `Other` regardless of room.
-                    let room_ok =
-                        matches!(kin, Kin::Moved | Kin::Sized) || keep >= 3 || crate::resource::room_lately();
-                    let kept = room_ok && eligible;
-                    if !room_ok && eligible {
-                        TEX_HEALTH[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                rewritten(kin, kept);
+                if kept {
+                    return (Some(view), stale);
+                }
+            }
+        }
+        // A texture made while lists sent before it may still run: those
+        // read this slot by index, and must not find it ([`show_new_later`]).
+        // The slot shows what it showed (or the neutral texture), and the
+        // new view when they have all run.
+        if !later
+            && !self.sampler
+            && show_new_later()
+            && is_texture_view(&view)
+            && let Some(after) = begun_before(&view)
+        {
+            // Asked again (each draw that reads the slot, each pass)
+            // while it waits: nothing more to do.
+            let own = (std::ptr::from_ref(self) as usize, index, key);
+            if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
+                return (Some(view), stale);
+            }
+            let old = view_at(shown as u32, (shown >> 32) as u32);
+            let kept =
+                old.is_some_and(|old| keeps_with(kin(&old, &view), keep_shown(), crate::resource::room_lately()));
+            if shown == 0 || !kept {
+                #[cfg(feature = "diagnostics")]
+                note_before(index, shown, "neutral, new texture");
+                self.quick_is(index, 0);
+                self.made.set(index, 0);
+                let kept = neutral_for(&view, self.at(index));
+                self.put(index);
+                self.clear_twin_batched(index, batch);
+                self.keep(index, kept);
+            }
+            let late = Some(crate::frame::current());
+            let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::now_ms() };
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return (Some(view), stale);
+        }
+        #[cfg(feature = "diagnostics")]
+        if !self.sampler && is_texture_view(&view) {
+            note_before(index, shown, if later { "null, waits" } else { "at once" });
+        }
+        self.quick_is(index, 0);
+        if later {
+            self.made.set(index, 0);
+            if !self.sampler {
+                if let Some(want) = classify_static_null(&view) {
+                    if !(shown == 0 && self.null_kind_is(index, want)) {
+                        self.write_static_null(index, want, Some(&view), batch.as_deref_mut());
                     }
-                    rewritten(kin, kept);
-                    if kept {
-                        drop(held);
-                        self.unmake_stale(index, stale);
-                        return Some(view);
-                    }
+                    self.clear_twin_batched(index, batch);
+                    self.keep_none_fast(index);
+                    return (Some(view), stale);
                 }
-            }
-            // A texture made while lists sent before it may still run: those
-            // read this slot by index, and must not find it ([`show_new_later`]).
-            // The slot shows what it showed (or the neutral texture), and the
-            // new view when they have all run.
-            if !later
-                && !self.sampler
-                && show_new_later()
-                && is_texture_view(&view)
-                && let Some(after) = begun_before(&view)
-            {
-                // Asked again (each draw that reads the slot, each pass)
-                // while it waits: nothing more to do.
-                let own = (std::ptr::from_ref(self) as usize, index, key);
-                if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
-                    drop(held);
-                    self.unmake_stale(index, stale);
-                    return Some(view);
-                }
-                let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept =
-                    old.is_some_and(|old| keeps_with(kin(&old, &view), keep_shown(), crate::resource::room_lately()));
-                if shown == 0 || !kept {
-                    #[cfg(feature = "diagnostics")]
-                    note_before(index, shown, "neutral, new texture");
-                    self.quick_is(index, 0);
-                    self.made.set(index, 0);
-                    let kept = neutral_for(&view, self.at(index));
-                    self.put(index);
-                    self.clear_twin(index);
-                    self.keep(index, kept);
-                }
-                let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::now_ms() };
-                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
-                NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                drop(held);
-                self.unmake_stale(index, stale);
-                return Some(view);
-            }
-            #[cfg(feature = "diagnostics")]
-            if !self.sampler && is_texture_view(&view) {
-                note_before(index, shown, if later { "null, waits" } else { "at once" });
-            }
-            self.quick_is(index, 0);
-            self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
-                None
-            } else {
-                make_twinned(&view, self.at(index), self.twin(index))
-            };
-            let stand_in = if kept.is_none() && !self.sampler {
-                if gray_waiting() {
+                let stand_in = if gray_waiting() {
                     neutral_for(&view, self.at(index))
                 } else {
                     null_for(&view, self.at(index));
                     None
-                }
-            } else {
-                None
-            };
-            if kept.is_some() || !self.sampler {
+                };
                 self.put(index);
+                self.clear_twin_batched(index, batch);
+                self.keep(index, stand_in);
+                return (Some(view), stale);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten().or(stand_in));
-            self.quick_is(index, if later { 0 } else { key });
-            drop(held);
-            self.unmake_stale(index, stale);
+            self.clear_twin_batched(index, batch);
+            self.keep_none_fast(index);
+            return (Some(view), stale);
         }
-        Some(view)
+        self.made.set(index, key);
+        let kept = make_twinned(&view, self.at(index), self.twin(index));
+        let stand_in = if kept.is_none() && !self.sampler {
+            if gray_waiting() {
+                neutral_for(&view, self.at(index))
+            } else {
+                null_for(&view, self.at(index));
+                None
+            }
+        } else {
+            None
+        };
+        if kept.is_some() || !self.sampler {
+            self.put(index);
+        }
+        if kept.is_some() && twinned(&view) {
+            self.twin_made(index, true);
+        } else {
+            self.clear_twin_batched(index, batch.as_deref_mut());
+        }
+        self.keep(index, kept.flatten().or(stand_in));
+        if batch.is_some() {
+            flushed_quick.push((index, key));
+        } else {
+            self.quick_is(index, key);
+        }
+        (Some(view), stale)
+    }
+
+    /// `sync_heaps`（`for_draw == false`）专用 32 槽批镜像入口：
+    /// 1) 无锁过滤 `quick` 已命中槽，排序去重后按严格升序持有涉及的 `Made` 分片锁（零死锁、防同槽乱序）；
+    /// 2) 复用 `CopyBatch` 将整块静态空视图与 `clear_twin` 合并为单次多段 `CopyDescriptors` 刷出；
+    /// 3) 对 `shown == 0` 且待写静态空视图种类与 `null_kind` 一致的槽位实现零 COM 零拷贝跳过；
+    /// 4) 刷出完成后才 Release 发布 `quick`，释放分片锁后再统一 `unmake_stale` 与 `flush_retired_tls`。
+    pub(crate) fn mirror_chunk(&self, slots: &[u32], start: u64, step: u64) {
+        if slots.is_empty() {
+            return;
+        }
+        if self.sampler || slots.len() == 1 || static_nulls().is_none() {
+            for &index in slots {
+                self.mirror(index, start + u64::from(index) * step, false);
+            }
+            return;
+        }
+        const MAX_CHUNK: usize = 64;
+        let qm = quick_mirror();
+        for chunk in slots.chunks(MAX_CHUNK) {
+            let mut pending: Vec<u32> = Vec::with_capacity(chunk.len());
+            for &index in chunk {
+                if index >= self.count {
+                    self.mirror(index, start + u64::from(index) * step, false);
+                    continue;
+                }
+                let handle = start + u64::from(index) * step;
+                // SAFETY: `handle` 是标题描述符堆有效槽位。
+                let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if tag == VIEW_TAG
+                    && qm
+                    && self
+                        .quick
+                        .get(index as usize)
+                        .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+                    && view_at(i, generation).is_some()
+                {
+                    continue;
+                }
+                pending.push(index);
+            }
+            if pending.is_empty() {
+                continue;
+            }
+            pending.sort_unstable();
+            pending.dedup();
+
+            let mut shards: Vec<usize> = pending.iter().map(|&idx| Made::lock_index(idx)).collect();
+            shards.sort_unstable();
+            shards.dedup();
+            let shard_guards: Vec<_> = shards.iter().map(|&s| self.made.lock_shard(s)).collect();
+
+            let mut batch = CopyBatch::new();
+            let mut flushed_quick: Vec<(u32, u64)> = Vec::new();
+            let mut all_stale: Vec<(u32, Vec<(u32, u64)>)> = Vec::new();
+
+            for &index in &pending {
+                let handle = start + u64::from(index) * step;
+                let (_, stale) = self.mirror_slot_locked(
+                    index,
+                    handle,
+                    false,
+                    Some(&mut batch),
+                    &mut flushed_quick,
+                );
+                if !stale.is_empty() {
+                    all_stale.push((index, stale));
+                }
+            }
+
+            batch.flush(self);
+            for (idx, key) in flushed_quick {
+                self.quick_is(idx, key);
+            }
+            drop(shard_guards);
+
+            for (idx, stale) in all_stale {
+                self.unmake_stale(idx, stale);
+            }
+            crate::host::flush_retired_tls();
+        }
     }
 
     /// `heap_buffer_pass` 专用 64 槽批镜像入口：
@@ -4807,6 +5031,7 @@ impl HostHeap {
                             }
                             self.quick_is(item.index, 0);
                             self.made.set(item.index, item.key);
+                            self.clear_null_kind(item.index);
                             batch.push_main(self, item.index, item.h_main);
                             if item.has_twin {
                                 batch.push_twin(self, self.raw + item.index, item.h_twin);
@@ -6531,14 +6756,29 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         _ => return null_view(at),
     };
-    let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
-    } else {
-        null_uav_desc(dimension)
+    if buffer {
+        null_buffer_uav(at);
+        return;
+    }
+    let desc = null_uav_desc(dimension);
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        host.device.CreateUnorderedAccessView(
+            None::<&ID3D12Resource>,
+            None::<&ID3D12Resource>,
+            Some(&desc),
+            at,
+        )
+    };
+}
+
+/// 空缓冲 UAV 描述符（`DXGI_FORMAT_R32_UINT` / `D3D12_UAV_DIMENSION_BUFFER`）：供 `null_for` 与 `StaticNulls` 共享。
+fn null_buffer_uav(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        ..Default::default()
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
@@ -8146,13 +8386,240 @@ mod tests {
         assert_ne!(c, a);
         assert_ne!(c, b);
     }
+
+    #[test]
+    fn null_kind_tracks_real_views_skips_same_static_null_and_recopies_different_kind() {
+        let Some(heap) = HostHeap::new(false, 16) else {
+            return; // no host GPU
+        };
+        // 初始 `fill_null` 完成后，全部非采样器标题槽均处于 `NULL_TEX2D_SRV (1)`。
+        assert_eq!(heap.null_kind_of(0), NULL_TEX2D_SRV);
+        assert_eq!(heap.null_kind_of(15), NULL_TEX2D_SRV);
+
+        // `StaticNulls` 三种预烘焙空视图均存在且句柄互异。
+        let h_tex = static_null_tex2d_srv().expect("static tex2d srv");
+        let h_buf = static_null_buffer_srv().expect("static buffer srv");
+        let h_uav = static_null_buffer_uav().expect("static buffer uav");
+        assert_ne!(h_tex.ptr, h_buf.ptr);
+        assert_ne!(h_tex.ptr, h_uav.ptr);
+        assert_ne!(h_buf.ptr, h_uav.ptr);
+
+        // 构造真实可读客体内存用于 `for_draw=true` 真实缓冲视图物化。
+        let mut backing = vec![0x5Au8; 4096];
+        let backing_addr = backing.as_mut_ptr() as u64;
+        let make_placed_buf = |uav: bool, addr: u64, elems: u32| {
+            let mut desc = [0u32; 16];
+            desc[0] = 42; // R32_UINT
+            desc[1] = 1; // BUFFER
+            desc[5] = elems;
+            desc[6] = elems;
+            desc[7] = 4;
+            desc[10] = addr as u32;
+            desc[11] = (addr >> 32) as u32;
+            View::Placed(uav, [1, 0, 0, 0, 4096, 0, 1, 0x1_0001, 0, 1, 0, 0, 0, 0], desc)
+        };
+        let buf_srv_a = make_placed_buf(false, backing_addr, 64);
+        let buf_srv_b = make_placed_buf(false, backing_addr + 256, 32);
+        let buf_uav_a = make_placed_buf(true, backing_addr, 64);
+        let tex_2d = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 0, 1, 0, 0, 0, 0], [0; 16]);
+        let tex_uav = View::Placed(true, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 0, 1, 0, 0, 0, 0], [0; 16]);
+
+        assert_eq!(classify_static_null(&buf_srv_a), Some(NULL_BUFFER_SRV));
+        assert_eq!(classify_static_null(&buf_uav_a), Some(NULL_BUFFER_UAV));
+        assert_eq!(classify_static_null(&View::Shader(0, None)), Some(NULL_TEX2D_SRV));
+        assert_eq!(classify_static_null(&tex_2d), None);
+        assert_eq!(classify_static_null(&tex_uav), None);
+        assert_eq!(classify_static_null(&View::Constant(backing_addr, 256)), None);
+
+        let mut records = [[0u32; 8]; 16];
+        let slot = 3u32;
+        let handle = records[slot as usize].as_mut_ptr() as u64;
+
+        // 1) 初始态 `NULL_TEX2D_SRV(1)` 写入延迟缓冲 SRV -> 切为 `NULL_BUFFER_SRV(2)`，入 `CopyBatch` 1 条。
+        crate::descriptor::record(handle, buf_srv_a.clone());
+        {
+            let _held = heap.made.lock(slot);
+            let mut batch = CopyBatch::new();
+            let mut fq = Vec::new();
+            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq);
+            assert!(v.is_some());
+            assert_eq!(batch.main_len, 1, "transition 1 -> 2 must copy");
+            batch.flush(&heap);
+        }
+        assert!(!heap.made(slot));
+        assert_eq!(heap.null_kind_of(slot), NULL_BUFFER_SRV);
+
+        // 2) 同槽再写另一条延迟缓冲 SRV（`shown == 0 && null_kind == 2`）-> 零 COM 跳过（`batch.main_len == 0`）。
+        crate::descriptor::record(handle, buf_srv_b);
+        {
+            let _held = heap.made.lock(slot);
+            let mut batch = CopyBatch::new();
+            let mut fq = Vec::new();
+            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq);
+            assert!(v.is_some());
+            assert_eq!(batch.main_len, 0, "same static null kind must skip COM copy");
+            assert_eq!(batch.twin_len, 0);
+        }
+        assert_eq!(heap.null_kind_of(slot), NULL_BUFFER_SRV);
+
+        // 3) 切换为不同类静态空（缓冲 UAV）-> 必须重拷贝并切换至 `NULL_BUFFER_UAV(3)`。
+        crate::descriptor::record(handle, buf_uav_a.clone());
+        {
+            let _held = heap.made.lock(slot);
+            let mut batch = CopyBatch::new();
+            let mut fq = Vec::new();
+            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq);
+            assert!(v.is_some());
+            assert_eq!(batch.main_len, 1, "different static null kind 2 -> 3 must re-copy");
+            batch.flush(&heap);
+        }
+        assert_eq!(heap.null_kind_of(slot), NULL_BUFFER_UAV);
+
+        // 4) `for_draw=true` 物化真实缓冲视图 -> `made(slot) == true` 且 `null_kind` 必须清 0。
+        crate::descriptor::record(handle, buf_srv_a);
+        assert!(heap.mirror(slot, handle, true).is_some());
+        assert!(heap.made(slot));
+        assert_eq!(heap.null_kind_of(slot), NULL_NONE);
+
+        // 5) 真实视图槽被覆盖为延迟缓冲 UAV（`shown != 0 && null_kind == 0`）-> 绝不误跳，回落 `NULL_BUFFER_UAV(3)`。
+        crate::descriptor::record(handle, buf_uav_a);
+        {
+            let _held = heap.made.lock(slot);
+            let mut batch = CopyBatch::new();
+            let mut fq = Vec::new();
+            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq);
+            assert!(v.is_some());
+            assert_eq!(batch.main_len, 1, "live real view slot must never be skipped");
+            batch.flush(&heap);
+        }
+        assert!(!heap.made(slot));
+        assert_eq!(heap.null_kind_of(slot), NULL_BUFFER_UAV);
+
+        // 6) 再写一次真实视图后清成死记录 -> 归回 `NULL_TEX2D_SRV(1)`。
+        let buf_srv_c = make_placed_buf(false, backing_addr, 32);
+        crate::descriptor::record(handle, buf_srv_c);
+        assert!(heap.mirror(slot, handle, true).is_some());
+        assert_eq!(heap.null_kind_of(slot), NULL_NONE);
+        // SAFETY: `handle` 指向 `records[slot]` 有效对齐内存。
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([0; 3]) };
+        assert!(heap.mirror(slot, handle, false).is_none());
+        assert!(!heap.made(slot));
+        assert_eq!(heap.null_kind_of(slot), NULL_TEX2D_SRV);
+    }
+
+    #[test]
+    fn mirror_chunk_batches_32_slots_and_preserves_null_kind_and_clears() {
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let mut backing = vec![0x33u8; 4096];
+        let backing_addr = backing.as_mut_ptr() as u64;
+        let make_placed_buf = |uav: bool, off: u64| {
+            let addr = backing_addr + off;
+            let mut desc = [0u32; 16];
+            desc[0] = 42;
+            desc[1] = 1;
+            desc[5] = 16;
+            desc[6] = 16;
+            desc[7] = 4;
+            desc[10] = addr as u32;
+            desc[11] = (addr >> 32) as u32;
+            View::Placed(uav, [1, 0, 0, 0, 4096, 0, 1, 0x1_0001, 0, 1, 0, 0, 0, 0], desc)
+        };
+
+        let mut records = [[0u32; 8]; 40];
+        let base = records.as_mut_ptr() as u64;
+        const STEP: u64 = 32;
+
+        // 预物化 0..8 槽为真实视图，随后清空为死记录测试批清理。
+        for i in 0..8u32 {
+            let h = base + u64::from(i) * STEP;
+            crate::descriptor::record(h, make_placed_buf(false, u64::from(i) * 64));
+            assert!(heap.mirror(i, h, true).is_some());
+            assert_eq!(heap.null_kind_of(i), NULL_NONE);
+            // SAFETY: `h` 指向 `records[i]` 有效内存。
+            unsafe { (h as *mut [u32; 3]).write_unaligned([0; 3]) };
+        }
+        // 8..20 槽写延迟缓冲 SRV，20..32 槽写延迟缓冲 UAV。
+        for i in 8..20u32 {
+            crate::descriptor::record(base + u64::from(i) * STEP, make_placed_buf(false, u64::from(i) * 64));
+        }
+        for i in 20..32u32 {
+            crate::descriptor::record(base + u64::from(i) * STEP, make_placed_buf(true, u64::from(i) * 64));
+        }
+
+        // 故意传入乱序 + 重复槽号验证去重排序与批刷安全性。
+        let mut indices: Vec<u32> = (0..32u32).rev().collect();
+        indices.push(10);
+        indices.push(25);
+        heap.mirror_chunk(&indices, base, STEP);
+
+        for i in 0..8u32 {
+            assert!(!heap.made(i));
+            assert_eq!(heap.null_kind_of(i), NULL_TEX2D_SRV);
+        }
+        for i in 8..20u32 {
+            assert!(!heap.made(i));
+            assert_eq!(heap.null_kind_of(i), NULL_BUFFER_SRV);
+        }
+        for i in 20..32u32 {
+            assert!(!heap.made(i));
+            assert_eq!(heap.null_kind_of(i), NULL_BUFFER_UAV);
+        }
+        let buf_slots = heap.buffer_slots();
+        for i in 8..32u32 {
+            assert!(buf_slots.contains(&i), "buffer slot {i} should be registered");
+        }
+
+        // 第二遍在相同记录上执行 `mirror_chunk` 全部零故障保持原态。
+        heap.mirror_chunk(&indices, base, STEP);
+        for i in 8..20u32 {
+            assert_eq!(heap.null_kind_of(i), NULL_BUFFER_SRV);
+        }
+        for i in 20..32u32 {
+            assert_eq!(heap.null_kind_of(i), NULL_BUFFER_UAV);
+        }
+    }
 }
 
-/// 全局预烘焙只读非着色器可见空描述符堆（消除 `make_null`/`clear_twin` 热路径重复 `CreateShaderResourceView`）。
+/// 标题槽位当前静态空描述符种类（`HostHeap::null_kind`）：
+/// `0` = 非空/真实视图/中性图/特化空视图；`1` = 2D 空纹理 SRV；`2` = 空缓冲 SRV；`3` = 空缓冲 UAV。
+const NULL_NONE: u8 = 0;
+const NULL_TEX2D_SRV: u8 = 1;
+const NULL_BUFFER_SRV: u8 = 2;
+const NULL_BUFFER_UAV: u8 = 3;
+
+/// 判定 `view` 的回退空描述符是否与 `StaticNulls` 中 3 种预烘焙空视图之一逐位等价：
+/// 仅当 `neutral_for` / `null_for` 必然产出该静态空视图（绝不命中 `neutral_at` 灰图或特化维度空视图）时返回 `Some(kind)`。
+fn classify_static_null(view: &View) -> Option<u8> {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    match view {
+        View::Unordered(r, _, desc) => {
+            (is_buffer(r) || desc.is_some_and(|d| d[1] == 1)).then_some(NULL_BUFFER_UAV)
+        }
+        View::Placed(true, resource, _) => (resource[0] == 1).then_some(NULL_BUFFER_UAV),
+        View::Shader(r, desc) => {
+            if desc.is_some_and(|d| d[1] == 1)
+                || (is_buffer(r) && !desc.is_some_and(|d| matches!(d[1], 4 | 5)))
+            {
+                Some(NULL_BUFFER_SRV)
+            } else if desc.is_none() {
+                Some(NULL_TEX2D_SRV)
+            } else {
+                None
+            }
+        }
+        View::Placed(false, resource, _) => (resource[0] == 1).then_some(NULL_BUFFER_SRV),
+        View::Constant(..) | View::Sampler(..) | View::ConsoleSampler(..) => None,
+    }
+}
+
+/// 全局预烘焙只读非着色器可见空描述符堆（消除 `make_null`/`clear_twin`/`mirror_chunk` 热路径重复 `Create*View`）。
 struct StaticNulls {
     _heap: ID3D12DescriptorHeap,
     tex2d_srv: D3D12_CPU_DESCRIPTOR_HANDLE,
     raw_buf_srv: D3D12_CPU_DESCRIPTOR_HANDLE,
+    buf_uav: D3D12_CPU_DESCRIPTOR_HANDLE,
 }
 
 // SAFETY: 只读非着色器可见 CPU 描述符堆，一次性创建后内容不可变，跨线程拷贝源安全。
@@ -8171,7 +8638,7 @@ fn static_nulls() -> Option<&'static StaticNulls> {
         host.device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 2,
+                NumDescriptors: 3,
                 ..Default::default()
             })
             .ok()?
@@ -8183,9 +8650,11 @@ fn static_nulls() -> Option<&'static StaticNulls> {
     let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
     let tex2d_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start };
     let raw_buf_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step };
+    let buf_uav = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step * 2 };
     null_view(tex2d_srv);
     null_buffer_view(raw_buf_srv);
-    let _ = STATIC_NULLS.set(StaticNulls { _heap: heap, tex2d_srv, raw_buf_srv });
+    null_buffer_uav(buf_uav);
+    let _ = STATIC_NULLS.set(StaticNulls { _heap: heap, tex2d_srv, raw_buf_srv, buf_uav });
     STATIC_NULLS.get()
 }
 
@@ -8197,6 +8666,21 @@ fn static_null_tex2d_srv() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
 #[inline]
 fn static_null_buffer_srv() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     static_nulls().map(|n| n.raw_buf_srv)
+}
+
+#[inline]
+fn static_null_buffer_uav() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    static_nulls().map(|n| n.buf_uav)
+}
+
+#[inline]
+fn static_null_handle(kind: u8) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    match kind {
+        NULL_TEX2D_SRV => static_null_tex2d_srv(),
+        NULL_BUFFER_SRV => static_null_buffer_srv(),
+        NULL_BUFFER_UAV => static_null_buffer_uav(),
+        _ => None,
+    }
 }
 
 /// Stack-allocated batch of `(dst_slot, src_handle)` descriptor copies for a

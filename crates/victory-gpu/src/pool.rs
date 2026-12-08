@@ -49,6 +49,8 @@ const STAGING_KEPT_ABUNDANT: usize = 12;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// How many empty 16 MiB small texture blocks are kept now.
 static SPARES_SMALL: AtomicUsize = AtomicUsize::new(1);
+/// How many empty 64 MiB system-RAM staging blocks are kept now（与显存 `SPARES` 独立，防 `rested()` 二次钳位）。
+static SPARES_STAGING: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// 判断纹理对齐后尺寸是否路由至独立 16 MiB 小纹理池（`<= 256 KiB`）。
 #[inline]
@@ -112,11 +114,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     );
     let limited_ram = crate::residency::limited_host_ram();
     let small_limit = small_tex_spares_for(tex_limit, raw_high, limited_ram);
-    // `STAGING` 位于系统内存（非显存），其留存上限不再受显存 `policy.pool_spare_kept`（如 16 GB 档 6 块）误钳位；
+    // `STAGING` 位于系统内存（非显存），其留存上限独立写入 `SPARES_STAGING`，
+    // 绝不受显存 `SPARES`（16 GB 档 6 块或 `raw_high` 0 块）二次钳位；
     // 16 GB RAM 基线仍由 `staging_spares_for` 严守 `<= 4` 块（256 MiB），紧绷/压力立即清零或降至 1 块。
     let stage_base = if keep_textures { STAGING_KEPT_ABUNDANT } else { SPARE };
+    let staging_limit = staging_spares(
+        stage_base,
+        host_pressure,
+        crate::residency::critical_commit(),
+        crate::host::is_shared_tight(),
+    );
     SPARES.store(tex_limit, Ordering::Relaxed);
     SPARES_SMALL.store(small_limit, Ordering::Relaxed);
+    SPARES_STAGING.store(staging_limit, Ordering::Relaxed);
     let tick = now();
     let sweep_tex = residency || raw_high || (reclaim_on() && tex_limit < policy.pool_spare_kept);
     // 严格遵守“先释大池锁再取小池锁”零嵌套原则。
@@ -131,12 +141,6 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
         record_small_tex_room(whole, frag);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = staging_spares(
-            stage_base,
-            host_pressure,
-            crate::residency::critical_commit(),
-            crate::host::is_shared_tight(),
-        );
         pool.reclaim(tick, staging_limit, true);
     }
 }
@@ -381,6 +385,8 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// 本池绑定的动态整块空闲上限（大纹理 `SPARES` / 小纹理 `SPARES_SMALL` / 暂存 `SPARES_STAGING`）。
+    spares: &'static AtomicUsize,
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
@@ -389,14 +395,19 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Self::with_block_size(BLOCK, most, REST)
+        Self::with_block_size(BLOCK, most, REST, &SPARES)
     }
 
-    const fn with_rest(most: usize, rest: u64) -> Pool<B> {
-        Self::with_block_size(BLOCK, most, rest)
+    const fn with_rest(most: usize, rest: u64, spares: &'static AtomicUsize) -> Pool<B> {
+        Self::with_block_size(BLOCK, most, rest, spares)
     }
 
-    const fn with_block_size(block_size: u64, most: usize, rest: u64) -> Pool<B> {
+    const fn with_block_size(
+        block_size: u64,
+        most: usize,
+        rest: u64,
+        spares: &'static AtomicUsize,
+    ) -> Pool<B> {
         Pool {
             block_size,
             blocks: Vec::new(),
@@ -404,6 +415,7 @@ impl<B: Clone> Pool<B> {
             unavailable: 0,
             spare: 0,
             most,
+            spares,
             retry_growth_at: 0,
             rest,
         }
@@ -411,11 +423,7 @@ impl<B: Clone> Pool<B> {
 
     #[inline]
     fn default_spare_limit(&self) -> usize {
-        if self.block_size == BLOCK_SMALL {
-            SPARES_SMALL.load(Ordering::Relaxed)
-        } else {
-            SPARES.load(Ordering::Relaxed)
-        }
+        self.spares.load(Ordering::Relaxed)
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -723,8 +731,10 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 /// 专收 `<= 256 KiB` 小贴图与局部 mip 贴图的 16 MiB 独立堆池，彻底隔离常驻小图与 64 MiB 大场景堆。
-static TEXTURES_SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_block_size(BLOCK_SMALL, SPARE_KEPT, REST));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT_ABUNDANT, STAGING_REST));
+static TEXTURES_SMALL: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_block_size(BLOCK_SMALL, SPARE_KEPT, REST, &SPARES_SMALL));
+static STAGING: Mutex<Pool<Upload>> =
+    Mutex::new(Pool::with_rest(STAGING_KEPT_ABUNDANT, STAGING_REST, &SPARES_STAGING));
 /// 最近一次采样到的大小双池整块空闲与非空块碎片空洞字节数，供非阻塞清扫路径在单锁竞争时精确回退。
 static LAST_TEX_LARGE_WHOLE: AtomicU64 = AtomicU64::new(0);
 static LAST_TEX_LARGE_FRAG: AtomicU64 = AtomicU64::new(0);
@@ -2597,7 +2607,7 @@ void main() {
 
         // 16 MiB 小池与 64 MiB 大池彻底隔离：小纹理耗尽小池后在高压空洞复用态绝不跨池污染大池；
         // 大池清空全部大纹理即可达 `whole(64 MiB)` 并归还 WDDM。
-        let mut small_pool: Pool<u32> = Pool::with_block_size(BLOCK_SMALL, SPARE_KEPT, REST);
+        let mut small_pool: Pool<u32> = Pool::with_block_size(BLOCK_SMALL, SPARE_KEPT, REST, &SPARES_SMALL);
         let mut large_pool: Pool<u32> = Pool::new(SPARE_KEPT);
         let mut sid = 0u32;
         let mut lid = 0u32;
@@ -2636,5 +2646,50 @@ void main() {
         assert_eq!(snap.free_for(encode_pool_block(1, true)), Some((true, BLOCK_SMALL - SMALL_TEX_MAX)));
         assert_eq!(snap.free_for(encode_pool_block(0, true)), None); // 满块空闲 0
         let _ = (small_pieces, s_half);
+    }
+
+    #[test]
+    fn staging_pool_rested_follows_independent_spares_staging_not_vram_spares() {
+        // 校验三个全局静态池各自绑定独立原子上限，零交叉钳位。
+        assert!(std::ptr::eq(lock(&TEXTURES).spares, &SPARES));
+        assert!(std::ptr::eq(lock(&TEXTURES_SMALL).spares, &SPARES_SMALL));
+        assert!(std::ptr::eq(lock(&STAGING).spares, &SPARES_STAGING));
+
+        // 使用测试局部原子模拟显存 `SPARES=0/6`（raw_high / 16 GB 档）与系统内存 `SPARES_STAGING=12`。
+        static TEST_VRAM_SPARES: AtomicUsize = AtomicUsize::new(0);
+        static TEST_STAGING_SPARES: AtomicUsize = AtomicUsize::new(STAGING_KEPT_ABUNDANT);
+
+        let mut vram_pool: Pool<u32> = Pool::with_block_size(BLOCK, SPARE_KEPT, REST, &TEST_VRAM_SPARES);
+        let mut staging_pool: Pool<u32> =
+            Pool::with_rest(STAGING_KEPT_ABUNDANT, STAGING_REST, &TEST_STAGING_SPARES);
+        for i in 0..12u32 {
+            vram_pool.add(i, 0);
+            staging_pool.add(i, 0);
+        }
+        vram_pool.reclaim(0, 12, true);
+        staging_pool.reclaim(0, 12, true);
+        assert_eq!(vram_pool.blocks(), 12);
+        assert_eq!(staging_pool.blocks(), 12);
+
+        // 显存上限为 0（raw_high）时：显存池 `rested()` 清空全部空闲块，但 STAGING 池 `rested()` / `take()` 完整保住 12 块。
+        TEST_VRAM_SPARES.store(0, Ordering::Relaxed);
+        TEST_STAGING_SPARES.store(STAGING_KEPT_ABUNDANT, Ordering::Relaxed);
+        vram_pool.rested(10);
+        staging_pool.rested(10);
+        assert_eq!(vram_pool.blocks(), 0);
+        assert_eq!(staging_pool.blocks(), 12);
+
+        // 显存上限为 6（16 GB VRAM 档）时，下一次 `staging.take()` 经 `rested()` 绝不把 12 块重钳回 6 块。
+        TEST_VRAM_SPARES.store(6, Ordering::Relaxed);
+        let (piece, _, _) = staging_pool.take(4096, 512, 20, || None).unwrap();
+        assert_eq!(staging_pool.blocks(), 12);
+        staging_pool.give(piece, 20);
+        staging_pool.rested(20 + STAGING_REST);
+        assert_eq!(staging_pool.blocks(), 12);
+
+        // 系统内存紧绷 / 临界提交将 `SPARES_STAGING` 置 0 后，`rested()` 立即排空全部 12 块。
+        TEST_STAGING_SPARES.store(0, Ordering::Relaxed);
+        staging_pool.rested(30 + STAGING_REST);
+        assert_eq!(staging_pool.blocks(), 0);
     }
 }

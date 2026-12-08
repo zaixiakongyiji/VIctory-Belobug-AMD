@@ -7367,93 +7367,106 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, disjoint sub-intervals split at gaps
         // wider than `REFRESH_GAP_BYTES` (256 KiB).
-        // Fused with `stale_under_flights` scan in a single pass (PR #637).
+        // Fused with `stale_under_flights` and `refresh_front` planning in a single pass.
+        let mut planned_front: Option<(
+            Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+            Vec<std::sync::Arc<crate::texture::Staging>>,
+        )> = None;
         if crate::watch::once() {
-            let mut ask_groups: Vec<Vec<(usize, usize)>> = Vec::new();
-            let mut stale_groups: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
-            {
-                let _p2_wonce = crate::phase2_prof::span(crate::phase2_prof::t::SUB_WATCH_ONCE);
-                let mut seen: ByCopy<(Option<usize>, Option<usize>)> = ByCopy::default();
-                let mut last: (usize, Option<usize>, Option<usize>) = (0, None, None);
-                let use_closed = closed_plan();
-                for list in runs {
-                    let deferred = list.deferred();
-                    if use_closed
-                        && let Some(front) = deferred.closed_front.as_ref()
-                    {
-                        // 复用录制线程在 `HostList::close()` 中已折叠好的 `all_refreshes`，免去提交线程重扫全量 `Step`。
-                        for (key, shadow, spans) in &front.all_refreshes {
-                            let (ask_i, stale_i) = if *key == last.0 {
-                                (last.1, last.2)
-                            } else {
-                                let entry = *seen.entry(*key).or_insert_with(|| {
-                                    let a = shadow.asked_ahead().then(|| {
-                                        ask_groups.push(Vec::new());
-                                        ask_groups.len() - 1
-                                    });
-                                    let s = (behind && shadow.writes_pending()).then(|| {
-                                        stale_groups.push((shadow.clone(), Vec::new()));
-                                        stale_groups.len() - 1
-                                    });
-                                    (a, s)
-                                });
-                                last = (*key, entry.0, entry.1);
-                                entry
-                            };
-                            if let Some(i) = ask_i {
-                                for &(from, to) in spans {
-                                    insert_refresh_span(&mut ask_groups[i], from, to);
-                                }
-                            }
-                            if let Some(i) = stale_i {
-                                for &(from, to) in spans {
-                                    insert_refresh_span(&mut stale_groups[i].1, from, to);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    for step in &deferred.copies {
-                        if let Step::Refresh(shadow, address, len) = step
-                            && *len > 0
+            let (ranges, stale_spans) = if refresh_front() && closed_plan() {
+                let plan = {
+                    let _p2_wonce = crate::phase2_prof::span(crate::phase2_prof::t::SUB_WATCH_ONCE);
+                    batch.plan_submission(runs, &parts, behind)
+                };
+                planned_front = Some((plan.front_groups, plan.due));
+                (plan.ask_ranges, plan.stale_spans)
+            } else {
+                let mut ask_groups: Vec<Vec<(usize, usize)>> = Vec::new();
+                let mut stale_groups: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
+                {
+                    let _p2_wonce = crate::phase2_prof::span(crate::phase2_prof::t::SUB_WATCH_ONCE);
+                    let mut seen: ByCopy<(Option<usize>, Option<usize>)> = ByCopy::default();
+                    let mut last: (usize, Option<usize>, Option<usize>) = (0, None, None);
+                    let use_closed = closed_plan();
+                    for list in runs {
+                        let deferred = list.deferred();
+                        if use_closed
+                            && let Some(front) = deferred.closed_front.as_ref()
                         {
-                            let key = std::sync::Arc::as_ptr(shadow) as usize;
-                            let (ask_i, stale_i) = if key == last.0 {
-                                (last.1, last.2)
-                            } else {
-                                let entry = *seen.entry(key).or_insert_with(|| {
-                                    let a = shadow.asked_ahead().then(|| {
-                                        ask_groups.push(Vec::new());
-                                        ask_groups.len() - 1
+                            for (key, shadow, spans) in &front.all_refreshes {
+                                let (ask_i, stale_i) = if *key == last.0 {
+                                    (last.1, last.2)
+                                } else {
+                                    let entry = *seen.entry(*key).or_insert_with(|| {
+                                        let a = shadow.asked_ahead().then(|| {
+                                            ask_groups.push(Vec::new());
+                                            ask_groups.len() - 1
+                                        });
+                                        let s = (behind && shadow.writes_pending()).then(|| {
+                                            stale_groups.push((shadow.clone(), Vec::new()));
+                                            stale_groups.len() - 1
+                                        });
+                                        (a, s)
                                     });
-                                    let s = (behind && shadow.writes_pending()).then(|| {
-                                        stale_groups.push((shadow.clone(), Vec::new()));
-                                        stale_groups.len() - 1
-                                    });
-                                    (a, s)
-                                });
-                                last = (key, entry.0, entry.1);
-                                entry
-                            };
-                            if let Some(i) = ask_i {
-                                insert_refresh_span(&mut ask_groups[i], *address, *address + *len);
+                                    last = (*key, entry.0, entry.1);
+                                    entry
+                                };
+                                if let Some(i) = ask_i {
+                                    for &(from, to) in spans {
+                                        insert_refresh_span(&mut ask_groups[i], from, to);
+                                    }
+                                }
+                                if let Some(i) = stale_i {
+                                    for &(from, to) in spans {
+                                        insert_refresh_span(&mut stale_groups[i].1, from, to);
+                                    }
+                                }
                             }
-                            if let Some(i) = stale_i {
-                                insert_refresh_span(&mut stale_groups[i].1, *address, *address + *len);
+                            continue;
+                        }
+                        for step in &deferred.copies {
+                            if let Step::Refresh(shadow, address, len) = step
+                                && *len > 0
+                            {
+                                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                                let (ask_i, stale_i) = if key == last.0 {
+                                    (last.1, last.2)
+                                } else {
+                                    let entry = *seen.entry(key).or_insert_with(|| {
+                                        let a = shadow.asked_ahead().then(|| {
+                                            ask_groups.push(Vec::new());
+                                            ask_groups.len() - 1
+                                        });
+                                        let s = (behind && shadow.writes_pending()).then(|| {
+                                            stale_groups.push((shadow.clone(), Vec::new()));
+                                            stale_groups.len() - 1
+                                        });
+                                        (a, s)
+                                    });
+                                    last = (key, entry.0, entry.1);
+                                    entry
+                                };
+                                if let Some(i) = ask_i {
+                                    insert_refresh_span(&mut ask_groups[i], *address, *address + *len);
+                                }
+                                if let Some(i) = stale_i {
+                                    insert_refresh_span(&mut stale_groups[i].1, *address, *address + *len);
+                                }
                             }
                         }
                     }
                 }
-            }
-            let ranges: Vec<(usize, usize)> = ask_groups.into_iter().flatten().collect();
-            let stale_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = stale_groups
-                .into_iter()
-                .flat_map(|(shadow, spans)| {
-                    spans
-                        .into_iter()
-                        .map(move |(from, to)| (shadow.clone(), from, to))
-                })
-                .collect();
+                let ranges: Vec<(usize, usize)> = ask_groups.into_iter().flatten().collect();
+                let stale_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = stale_groups
+                    .into_iter()
+                    .flat_map(|(shadow, spans)| {
+                        spans
+                            .into_iter()
+                            .map(move |(from, to)| (shadow.clone(), from, to))
+                    })
+                    .collect();
+                (ranges, stale_spans)
+            };
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -7499,7 +7512,9 @@ impl Host {
         stage.next("submit: refreshes ahead of writes");
         {
             let _p2_rf = crate::phase2_prof::span(crate::phase2_prof::t::SUB_REFRESH_FRONT);
-            if refresh_front() {
+            if let Some((front_groups, due)) = planned_front {
+                batch.refresh_front_planned(runs.len(), front_groups, due);
+            } else if refresh_front() {
                 batch.refresh_front(runs, &parts);
             } else if ahead_of_writes() {
                 batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));

@@ -3950,6 +3950,74 @@ pub(crate) fn memory() -> [u64; 6] {
     ]
 }
 
+/// 大脏段并行切片阈值（512 KiB）：达到或超过该长度的连续脏段拆分为互斥 `256 KiB` 切片，
+/// 供 `Batch::refresh_spans_grouped` 在外层单次扁平 `wide_each` 中跨核并行执行。
+pub(crate) const WIDE_CHUNK_THRESHOLD: usize = 512 << 10;
+/// 大脏段并行切片步长（256 KiB，64 KiB 整页对齐，确保相邻切片零页重叠）。
+pub(crate) const WIDE_CHUNK_BYTES: usize = 256 << 10;
+
+/// 单条缓冲刷新执行切片（严格位于 `[self.start, self.start + self.len)` 且不跨越 `pending` 写区）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RefreshChunk {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    kind: RefreshChunkKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshChunkKind {
+    /// 已过写监视/护栏筛选的脏区段（走 `Shadow::take_into`）。
+    Take { known: bool, whole: bool },
+    /// 非写监视副本的整段复制（走 `Shadow::copy_into`）。
+    WholeCopy,
+}
+
+impl RefreshChunk {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.to - self.from
+    }
+}
+
+/// 单个 `Shadow` 经轻量元数据规划后得到的全部互斥执行切片与统计。
+pub(crate) struct PlannedRefresh {
+    pub(crate) chunks: Vec<RefreshChunk>,
+    /// 每条输入 `(from, to)` 对应的 `(from, to, copied_bytes)`，供调用方按原口径上报统计。
+    pub(crate) per_span: Vec<(usize, usize, usize)>,
+    /// 仅当 `VICTORY_REFRESH_CHECK=1` 时记录需在批末复核的 `(g_from, g_to)`。
+    pub(crate) check_ranges: Vec<(usize, usize)>,
+}
+
+/// 是否开启 `VICTORY_REFRESH_CHECK=1` 刷新后抽样校验。
+fn refresh_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// 将单段连续脏区间 `(from, to, known)` 拆分为互不重叠的执行切片：
+/// - 长度 `< 512 KiB` 保持单切片；
+/// - 长度 `>= 512 KiB` 按 `PAGE`（64 KiB）对齐的 `256 KiB` 步长拆分，内部切点严格 64 KiB 对齐。
+pub(crate) fn split_dirty_run(
+    from: usize,
+    to: usize,
+    known: bool,
+    out: &mut Vec<(usize, usize, bool)>,
+) {
+    if from >= to {
+        return;
+    }
+    if to - from < WIDE_CHUNK_THRESHOLD {
+        out.push((from, to, known));
+        return;
+    }
+    let mut at = from;
+    while at < to {
+        let next = ((at / PAGE) * PAGE + WIDE_CHUNK_BYTES).min(to);
+        out.push((at, next, known));
+        at = next;
+    }
+}
+
 // SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
 // written only on the submitting thread.
 unsafe impl Send for Shadow {}
@@ -4923,20 +4991,9 @@ impl Shadow {
             .is_some()
     }
 
-    /// At submission: copies what changed of `[address, address + len)`
-    /// since it was last copied (all of it if the memory is not
-    /// write-watched). Returns the bytes copied.
-    pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        let _census = crate::census::tag();
-        // In place: the card reads title memory itself.
-        if self.place.is_some() {
-            return 0;
-        }
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
-            return 0;
-        }
+    /// 跳过正在被着色器写入的 `pending` 区间及非写监视下的 `card_owned` 区间，
+    /// 对 `[from, to)` 中每个可安全刷新的连续空隙调用 `f(gap_from, gap_to)`。
+    fn for_each_free_gap(&self, from: usize, to: usize, mut f: impl FnMut(usize, usize)) {
         let mut busy: Vec<(usize, usize)> = if self.pending_count.load(Ordering::Acquire) == 0 {
             Vec::new()
         } else {
@@ -4951,7 +5008,9 @@ impl Shadow {
         // Ranges the card keeps (`VICTORY_WC_NO_BACK`): left out where the
         // write watch cannot say which pages the CPU wrote, so a whole copy
         // would put the title's old bytes over what shaders wrote.
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            && self.card_owned_any.load(Ordering::Acquire)
+        {
             let owned = self.card_owned.lock().unwrap_or_else(|e| e.into_inner());
             if !owned.is_empty() {
                 let before = busy.len();
@@ -4962,24 +5021,171 @@ impl Shadow {
                 }
             }
         }
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let (mut at, mut bytes) = (from, 0);
-            for (a, e) in busy {
-                if a > at {
-                    bytes += self.update_free(at, a);
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                bytes += self.update_free(at, to);
-            }
-            return bytes;
+        if busy.is_empty() {
+            f(from, to);
+            return;
         }
-        self.update_free(from, to)
+        // Around ranges shaders are writing: the gaps, each as below
+        // (in the world most submissions have such ranges; copying the
+        // gaps whole cost ~1 s per frame).
+        busy.sort_unstable();
+        let mut at = from;
+        for (a, e) in busy {
+            if a > at {
+                f(at, a);
+            }
+            at = at.max(e);
+        }
+        if at < to {
+            f(at, to);
+        }
+    }
+
+    /// At submission: copies what changed of `[address, address + len)`
+    /// since it was last copied (all of it if the memory is not
+    /// write-watched). Returns the bytes copied.
+    pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        let _census = crate::census::tag();
+        // In place: the card reads title memory itself.
+        if self.place.is_some() {
+            return 0;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return 0;
+        }
+        let mut bytes = 0;
+        self.for_each_free_gap(from, to, |at, end| {
+            bytes += self.update_free(at, end);
+        });
+        bytes
+    }
+
+    /// 为外层单次扁平 `wide_each` 批量规划本副本的脏执行切片：
+    /// 仅在规划阶段完成 `pending`/`card_owned` 拆隙、`watch::writes` 查询与 `copied` 页表更新，
+    /// 并将 `>= 512 KiB` 大脏段拆分为 `64 KiB` 对齐的互斥 `256 KiB` 切片，严格不跨越 `pending` 写区。
+    pub(crate) fn plan_refresh_spans(&self, spans: &[(usize, usize)]) -> PlannedRefresh {
+        let mut out = PlannedRefresh {
+            chunks: Vec::new(),
+            per_span: Vec::with_capacity(spans.len()),
+            check_ranges: Vec::new(),
+        };
+        if self.place.is_some() {
+            for &(from, to) in spans {
+                out.per_span.push((from, to, 0));
+            }
+            return out;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let do_check = refresh_check_on();
+        let mut card_whole_if_unknown: Option<bool> = None;
+        let mut split_buf: Vec<(usize, usize, bool)> = Vec::new();
+        for &(address, span_end) in spans {
+            let (from, to) = (address.max(start), span_end.min(end));
+            if from >= to {
+                out.per_span.push((address, span_end, 0));
+                continue;
+            }
+            let mut span_copied = 0usize;
+            self.for_each_free_gap(from, to, |g_from, g_to| {
+                if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+                    if let Some((now, written)) = crate::watch::writes(g_from, g_to, true) {
+                        let guarded =
+                            crate::watch::guarded(g_from, g_to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                        self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                        let runs = self.plan_stale_runs(g_from, g_to, now, &written);
+                        let copied: usize = runs.iter().map(|r| r.1 - r.0).sum();
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            add(C::Checked, (g_to - g_from) as u64);
+                            add(C::Unchanged, (g_to - g_from).saturating_sub(copied) as u64);
+                        }
+                        if do_check {
+                            out.check_ranges.push((g_from, g_to));
+                        }
+                        for (r_from, r_to, known) in runs {
+                            let whole = if known {
+                                false
+                            } else {
+                                *card_whole_if_unknown.get_or_insert_with(|| {
+                                    self.card.as_ref().is_some_and(|card| {
+                                        !self.data.is_null()
+                                            && (self.changes_only.load(Ordering::Relaxed) || send_changed())
+                                            && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+                                    })
+                                })
+                            };
+                            split_buf.clear();
+                            split_dirty_run(r_from, r_to, known, &mut split_buf);
+                            for &(c_from, c_to, c_known) in &split_buf {
+                                out.chunks.push(RefreshChunk {
+                                    from: c_from,
+                                    to: c_to,
+                                    kind: RefreshChunkKind::Take {
+                                        known: c_known,
+                                        whole,
+                                    },
+                                });
+                            }
+                        }
+                        span_copied += copied;
+                        return;
+                    }
+                    self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                }
+                let len = g_to - g_from;
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WholeBytes, len as u64);
+                split_buf.clear();
+                split_dirty_run(g_from, g_to, false, &mut split_buf);
+                for &(c_from, c_to, _) in &split_buf {
+                    out.chunks.push(RefreshChunk {
+                        from: c_from,
+                        to: c_to,
+                        kind: RefreshChunkKind::WholeCopy,
+                    });
+                }
+                span_copied += len;
+            });
+            out.per_span.push((address, span_end, span_copied));
+        }
+        out
+    }
+
+    /// 无锁并行执行单条由 [`Shadow::plan_refresh_spans`] 产出的互斥缓冲切片，
+    /// 将需要同步到显存侧的脏区间返回供批末统一合并。
+    pub(crate) fn execute_refresh_chunk(&self, chunk: &RefreshChunk) -> Vec<(usize, usize)> {
+        let _census = crate::census::tag();
+        let mut dirty = Vec::new();
+        match chunk.kind {
+            RefreshChunkKind::Take { known, whole } => {
+                self.take_into(chunk.from, chunk.to, known, Some(whole), &mut dirty);
+            }
+            RefreshChunkKind::WholeCopy => {
+                #[cfg(feature = "diagnostics")]
+                let started = std::time::Instant::now();
+                self.copy_into(chunk.from, chunk.to, &mut dirty);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::whole(
+                    chunk.from,
+                    chunk.to - chunk.from,
+                    started.elapsed().as_micros() as u64,
+                );
+            }
+        }
+        dirty
+    }
+
+    /// 批末一次性合并同一 `Shadow` 所有并行切片产出的显存脏区间。
+    pub(crate) fn finish_card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
+        self.card_changed_runs(runs);
+    }
+
+    /// 批末执行 `VICTORY_REFRESH_CHECK=1` 诊断复核。
+    pub(crate) fn finish_refresh_check(&self, from: usize, to: usize) {
+        self.refresh_check(from, to);
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -5124,8 +5330,7 @@ impl Shadow {
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) || self.data.is_null() {
+        if !refresh_check_on() || self.data.is_null() {
             return;
         }
         const SAMPLE: usize = 256;
@@ -5171,10 +5376,9 @@ impl Shadow {
         }
     }
 
-    /// Copies the pages of `[from, to)` written after their last copy
-    /// (`written`: last writes by page, in page order; `now`: this
-    /// asking), whole pages within the buffer.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+    /// 在 `self.copied` 锁内规划 `[from, to)` 中需要拷贝的脏区段 `(from, to, known)`，
+    /// 更新页表与非整页 `ranged` 缓存后即刻释锁，供 `copy_stale` 与扁平 `refresh_spans` 共用。
+    fn plan_stale_runs(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> Vec<(usize, usize, bool)> {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
@@ -5226,12 +5430,19 @@ impl Shadow {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        let bytes = self.take_all(runs);
         if crate::watch::light() && (!from.is_multiple_of(PAGE) || !to.is_multiple_of(PAGE)) {
             // 仅对存在非整页边界的区间记入 `ranged`；整页区间已完整记录到 `copied.pages`，不挤占槽位。
             copied.ranged.record(from, to, now);
         }
-        bytes
+        runs
+    }
+
+    /// Copies the pages of `[from, to)` written after their last copy
+    /// (`written`: last writes by page, in page order; `now`: this
+    /// asking), whole pages within the buffer.
+    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        let runs = self.plan_stale_runs(from, to, now, written);
+        self.take_all(runs)
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
@@ -5283,11 +5494,27 @@ impl Shadow {
         self.landing.store(true, Ordering::Release);
     }
 
+    /// [`Shadow::take_landed_into`] 的单测便捷封装（立即合并 `card_changed_runs`）。
+    #[cfg(test)]
+    fn take_landed(&self, from: usize, to: usize) -> usize {
+        let mut dirty = Vec::new();
+        let bytes = self.take_landed_into(from, to, &mut dirty);
+        if !dirty.is_empty() {
+            self.card_changed_runs(dirty.into_iter());
+        }
+        bytes
+    }
+
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    fn take_landed_into(
+        &self,
+        from: usize,
+        to: usize,
+        out_card_runs: &mut Vec<(usize, usize)>,
+    ) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -5316,7 +5543,7 @@ impl Shadow {
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
-                    self.copy(from, to);
+                    self.copy_into(from, to, out_card_runs);
                     continue;
                 }
                 title.resize(to - from, 0);
@@ -5336,7 +5563,7 @@ impl Shadow {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
                         held.copy_from_slice(title);
                         self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        out_card_runs.push((at - start, next - start));
                     }
                     at = next;
                 }
@@ -5348,19 +5575,37 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        let mut dirty = Vec::new();
+        let bytes = self.take_into(from, to, known, None, &mut dirty);
+        if !dirty.is_empty() {
+            self.card_changed_runs(dirty.into_iter());
+        }
+        bytes
+    }
+
+    /// [`Shadow::take`] 的无锁内核：将卡侧脏区间追加至 `out_card_runs`，不在工作线程内锁 `card.dirty`。
+    fn take_into(
+        &self,
+        from: usize,
+        to: usize,
+        known: bool,
+        precomputed_whole: Option<bool>,
+        out_card_runs: &mut Vec<(usize, usize)>,
+    ) -> usize {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| !self.data.is_null() && (self.changes_only.load(Ordering::Relaxed) || send_changed())) else {
             if known && self.card.is_some() && !self.data.is_null() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+                return self.take_landed_into(from, to, out_card_runs);
             }
-            return self.copy(from, to);
+            return self.copy_into(from, to, out_card_runs);
         };
-        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let whole = precomputed_whole.unwrap_or_else(|| {
+            !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        });
         let start = self.start as usize;
-        let mut batched_card_runs: Vec<(usize, usize)> = Vec::new();
         let mut stats_total = 0u64;
         let mut stats_same = 0u64;
         let mut stats_changed = 0u64;
@@ -5383,7 +5628,7 @@ impl Shadow {
                 if whole {
                     held.copy_from_slice(title);
                     self.changed(at - start, at - start + n);
-                    batched_card_runs.push((at - start, at - start + n));
+                    out_card_runs.push((at - start, at - start + n));
                     stats_changed += n as u64;
                     stats_runs += 1;
                 } else {
@@ -5396,7 +5641,7 @@ impl Shadow {
                     } else {
                         for &(a, len) in &runs {
                             self.changed(at - start + a, at - start + a + len);
-                            batched_card_runs.push((at - start + a, at - start + a + len));
+                            out_card_runs.push((at - start + a, at - start + a + len));
                             stats_changed += len as u64;
                         }
                         stats_runs += runs.len() as u64;
@@ -5408,9 +5653,6 @@ impl Shadow {
                 at += n;
             }
         });
-        if !batched_card_runs.is_empty() {
-            self.card_changed_runs(batched_card_runs.into_iter());
-        }
         SEND[0].fetch_add(stats_total, Ordering::Relaxed);
         if stats_same > 0 {
             SEND[1].fetch_add(stats_same, Ordering::Relaxed);
@@ -5426,6 +5668,16 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        let mut dirty = Vec::new();
+        let bytes = self.copy_into(from, to, &mut dirty);
+        if !dirty.is_empty() {
+            self.card_changed_runs(dirty.into_iter());
+        }
+        bytes
+    }
+
+    /// [`Shadow::copy`] 的无锁内核：将卡侧脏区间追加至 `out_card_runs`，不在工作线程内锁 `card.dirty`。
+    fn copy_into(&self, from: usize, to: usize, out_card_runs: &mut Vec<(usize, usize)>) -> usize {
         let _census = crate::census::tag();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
@@ -5435,7 +5687,7 @@ impl Shadow {
         if self.card_direct() {
             // Direct VRAM window: no CPU staging copy; `send::take` reads
             // dirty ranges safely from title memory via `copy_mapped`.
-            self.card_changed(from - start, to - start);
+            out_card_runs.push((from - start, to - start));
             return to - from;
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
@@ -5452,7 +5704,9 @@ impl Shadow {
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
-        self.card_changed(from - start, to - start);
+        if self.card.is_some() {
+            out_card_runs.push((from - start, to - start));
+        }
         to - from
     }
 
@@ -5853,6 +6107,13 @@ impl Shadow {
     /// What is to go up to the card, taken.
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
         joined(std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap()))
+    }
+
+    /// 供跨模块单测登记一条挂起着色器写区间（同步更新 `pending_count`）。
+    pub(crate) fn note_pending_for_test(&self, from: usize, to: usize) {
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        p.push((from, to));
+        self.pending_count.store(p.len(), Ordering::Release);
     }
 }
 
@@ -8415,6 +8676,122 @@ mod sharded_buffer_tests {
         assert_eq!(super::next_exact_sweep_at(200, 256), 328);
         assert_eq!(super::next_exact_sweep_at(600, 256), 728);
         assert_eq!(super::next_exact_sweep_at(1000, 256), 1128);
+    }
+
+    #[test]
+    fn split_dirty_run_chunks_large_runs_on_page_boundaries_without_overlap() {
+        use super::{PAGE, WIDE_CHUNK_BYTES, WIDE_CHUNK_THRESHOLD, split_dirty_run};
+
+        // `< 512 KiB` 保持单切片不拆。
+        let mut small = Vec::new();
+        split_dirty_run(0x10_1000, 0x10_1000 + WIDE_CHUNK_THRESHOLD - 1, true, &mut small);
+        assert_eq!(small, vec![(0x10_1000, 0x10_1000 + WIDE_CHUNK_THRESHOLD - 1, true)]);
+
+        // `>= 512 KiB`（含非整页起止边界）按 64 KiB 对齐的 256 KiB 切分，覆盖无缝、零重叠。
+        for (from, to, known) in [
+            (0x20_0000usize, 0x20_0000 + WIDE_CHUNK_THRESHOLD, true),
+            (0x30_1000usize, 0x30_1000 + 3 * WIDE_CHUNK_BYTES + 0x5000, false),
+            (0x40_F000usize, 0x40_F000 + WIDE_CHUNK_THRESHOLD + 0x3000, true),
+        ] {
+            let mut chunks = Vec::new();
+            split_dirty_run(from, to, known, &mut chunks);
+            assert!(chunks.len() >= 2, "expected split for {from:#x}..{to:#x}");
+            assert_eq!(chunks.first().unwrap().0, from);
+            assert_eq!(chunks.last().unwrap().1, to);
+            for (idx, &(a, b, k)) in chunks.iter().enumerate() {
+                assert!(a < b, "non-empty chunk");
+                assert_eq!(k, known);
+                assert!(b - a <= WIDE_CHUNK_BYTES);
+                if idx > 0 {
+                    assert_eq!(a, chunks[idx - 1].1, "contiguous without overlap/gap");
+                    assert_eq!(a % PAGE, 0, "interior split boundary must be 64 KiB page-aligned");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_refresh_spans_respects_pending_writes_and_executes_chunks_in_parallel() {
+        use super::{PAGE, Shadow, WIDE_CHUNK_BYTES, wide_each};
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const LEN: usize = 2 << 20; // 2 MiB
+        // SAFETY: 测试用写监视客体内存。
+        let region = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(region, 0);
+        // 写入可验证字节模式。
+        for page in 0..(LEN / PAGE) {
+            let val = (page as u8).wrapping_mul(37).wrapping_add(11);
+            // SAFETY: 已提交测试内存。
+            unsafe {
+                std::ptr::write_bytes((region + page * PAGE) as *mut u8, val, PAGE);
+            }
+        }
+        let mut backing = vec![0xAAu8; LEN];
+        let shadow = Shadow::unbacked(region as u64, backing.as_mut_ptr(), LEN as u64, true);
+
+        // 在中间放一个 `pending` 着色器写区 `[1 MiB, 1 MiB + 128 KiB)`：前后各剩 `>= 512 KiB` 空隙。
+        let pend_from = region + (1 << 20);
+        let pend_to = pend_from + (128 << 10);
+        {
+            let mut p = shadow.pending.lock().unwrap();
+            p.push((pend_from, pend_to));
+            shadow.pending_count.store(1, Ordering::Release);
+        }
+
+        let planned = shadow.plan_refresh_spans(&[(region, region + LEN)]);
+        // 前段 1 MiB -> 4 切片；后段 896 KiB -> 4 切片；总计 8 个 256 KiB 级切片，且全部严格避开 `pending`。
+        assert!(planned.chunks.len() >= 6, "expected multi-chunk split, got {}", planned.chunks.len());
+        for c in &planned.chunks {
+            assert!(c.to <= pend_from || c.from >= pend_to, "chunk {c:?} crossed pending");
+            assert!(c.len() <= WIDE_CHUNK_BYTES);
+        }
+        assert_eq!(planned.per_span, vec![(region, region + LEN, LEN - (pend_to - pend_from))]);
+
+        // 在扁平 `wide_each` 中并行执行所有切片并在批末一次性合并 `card_dirty`。
+        let slots: Vec<std::sync::Mutex<Vec<(usize, usize)>>> =
+            (0..planned.chunks.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        wide_each(planned.chunks.len(), |i| {
+            let dirty = shadow.execute_refresh_chunk(&planned.chunks[i]);
+            *slots[i].lock().unwrap() = dirty;
+        });
+        let merged = slots.iter().flat_map(|m| m.lock().unwrap().clone());
+        shadow.finish_card_changed_runs(merged);
+
+        // 验证 `pending` 之外全部字节与客体一致，`pending` 之内维持原 0xAA 哨兵未动。
+        for page in 0..(LEN / PAGE) {
+            let off = page * PAGE;
+            let addr = region + off;
+            let expect = if addr >= pend_from && addr < pend_to {
+                0xAAu8
+            } else {
+                (page as u8).wrapping_mul(37).wrapping_add(11)
+            };
+            assert!(
+                backing[off..off + PAGE].iter().all(|&b| b == expect),
+                "page {page} mismatch (expected {expect:#x})"
+            );
+        }
+        let dirty = shadow.take_dirty();
+        assert_eq!(
+            dirty,
+            vec![(0, pend_from - region), (pend_to - region, LEN)],
+            "card dirty runs should coalesce across chunk boundaries around pending"
+        );
+
+        crate::watch::title_memory_freed(region, 0);
+        // SAFETY: 释放测试分配。
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
     }
 }
 

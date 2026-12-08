@@ -253,13 +253,16 @@ type ListFrontCopy = (usize, Vec<(usize, usize)>, bool);
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
 pub(super) struct ListFront {
+    /// 列表内无任何 `Step::GpuWrite` 时为 `true`：此时 `all_refreshes` 与前置刷新集合
+    /// 1:1 完全等价，`copies` 保持空表以省去录制期与提交期的重复折叠和分配。
+    pub(super) all_matches_front: bool,
     /// The copies it touches, in the order of their first touch, each with
     /// the disjoint refresh sub-intervals before the list's first write of it
     /// by shaders (empty if none) and whether it writes it: what [`join_keys`]
-    /// takes.
+    /// takes. Empty when `all_matches_front == true`.
     copies: Vec<ListFrontCopy>,
     /// 该列表内全部非 `in_place` 副本的折叠刷新区间（含 `Step::GpuWrite` 之后的刷新），
-    /// 供 `Host::submit_with`（`SUB_WATCH_ONCE`）与 `stale_under_flights` 复用，免去提交线程重扫全量 `Step`。
+    /// 供 `Batch::plan_submission`（`SUB_WATCH_ONCE`）与 `stale_under_flights` 复用，免去提交线程重扫全量 `Step`。
     pub(super) all_refreshes: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     /// The textures to bring up to date, in order.
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
@@ -272,39 +275,84 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     let mut at_all: ByCopy<usize> = ByCopy::default();
     let mut last_all = usize::MAX;
-    let touches = steps.iter().filter_map(|step| match step {
-        Step::Refresh(shadow, from, len) => {
-            if shadow.in_place() || *len == 0 {
-                return None;
+    let mut has_gpu_write = false;
+    let mut copies: Vec<ListFrontCopy> = Vec::new();
+    let mut at_copies: ByCopy<usize> = ByCopy::default();
+    let mut last_copies = usize::MAX;
+    for step in steps {
+        match step {
+            Step::Refresh(shadow, from, len) => {
+                if shadow.in_place() || *len == 0 {
+                    continue;
+                }
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let to = *from + *len;
+                let idx = if all_refreshes.get(last_all).is_some_and(|e| e.0 == key) {
+                    last_all
+                } else {
+                    *at_all.entry(key).or_insert_with(|| {
+                        all_refreshes.push((key, shadow.clone(), Vec::new()));
+                        all_refreshes.len() - 1
+                    })
+                };
+                last_all = idx;
+                insert_refresh_span(&mut all_refreshes[idx].2, *from, to);
+                if has_gpu_write {
+                    let ci = if copies.get(last_copies).is_some_and(|c| c.0 == key) {
+                        last_copies
+                    } else {
+                        *at_copies.entry(key).or_insert_with(|| {
+                            copies.push((key, Vec::new(), false));
+                            copies.len() - 1
+                        })
+                    };
+                    last_copies = ci;
+                    let c = &mut copies[ci];
+                    if !c.2 {
+                        insert_refresh_span(&mut c.1, *from, to);
+                    }
+                }
             }
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            let to = *from + *len;
-            let idx = if all_refreshes.get(last_all).is_some_and(|e| e.0 == key) {
-                last_all
-            } else {
-                *at_all.entry(key).or_insert_with(|| {
-                    all_refreshes.push((key, shadow.clone(), Vec::new()));
-                    all_refreshes.len() - 1
-                })
-            };
-            last_all = idx;
-            insert_refresh_span(&mut all_refreshes[idx].2, *from, to);
-            Some(Touch::Refresh(key, *from, to))
+            Step::GpuWrite(shadow, ..) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                if !has_gpu_write {
+                    has_gpu_write = true;
+                    copies.reserve(all_refreshes.len() + 4);
+                    for (k, _, spans) in &all_refreshes {
+                        copies.push((*k, spans.clone(), false));
+                    }
+                    at_copies = at_all.clone();
+                    last_copies = last_all;
+                }
+                let ci = if copies.get(last_copies).is_some_and(|c| c.0 == key) {
+                    last_copies
+                } else {
+                    *at_copies.entry(key).or_insert_with(|| {
+                        copies.push((key, Vec::new(), false));
+                        copies.len() - 1
+                    })
+                };
+                last_copies = ci;
+                copies[ci].2 = true;
+            }
+            Step::Texture(upload) if textures => {
+                staged.push(upload.staging.clone());
+            }
+            _ => {}
         }
-        Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-        Step::Texture(upload) if textures => {
-            staged.push(upload.staging.clone());
-            None
-        }
-        _ => None,
-    });
-    let copies = fold_touches(touches);
-    ListFront { copies, all_refreshes, textures: staged }
+    }
+    ListFront {
+        all_matches_front: !has_gpu_write,
+        copies,
+        all_refreshes,
+        textures: staged,
+    }
 }
 
 /// Touches of one list, per copy in the order of their first touch: the
 /// disjoint sub-intervals of its refreshes before its first write, and whether
 /// it is written.
+#[cfg(test)]
 fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<ListFrontCopy> {
     let mut at: ByCopy<usize> = ByCopy::default();
     let mut copies: Vec<ListFrontCopy> = Vec::new();
@@ -338,6 +386,7 @@ fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<ListFrontCopy> {
 /// [`front_spans`] of the lists whose parts are `lists` ([`fold_touches`]), a
 /// new part of the submission beginning at each of `parts`: the same disjoint
 /// spans, in the same order (`front_tests`).
+#[cfg(test)]
 fn join_keys<'a>(
     lists: impl Iterator<Item = &'a [ListFrontCopy]>,
     parts: &[usize],
@@ -374,21 +423,291 @@ fn join_keys<'a>(
         .collect()
 }
 
-/// [`join_keys`] of the lists' parts, with their copies.
-fn join_fronts<F: std::borrow::Borrow<ListFront>>(
-    fronts: &[F],
-    parts: &[usize],
-) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-    for front in fronts {
-        for (key, shadow, _) in &front.borrow().all_refreshes {
-            shadows.entry(*key).or_insert_with(|| shadow.clone());
+/// 单遍融合扫描 `runs` 产出的提交计划：同步产出 `ask_once` 区间、`stale_spans`、
+/// 按 `Shadow` 预分组的前置刷新区间与去重后的纹理刷新列表，消除二次锁 `deferred()` 与 `group_spans_by_shadow` 排序。
+pub(super) struct SubmissionPlan {
+    pub(super) ask_ranges: Vec<(usize, usize)>,
+    pub(super) stale_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    pub(super) front_groups: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+    pub(super) due: Vec<std::sync::Arc<crate::texture::Staging>>,
+}
+
+struct PlanEntry {
+    shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    ask: bool,
+    stale: bool,
+    given_part: u32,
+    same_as_all: bool,
+    all_spans: Vec<(usize, usize)>,
+    front_spans: Vec<(usize, usize)>,
+}
+
+#[derive(Default)]
+struct PlanScratch {
+    by_copy: ByCopy<usize>,
+    entries: Vec<PlanEntry>,
+    vec_pool: Vec<Vec<(usize, usize)>>,
+}
+
+impl PlanScratch {
+    const MAX_POOL_VECS: usize = 1024;
+    const MAX_POOLED_CAP: usize = 64;
+
+    #[inline]
+    fn take_vec(&mut self) -> Vec<(usize, usize)> {
+        self.vec_pool.pop().unwrap_or_default()
+    }
+
+    #[inline]
+    fn recycle_vec_into(pool: &mut Vec<Vec<(usize, usize)>>, mut v: Vec<(usize, usize)>) {
+        if pool.len() < Self::MAX_POOL_VECS
+            && v.capacity() > 0
+            && v.capacity() <= Self::MAX_POOLED_CAP
+        {
+            v.clear();
+            pool.push(v);
         }
     }
-    join_keys(fronts.iter().map(|f| f.borrow().copies.as_slice()), parts)
-        .into_iter()
-        .filter_map(|(key, from, to)| Some((shadows.get(&key)?.clone(), from, to)))
-        .collect()
+
+    #[inline]
+    fn recycle_vec(&mut self, v: Vec<(usize, usize)>) {
+        Self::recycle_vec_into(&mut self.vec_pool, v);
+    }
+
+    fn clear_after_extract(&mut self) {
+        self.by_copy.clear();
+        if self.by_copy.capacity() > 4096 {
+            self.by_copy.shrink_to(1024);
+        }
+        if self.entries.capacity() > 4096 {
+            self.entries.shrink_to(1024);
+        }
+    }
+
+    #[inline]
+    fn ensure_entry(
+        &mut self,
+        key: usize,
+        shadow: Option<&std::sync::Arc<crate::shadow::Shadow>>,
+        behind: bool,
+        last: &mut (usize, usize),
+    ) -> usize {
+        let idx = if last.0 == key {
+            last.1
+        } else if let Some(&existing) = self.by_copy.get(&key) {
+            *last = (key, existing);
+            existing
+        } else {
+            let idx = self.entries.len();
+            let all_spans = self.take_vec();
+            let (sh, ask, stale) = match shadow {
+                Some(s) => (Some(s.clone()), s.asked_ahead(), behind && s.writes_pending()),
+                None => (None, false, false),
+            };
+            self.entries.push(PlanEntry {
+                shadow: sh,
+                ask,
+                stale,
+                given_part: 0,
+                same_as_all: true,
+                all_spans,
+                front_spans: Vec::new(),
+            });
+            self.by_copy.insert(key, idx);
+            *last = (key, idx);
+            idx
+        };
+        if let Some(s) = shadow {
+            let entry = &mut self.entries[idx];
+            if entry.shadow.is_none() {
+                entry.shadow = Some(s.clone());
+                entry.ask = s.asked_ahead();
+                entry.stale = behind && s.writes_pending();
+            }
+        }
+        idx
+    }
+
+    fn fork_front(&mut self, idx: usize) {
+        if self.entries[idx].same_as_all {
+            let mut front = self.take_vec();
+            front.extend_from_slice(&self.entries[idx].all_spans);
+            let entry = &mut self.entries[idx];
+            entry.front_spans = front;
+            entry.same_as_all = false;
+        }
+    }
+
+    fn add_front(&mut self, front: &ListFront, part: u32, behind: bool, last: &mut (usize, usize)) {
+        if front.all_matches_front {
+            for (key, shadow, spans) in &front.all_refreshes {
+                let idx = self.ensure_entry(*key, Some(shadow), behind, last);
+                if self.entries[idx].given_part != part {
+                    let entry = &mut self.entries[idx];
+                    if entry.same_as_all {
+                        for &(from, to) in spans {
+                            insert_refresh_span(&mut entry.all_spans, from, to);
+                        }
+                    } else {
+                        if entry.ask || entry.stale {
+                            for &(from, to) in spans {
+                                insert_refresh_span(&mut entry.all_spans, from, to);
+                            }
+                        }
+                        for &(from, to) in spans {
+                            insert_refresh_span(&mut entry.front_spans, from, to);
+                        }
+                    }
+                } else {
+                    self.fork_front(idx);
+                    let entry = &mut self.entries[idx];
+                    if entry.ask || entry.stale {
+                        for &(from, to) in spans {
+                            insert_refresh_span(&mut entry.all_spans, from, to);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for (key, shadow, spans) in &front.all_refreshes {
+            let idx = self.ensure_entry(*key, Some(shadow), behind, last);
+            self.fork_front(idx);
+            let entry = &mut self.entries[idx];
+            if entry.ask || entry.stale {
+                for &(from, to) in spans {
+                    insert_refresh_span(&mut entry.all_spans, from, to);
+                }
+            }
+        }
+        for (key, pre_write_spans, written) in &front.copies {
+            let idx = self.ensure_entry(*key, None, behind, last);
+            self.fork_front(idx);
+            let entry = &mut self.entries[idx];
+            if entry.given_part != part {
+                for &(from, to) in pre_write_spans {
+                    insert_refresh_span(&mut entry.front_spans, from, to);
+                }
+            }
+            if *written {
+                entry.given_part = part;
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        need_ask_stale: bool,
+    ) -> (
+        Vec<(usize, usize)>,
+        Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+    ) {
+        let mut ask_ranges = Vec::new();
+        let mut stale_spans = Vec::new();
+        let mut front_groups = Vec::with_capacity(self.entries.len());
+        for mut entry in self.entries.drain(..) {
+            let Some(shadow) = entry.shadow.take() else {
+                Self::recycle_vec_into(&mut self.vec_pool, entry.all_spans);
+                Self::recycle_vec_into(&mut self.vec_pool, entry.front_spans);
+                continue;
+            };
+            if need_ask_stale {
+                if entry.ask {
+                    ask_ranges.extend_from_slice(&entry.all_spans);
+                }
+                if entry.stale {
+                    for &(from, to) in &entry.all_spans {
+                        stale_spans.push((shadow.clone(), from, to));
+                    }
+                }
+            }
+            if entry.same_as_all {
+                Self::recycle_vec_into(&mut self.vec_pool, entry.front_spans);
+                if !entry.all_spans.is_empty() {
+                    front_groups.push((shadow, entry.all_spans));
+                } else {
+                    Self::recycle_vec_into(&mut self.vec_pool, entry.all_spans);
+                }
+            } else {
+                Self::recycle_vec_into(&mut self.vec_pool, entry.all_spans);
+                if !entry.front_spans.is_empty() {
+                    front_groups.push((shadow, entry.front_spans));
+                } else {
+                    Self::recycle_vec_into(&mut self.vec_pool, entry.front_spans);
+                }
+            }
+        }
+        self.clear_after_extract();
+        (ask_ranges, stale_spans, front_groups)
+    }
+}
+
+thread_local! {
+    /// 提交线程局部复用的规划暂存区，消除每提交重复创建 `ByCopy` HashMap 与大量小区间 `Vec`。
+    static PLAN_SCRATCH: std::cell::RefCell<PlanScratch> = std::cell::RefCell::new(PlanScratch::default());
+}
+
+fn recycle_span_vec(v: Vec<(usize, usize)>) {
+    PLAN_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            scratch.recycle_vec(v);
+        }
+    });
+}
+
+/// 将已折叠好的 `fronts` 合并为按 `Shadow` 预分组的前置刷新区间（复用 `PLAN_SCRATCH`）。
+fn join_fronts_grouped<F: std::borrow::Borrow<ListFront>>(
+    fronts: &[F],
+    parts: &[usize],
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> {
+    PLAN_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let mut last = (0usize, 0usize);
+        let mut part = 1u32;
+        for (n, front) in fronts.iter().enumerate() {
+            if parts.contains(&n) {
+                part += 1;
+            }
+            scratch.add_front(front.borrow(), part, false, &mut last);
+        }
+        scratch.finish(false).2
+    })
+}
+
+/// 并行扁平调度中使用的无锁写入槽：调用方确保每个下标至多由唯一线程写入一次，汇合后单线程按值取回。
+#[repr(transparent)]
+struct SyncSlot<T>(std::cell::UnsafeCell<Option<T>>);
+
+// SAFETY: 并行批次内每个下标独占写入，批次结束后仅在调用线程独占读取。
+unsafe impl<T: Send> Sync for SyncSlot<T> {}
+
+/// 供并行原位过滤使用的可变切片指针封装（每个工作块访问严格不相交的 `lo..hi` 切片）。
+struct MutSlicePtr<T>(*mut T, usize);
+
+// SAFETY: 仅在 `wide_each` 期间按互斥块访问元素，且底层切片生命周期严格覆盖整个 `wide_each`。
+unsafe impl<T: Send> Send for MutSlicePtr<T> {}
+// SAFETY: 同上。
+unsafe impl<T: Send> Sync for MutSlicePtr<T> {}
+
+/// 将零散的 `(Shadow, from, to)` 归组为每副本唯一的 `(Shadow, Vec<(from, to)>)`（用于非 `closed_plan` 回退路径）。
+fn group_flat_spans(
+    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let ranges = group_spans_by_shadow(&mut spans);
+    let mut out = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        let shadow = spans[lo].0.clone();
+        let mut vec = Vec::with_capacity(hi - lo);
+        for &(_, from, to) in &spans[lo..hi] {
+            vec.push((from, to));
+        }
+        out.push((shadow, vec));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -924,6 +1243,65 @@ impl Batch {
         });
     }
 
+    /// 单遍锁 `list.deferred()` 融合构建提交计划（`watch::once() && refresh_front() && closed_plan()` 热路径），
+    /// 同步产出 `ask_ranges` / `stale_spans` / 按 `Shadow` 预分组的 `front_groups` 与去重纹理 `due`。
+    pub(super) fn plan_submission(
+        &mut self,
+        runs: &[&HostList],
+        parts: &[usize],
+        behind: bool,
+    ) -> SubmissionPlan {
+        let textures = wide_textures();
+        let mut due = Vec::new();
+        let (ask_ranges, stale_spans, front_groups) = PLAN_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let mut last = (0usize, 0usize);
+            let mut part = 1u32;
+            for (n, list) in runs.iter().enumerate() {
+                if parts.contains(&n) {
+                    part += 1;
+                }
+                let deferred = list.deferred();
+                if let Some(front) = deferred.closed_front.as_ref() {
+                    for staging in &front.textures {
+                        if self.texture_due_at(staging) {
+                            due.push(staging.clone());
+                        }
+                    }
+                    scratch.add_front(front, part, behind, &mut last);
+                } else {
+                    let local = list_front(&deferred.copies, textures);
+                    for staging in &local.textures {
+                        if self.texture_due_at(staging) {
+                            due.push(staging.clone());
+                        }
+                    }
+                    scratch.add_front(&local, part, behind, &mut last);
+                }
+            }
+            scratch.finish(true)
+        });
+        SubmissionPlan {
+            ask_ranges,
+            stale_spans,
+            front_groups,
+            due,
+        }
+    }
+
+    /// 消费由 [`Batch::plan_submission`] 预先单遍规划好的前置刷新分组与纹理列表，
+    /// 直接进入快筛、切片规划与统一扁平 LPT 并行刷新。
+    pub(super) fn refresh_front_planned(
+        &mut self,
+        list_count: usize,
+        front_groups: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+        due: Vec<std::sync::Arc<crate::texture::Staging>>,
+    ) {
+        crate::phase2_prof::inc_by(crate::phase2_prof::c::SUBMIT_LISTS, list_count as u64);
+        let planning = crate::timeline::span("refreshes in front: the steps gathered");
+        self.refresh_spans_grouped(front_groups, due, planning);
+    }
+
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     pub(super) fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
@@ -931,28 +1309,43 @@ impl Batch {
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
         let mut due = Vec::new();
         if closed_plan() {
-            let spans = {
+            let front_groups = {
                 let _p2_rfp = crate::phase2_prof::span(crate::phase2_prof::t::RF_PLAN);
-                let fronts: Vec<_> = runs.iter().map(|list| {
-                    let deferred = list.deferred();
-                    deferred.closed_front.clone().unwrap_or_else(|| {
-                        std::sync::Arc::new(list_front(&deferred.copies, wide_textures()))
-                    })
-                }).collect();
-                for front in &fronts {
-                    for staging in &front.textures {
-                        if self.texture_due_at(staging) {
-                            due.push(staging.clone());
+                let textures = wide_textures();
+                PLAN_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let mut last = (0usize, 0usize);
+                    let mut part = 1u32;
+                    for (n, list) in runs.iter().enumerate() {
+                        if parts.contains(&n) {
+                            part += 1;
+                        }
+                        let deferred = list.deferred();
+                        if let Some(front) = deferred.closed_front.as_ref() {
+                            for staging in &front.textures {
+                                if self.texture_due_at(staging) {
+                                    due.push(staging.clone());
+                                }
+                            }
+                            scratch.add_front(front, part, false, &mut last);
+                        } else {
+                            let local = list_front(&deferred.copies, textures);
+                            for staging in &local.textures {
+                                if self.texture_due_at(staging) {
+                                    due.push(staging.clone());
+                                }
+                            }
+                            scratch.add_front(&local, part, false, &mut last);
                         }
                     }
-                }
-                join_fronts(&fronts, parts)
+                    scratch.finish(false).2
+                })
             };
-            self.refresh_spans(spans, due, planning);
+            self.refresh_spans_grouped(front_groups, due, planning);
             return;
         }
         // Renderer port #6: each list's part made on the threads beside, and
-        // joined here in order (`list_front`, `join_fronts`): one submission
+        // joined here in order (`list_front`, `join_fronts_grouped`): one submission
         // a frame has most of the frame's steps, 3-6 ms of this alone (run
         // guard-4).
         let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
@@ -964,21 +1357,25 @@ impl Batch {
             unsafe impl Sync for Lists {}
             let lists: Vec<*const HostList> = runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
             let at = Lists(lists.as_ptr(), lists.len());
-            let fronts: std::sync::Arc<Vec<std::sync::Mutex<Option<ListFront>>>> =
-                std::sync::Arc::new((0..runs.len()).map(|_| std::sync::Mutex::new(None)).collect());
-            let out = fronts.clone();
+            let fronts: Vec<SyncSlot<ListFront>> = (0..runs.len())
+                .map(|_| SyncSlot(std::cell::UnsafeCell::new(None)))
+                .collect();
             let textures = wide_textures();
-            crate::shadow::wide_each(runs.len(), move |n| {
-                let at = at;
+            let at_ref = &at;
+            crate::shadow::wide_each(runs.len(), |n| {
                 // SAFETY: as above; a list's deferred steps are behind its lock.
-                let list = unsafe { &**at.0.add(n) };
-                debug_assert!(n < at.1);
+                let list = unsafe { &**at_ref.0.add(n) };
+                debug_assert!(n < at_ref.1);
                 let front = list_front(&list.deferred().copies, textures);
-                *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
+                // SAFETY: `wide_each` 将每个下标 `n` 仅分发给单一线程一次。
+                unsafe { *fronts[n].0.get() = Some(front) };
             });
             drop(lists);
             planning.next("refreshes in front: the spans");
-            let fronts: Vec<ListFront> = fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect();
+            let fronts: Vec<ListFront> = fronts
+                .into_iter()
+                .map(|slot| slot.0.into_inner().unwrap_or_default())
+                .collect();
             for front in &fronts {
                 for staging in &front.textures {
                     if self.texture_due_at(staging) {
@@ -986,8 +1383,8 @@ impl Batch {
                     }
                 }
             }
-            let spans = join_fronts(&fronts, parts);
-            self.refresh_spans(spans, due, planning);
+            let front_groups = join_fronts_grouped(&fronts, parts);
+            self.refresh_spans_grouped(front_groups, due, planning);
             return;
         }
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
@@ -1025,95 +1422,244 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
-        self.refresh_spans(spans, due, planning);
+        self.refresh_spans_grouped(group_flat_spans(spans), due, planning);
     }
 
-    /// The rest of [`Batch::refresh_front`]: `spans` brought up to date in
-    /// front, and the textures `due`.
-    fn refresh_spans(
+    /// 扁平化并行执行前置缓冲切片与纹理刷新：
+    /// 1) 登记 `ahead`/`clean_marks` 并快筛无变化区间；
+    /// 2) 轻量规划每个脏 `Shadow` 的互斥执行切片（`>= 512 KiB` 按 `256 KiB` 切分，严守不跨 `pending`）；
+    /// 3) 将全部纹理与缓冲切片按字节降序统一排入单次扁平 `wide_each`（打破原嵌套 `IN_WIDE` 串行化）；
+    /// 4) 批末按副本一次性合并 `card_changed_runs` 与可选诊断复核。
+    fn refresh_spans_grouped(
         &mut self,
-        spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        mut front_groups: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
         due: Vec<std::sync::Arc<crate::texture::Staging>>,
         planning: crate::timeline::Span,
     ) {
         planning.end();
         self.front = true;
-        if spans.is_empty() && due.is_empty() {
+        if front_groups.is_empty() && due.is_empty() {
             return;
         }
-        let mut clean_marks: Vec<(usize, usize, usize)> = Vec::with_capacity(spans.len());
-        for (shadow, from, to) in &spans {
+        let mut total_spans = 0usize;
+        let mut clean_marks: Vec<(usize, usize, usize)> = Vec::new();
+        for (shadow, spans) in &front_groups {
+            total_spans += spans.len();
             let key = std::sync::Arc::as_ptr(shadow) as usize;
-            insert_exact_span(self.ahead.entry(key).or_default(), *from, *to);
-            if *from < *to && !shadow.in_place() && !shadow.unwatched() && !shadow.writes_pending() {
-                clean_marks.push((key, *from, *to));
+            let can_clean = !shadow.in_place() && !shadow.unwatched() && !shadow.writes_pending();
+            let ahead_entry = self.ahead.entry(key).or_default();
+            for &(from, to) in spans {
+                insert_exact_span(ahead_entry, from, to);
+                if can_clean && from < to {
+                    clean_marks.push((key, from, to));
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
         {
             FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-            FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            FLUSHES[1].fetch_add(total_spans as u64, Ordering::Relaxed);
         }
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // 先快筛掉无变化的区间（> FEW 并行快筛），全干净时直接跳过 `ask_ahead` 与线程池唤醒。
+        // 先快筛掉无变化的区间（> FEW 并行快筛），全干净时直接跳过 `ask_ahead` 与后续规划。
         const FEW: usize = 256;
-        let mut spans = spans;
+        let surviving_spans: usize;
         {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
-            #[cfg(feature = "diagnostics")]
-            let all = spans.len();
-            if spans.len() <= FEW || !wide_refresh() {
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if total_spans <= FEW || !wide_refresh() || front_groups.len() < 2 {
+                for (shadow, spans) in &mut front_groups {
+                    spans.retain(|&(from, to)| !shadow.nothing_new(from, to - from));
+                }
             } else {
-                Self::filter_changed_wide(&mut spans);
+                Self::filter_changed_groups_wide(&mut front_groups);
             }
+            let mut kept = Vec::with_capacity(front_groups.len());
+            let mut count = 0usize;
+            for (shadow, spans) in front_groups {
+                if spans.is_empty() {
+                    recycle_span_vec(spans);
+                } else {
+                    count += spans.len();
+                    kept.push((shadow, spans));
+                }
+            }
+            front_groups = kept;
+            surviving_spans = count;
             #[cfg(feature = "diagnostics")]
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            FLUSHES[2].fetch_add((total_spans - surviving_spans) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1;
+        let ahead = surviving_spans > 1;
         if ahead {
             let _p2_rfa = crate::phase2_prof::span(crate::phase2_prof::t::RF_ASK_AHEAD);
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(surviving_spans);
+            for (shadow, spans) in &front_groups {
+                if shadow.asked_ahead() {
+                    ranges.extend_from_slice(spans);
+                }
+            }
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        let mut due = due;
-        if due.len() > 1 {
-            // 按标题内存字节降序调度进 `wide_each`（LPT 调度），大纹理先起跑以压低并行尾延迟。
-            due.sort_unstable_by_key(|a| std::cmp::Reverse(a.memory().1));
-        }
-        let groups = group_spans_by_shadow(&mut spans);
-        let total = groups.len() + due.len();
-        if total == 1 {
-            if let Some(tex) = due.first() {
-                let _p2_rft = crate::phase2_prof::span(crate::phase2_prof::t::RF_TEX_REF);
-                tex.refresh();
-            } else if let Some(&(lo, hi)) = groups.first() {
-                let shadow = &spans[lo].0;
-                for &(_, from, to) in &spans[lo..hi] {
-                    let _p2_rfb = crate::phase2_prof::span(crate::phase2_prof::t::RF_BUF_UPD);
-                    Self::update(shadow, from, to);
+        FLUSHES[3].fetch_add(surviving_spans as u64, Ordering::Relaxed);
+
+        // 阶段 A：轻量元数据规划（仅锁各自 `Shadow::copied` 更新页表并切分大脏段为互斥 256 KiB 切片）。
+        let plan_group = |shadow: &std::sync::Arc<crate::shadow::Shadow>, spans: &[(usize, usize)]| {
+            let _p2_rfb = crate::phase2_prof::span(crate::phase2_prof::t::RF_BUF_UPD);
+            let plan_started = std::time::Instant::now();
+            let planned = shadow.plan_refresh_spans(spans);
+            let plan_us = plan_started.elapsed().as_micros() as u64;
+            let mut total_copied = 0usize;
+            for &(from, _to, copied) in &planned.per_span {
+                crate::phase2_prof::inc(crate::phase2_prof::c::UPD_CALLS);
+                if copied == 0 {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::UPD_ZERO_BYTES);
+                } else {
+                    crate::phase2_prof::inc_by(crate::phase2_prof::c::UPD_COPIED_BYTES, copied as u64);
+                }
+                crate::wc::up(from, copied as u64);
+                total_copied += copied;
+                #[cfg(feature = "diagnostics")]
+                if copied == 0 {
+                    crate::copystat::range(from, _to.saturating_sub(from), plan_us, 0);
                 }
             }
-        } else if total > 1 {
-            crate::shadow::wide_each(total, move |i| {
-                // The textures first: they are the longer pieces.
-                let Some(g) = i.checked_sub(due.len()) else {
-                    let _p2_rft = crate::phase2_prof::span(crate::phase2_prof::t::RF_TEX_REF);
-                    due[i].refresh();
-                    return;
-                };
-                let (lo, hi) = groups[g];
-                let shadow = &spans[lo].0;
-                for &(_, from, to) in &spans[lo..hi] {
-                    let _p2_rfb = crate::phase2_prof::span(crate::phase2_prof::t::RF_BUF_UPD);
-                    Self::update(shadow, from, to);
-                }
+            PREPARING[0].fetch_add(plan_us, Ordering::Relaxed);
+            PREPARING[1].fetch_add(total_copied as u64, Ordering::Relaxed);
+            planned
+        };
+
+        let planned_list: Vec<crate::shadow::PlannedRefresh> = if front_groups.len() >= 16 && wide_refresh() {
+            let slots: Vec<SyncSlot<crate::shadow::PlannedRefresh>> = (0..front_groups.len())
+                .map(|_| SyncSlot(std::cell::UnsafeCell::new(None)))
+                .collect();
+            crate::shadow::wide_each(front_groups.len(), |i| {
+                let (ref shadow, ref spans) = front_groups[i];
+                let planned = plan_group(shadow, spans);
+                // SAFETY: `wide_each` 将每个下标 `i` 仅分发给唯一线程一次。
+                unsafe { *slots[i].0.get() = Some(planned) };
+            });
+            slots.into_iter().filter_map(|s| s.0.into_inner()).collect()
+        } else {
+            front_groups
+                .iter()
+                .map(|(shadow, spans)| plan_group(shadow, spans))
+                .collect()
+        };
+
+        struct PlannedGroup {
+            shadow: std::sync::Arc<crate::shadow::Shadow>,
+            chunk_start: usize,
+            chunk_end: usize,
+            check_ranges: Vec<(usize, usize)>,
+        }
+
+        let mut groups: Vec<PlannedGroup> = Vec::with_capacity(front_groups.len());
+        let mut all_chunks: Vec<(usize, crate::shadow::RefreshChunk)> = Vec::new();
+        for ((shadow, spans), planned) in front_groups.into_iter().zip(planned_list) {
+            recycle_span_vec(spans);
+            if planned.chunks.is_empty() && planned.check_ranges.is_empty() {
+                continue;
+            }
+            let group_idx = groups.len();
+            let chunk_start = all_chunks.len();
+            for chunk in planned.chunks {
+                all_chunks.push((group_idx, chunk));
+            }
+            let chunk_end = all_chunks.len();
+            groups.push(PlannedGroup {
+                shadow,
+                chunk_start,
+                chunk_end,
+                check_ranges: planned.check_ranges,
             });
         }
+
+        // 阶段 B：将全部纹理刷新与缓冲切片统一按字节降序排入单次扁平 `wide_each`（LPT 调度）。
+        #[derive(Clone, Copy)]
+        enum FlatJob {
+            Texture { idx: usize, weight: usize },
+            Buffer { chunk_idx: usize, weight: usize },
+        }
+        impl FlatJob {
+            #[inline]
+            fn weight(self) -> usize {
+                match self {
+                    FlatJob::Texture { weight, .. } | FlatJob::Buffer { weight, .. } => weight,
+                }
+            }
+        }
+
+        let mut jobs: Vec<FlatJob> = Vec::with_capacity(due.len() + all_chunks.len());
+        for (idx, tex) in due.iter().enumerate() {
+            jobs.push(FlatJob::Texture {
+                idx,
+                weight: tex.memory().1,
+            });
+        }
+        for (chunk_idx, (_, chunk)) in all_chunks.iter().enumerate() {
+            jobs.push(FlatJob::Buffer {
+                chunk_idx,
+                weight: chunk.len(),
+            });
+        }
+        if jobs.len() > 1 {
+            jobs.sort_unstable_by_key(|job| std::cmp::Reverse(job.weight()));
+        }
+
+        let mut chunk_dirty: Vec<SyncSlot<Vec<(usize, usize)>>> = (0..all_chunks.len())
+            .map(|_| SyncSlot(std::cell::UnsafeCell::new(None)))
+            .collect();
+
+        if !jobs.is_empty() {
+            let run_job = |j: usize| match jobs[j] {
+                FlatJob::Texture { idx, .. } => {
+                    let _p2_rft = crate::phase2_prof::span(crate::phase2_prof::t::RF_TEX_REF);
+                    due[idx].refresh();
+                }
+                FlatJob::Buffer { chunk_idx, .. } => {
+                    let _p2_rfb = crate::phase2_prof::span(crate::phase2_prof::t::RF_BUF_UPD);
+                    let _one = crate::timeline::span("a copy's refresh");
+                    let chunk_started = std::time::Instant::now();
+                    let (group_idx, ref chunk) = all_chunks[chunk_idx];
+                    let dirty = groups[group_idx].shadow.execute_refresh_chunk(chunk);
+                    let us = chunk_started.elapsed().as_micros() as u64;
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::range(chunk.from, chunk.len(), us, 0);
+                    PREPARING[0].fetch_add(us, Ordering::Relaxed);
+                    if !dirty.is_empty() {
+                        // SAFETY: 每个 `chunk_idx` 在 `jobs` 中唯一出现，仅由单一线程写入一次。
+                        unsafe { *chunk_dirty[chunk_idx].0.get() = Some(dirty) };
+                    }
+                }
+            };
+            if jobs.len() == 1 || !wide_refresh() {
+                (0..jobs.len()).for_each(run_job);
+            } else {
+                crate::shadow::wide_each(jobs.len(), run_job);
+            }
+        }
+
+        // 阶段 C：批末按副本一次性合并显存侧脏区间（切片已按起址升序排列）与诊断复核。
+        for group in &groups {
+            let slice = &mut chunk_dirty[group.chunk_start..group.chunk_end];
+            if slice
+                .iter_mut()
+                .any(|slot| slot.0.get_mut().as_ref().is_some_and(|v| !v.is_empty()))
+            {
+                let runs = slice
+                    .iter_mut()
+                    .filter_map(|slot| slot.0.get_mut().as_deref())
+                    .flatten()
+                    .copied();
+                group.shadow.finish_card_changed_runs(runs);
+            }
+            for &(from, to) in &group.check_ranges {
+                group.shadow.finish_refresh_check(from, to);
+            }
+        }
+
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -1122,12 +1668,36 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
+        let summed = [0, 2]
+            .map(|i| PREPARING[i].load(Ordering::Relaxed))
+            .iter()
+            .zip(before)
+            .map(|(now, was)| now.saturating_sub(was))
+            .collect::<Vec<_>>();
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// 并行原位快筛已分组 `front_groups` 中真正需要刷新的脏区间（零每项 `AtomicBool` 堆分配）。
+    fn filter_changed_groups_wide(
+        groups: &mut [(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
+    ) {
+        const CHUNK: usize = 32;
+        let chunks = groups.len().div_ceil(CHUNK);
+        let ptr = MutSlicePtr(groups.as_mut_ptr(), groups.len());
+        crate::shadow::wide_each(chunks, move |c| {
+            let ptr = &ptr;
+            let lo = c * CHUNK;
+            let hi = (lo + CHUNK).min(ptr.1);
+            // SAFETY: 各块 `lo..hi` 严格不相交，且 `groups` 在 `wide_each` 返回前保持有效。
+            let slice = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(lo), hi - lo) };
+            for (shadow, spans) in slice {
+                spans.retain(|&(from, to)| !shadow.nothing_new(from, to - from));
+            }
+        });
     }
 
     /// 并行快筛 `spans` 中真正需要刷新的脏区间（按 64 条/块分片，无锁写位图）。
@@ -2415,5 +2985,248 @@ mod batch_tests {
         batch.add(&sb, reg_b, 4096);
         assert_eq!(batch.refreshes.len(), 1);
         assert!(Arc::ptr_eq(&batch.refreshes[0].0, &sb));
+    }
+
+    /// 验证单遍融合 `PlanScratch`（含 `all_matches_front` 快速分支、跨 `parts`、
+    /// `REFRESH_GAP_BYTES` 256 KiB 空洞、有无 `Step::GpuWrite` 混合及 `behind` 滞留追踪）
+    /// 与旧两遍（`SUB_WATCH_ONCE` + `front_spans`）产出 1:1 严格等价。
+    #[test]
+    fn single_pass_submission_plan_matches_legacy_two_pass_on_randomized_lists() {
+        use super::{
+            ByCopy, PlanScratch, REFRESH_GAP_BYTES, Step, Touch, front_spans, insert_refresh_span,
+            list_front,
+        };
+        use crate::shadow::Shadow;
+
+        const COPY_LEN: usize = 2 << 20;
+        let mut backings: Vec<Vec<u8>> = (0..5).map(|_| vec![0u8; COPY_LEN]).collect();
+        let shadows: Vec<Arc<Shadow>> = backings
+            .iter_mut()
+            .enumerate()
+            .map(|(idx, buf)| {
+                let base = 0x2000_0000usize + idx * 0x0100_0000;
+                Shadow::unbacked(base as u64, buf.as_mut_ptr(), COPY_LEN as u64, true)
+            })
+            .collect();
+        // 给第 1、3 号副本挂上在途写，验证 `stale_spans` 与旧逻辑完全一致。
+        for &idx in &[1usize, 3usize] {
+            let base = 0x2000_0000usize + idx * 0x0100_0000;
+            shadows[idx].note_pending_for_test(base, base + 4096);
+        }
+
+        let mut seed = 0xdead_beef_cafe_1234_u64;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let stride = REFRESH_GAP_BYTES + 8192;
+        let mut scratch = PlanScratch::default();
+
+        for round in 0..400 {
+            let num_lists = 1 + next(7);
+            let behind = round % 2 == 0;
+            let mut parts: Vec<usize> = Vec::new();
+            let mut list_steps: Vec<Vec<Step>> = Vec::with_capacity(num_lists);
+            let mut whole_touches: Vec<Touch> = Vec::new();
+
+            for n in 0..num_lists {
+                if n > 0 && next(4) == 0 {
+                    parts.push(n);
+                    whole_touches.push(Touch::Part);
+                }
+                let allow_write = next(2) == 0;
+                let mut steps = Vec::new();
+                for _ in 0..next(12) {
+                    let s_idx = next(shadows.len());
+                    let shadow = &shadows[s_idx];
+                    let key = Arc::as_ptr(shadow) as usize;
+                    let base = 0x2000_0000usize + s_idx * 0x0100_0000;
+                    if allow_write && next(5) == 0 {
+                        steps.push(Step::GpuWrite(shadow.clone(), base, 4096));
+                        whole_touches.push(Touch::Write(key));
+                    } else {
+                        let bucket = next(4);
+                        let off = bucket * stride + next(REFRESH_GAP_BYTES);
+                        let len = 1 + next(4096);
+                        let from = base + off;
+                        steps.push(Step::Refresh(shadow.clone(), from, len));
+                        whole_touches.push(Touch::Refresh(key, from, from + len));
+                    }
+                }
+                list_steps.push(steps);
+            }
+
+            // 构造 `ListFront`，确认无 `GpuWrite` 列表触发 `all_matches_front == true` 且 `copies` 为空。
+            let fronts: Vec<super::ListFront> = list_steps
+                .iter()
+                .map(|steps| {
+                    let has_w = steps.iter().any(|s| matches!(s, Step::GpuWrite(..)));
+                    let f = list_front(steps, false);
+                    assert_eq!(f.all_matches_front, !has_w);
+                    if !has_w {
+                        assert!(f.copies.is_empty());
+                    }
+                    f
+                })
+                .collect();
+
+            // 单遍规划路径。
+            let mut last = (0usize, 0usize);
+            let mut part = 1u32;
+            for (n, front) in fronts.iter().enumerate() {
+                if parts.contains(&n) {
+                    part += 1;
+                }
+                scratch.add_front(front, part, behind, &mut last);
+            }
+            let (mut got_ask, got_stale, got_groups) = scratch.finish(true);
+
+            // 旧两遍基线：`ask_ranges` + `stale_spans` 扫全部 `Step::Refresh`；`front` 跑 `front_spans`。
+            let mut legacy_ask_map: ByCopy<Vec<(usize, usize)>> = ByCopy::default();
+            let mut legacy_stale_map: ByCopy<Vec<(usize, usize)>> = ByCopy::default();
+            for steps in &list_steps {
+                for step in steps {
+                    if let Step::Refresh(shadow, from, len) = step
+                        && *len > 0
+                    {
+                        let key = Arc::as_ptr(shadow) as usize;
+                        if shadow.asked_ahead() {
+                            insert_refresh_span(
+                                legacy_ask_map.entry(key).or_default(),
+                                *from,
+                                *from + *len,
+                            );
+                        }
+                        if behind && shadow.writes_pending() {
+                            insert_refresh_span(
+                                legacy_stale_map.entry(key).or_default(),
+                                *from,
+                                *from + *len,
+                            );
+                        }
+                    }
+                }
+            }
+            let mut want_ask: Vec<(usize, usize)> =
+                legacy_ask_map.into_values().flatten().collect();
+            let mut want_stale: Vec<(usize, usize, usize)> = legacy_stale_map
+                .into_iter()
+                .flat_map(|(k, v)| v.into_iter().map(move |(a, b)| (k, a, b)))
+                .collect();
+            let mut got_stale_flat: Vec<(usize, usize, usize)> = got_stale
+                .iter()
+                .map(|(s, a, b)| (Arc::as_ptr(s) as usize, *a, *b))
+                .collect();
+
+            // `front_groups` 必须每副本唯一，展开后与 `front_spans` 1:1 匹配。
+            let mut seen_keys = std::collections::HashSet::new();
+            let mut got_front_flat: Vec<(usize, usize, usize)> = Vec::new();
+            for (s, spans) in &got_groups {
+                let key = Arc::as_ptr(s) as usize;
+                assert!(seen_keys.insert(key), "duplicate shadow in front_groups");
+                for w in spans.windows(2) {
+                    assert!(
+                        w[1].0 > w[0].1.saturating_add(REFRESH_GAP_BYTES),
+                        "spans within group must be sorted disjoint with > 256 KiB gap"
+                    );
+                }
+                for &(a, b) in spans {
+                    got_front_flat.push((key, a, b));
+                }
+            }
+            let mut want_front_flat = front_spans(whole_touches.into_iter());
+
+            got_ask.sort_unstable();
+            want_ask.sort_unstable();
+            assert_eq!(got_ask, want_ask, "round {round}: ask_ranges mismatch");
+
+            got_stale_flat.sort_unstable();
+            want_stale.sort_unstable();
+            assert_eq!(got_stale_flat, want_stale, "round {round}: stale_spans mismatch");
+
+            got_front_flat.sort_unstable();
+            want_front_flat.sort_unstable();
+            assert_eq!(got_front_flat, want_front_flat, "round {round}: front_groups mismatch");
+        }
+    }
+
+    /// 验证 `Batch::refresh_spans_grouped` 扁平调度大缓冲切片与多副本并行刷新，
+    /// 正确刷新客体字节、合并卡侧脏区间并写入 `ahead`/`clean` 缓存。
+    #[test]
+    fn flat_refresh_spans_grouped_splits_large_buffers_and_updates_caches() {
+        use crate::shadow::Shadow;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const BLOCK: usize = crate::watch::PAGE;
+        const BIG: usize = 1 << 20; // 1 MiB (>= 512 KiB -> 4x 256 KiB chunks)
+        const SMALL: usize = 128 << 10; // 128 KiB (< 512 KiB -> 1 chunk)
+        // SAFETY: 测试用写监视客体内存。
+        let (reg_big, reg_small) = unsafe {
+            let a = VirtualAlloc(
+                std::ptr::null(),
+                BIG,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            let b = VirtualAlloc(
+                std::ptr::null(),
+                SMALL,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            (a, b)
+        };
+        assert_ne!(reg_big, 0);
+        assert_ne!(reg_small, 0);
+        for page in 0..(BIG / BLOCK) {
+            // SAFETY: 已提交测试内存。
+            unsafe {
+                std::ptr::write_bytes((reg_big + page * BLOCK) as *mut u8, (page as u8).wrapping_add(1), BLOCK);
+            }
+        }
+        // SAFETY: 已提交测试内存。
+        unsafe {
+            std::ptr::write_bytes(reg_small as *mut u8, 0x5A, SMALL);
+        }
+        let mut buf_big = vec![0u8; BIG];
+        let mut buf_small = vec![0u8; SMALL];
+        let s_big = Shadow::unbacked(reg_big as u64, buf_big.as_mut_ptr(), BIG as u64, true);
+        let s_small = Shadow::unbacked(reg_small as u64, buf_small.as_mut_ptr(), SMALL as u64, true);
+
+        let mut batch = Batch::default();
+        batch.refresh_front_planned(
+            2,
+            vec![
+                (s_big.clone(), vec![(reg_big, reg_big + BIG)]),
+                (s_small.clone(), vec![(reg_small, reg_small + SMALL)]),
+            ],
+            Vec::new(),
+        );
+
+        for page in 0..(BIG / BLOCK) {
+            let off = page * BLOCK;
+            let want = (page as u8).wrapping_add(1);
+            assert!(buf_big[off..off + BLOCK].iter().all(|&b| b == want));
+        }
+        assert!(buf_small.iter().all(|&b| b == 0x5A));
+        assert_eq!(s_big.take_dirty(), vec![(0, BIG)]);
+        assert_eq!(s_small.take_dirty(), vec![(0, SMALL)]);
+
+        // `ahead` / `clean` 已登记，二次 `batch.add` 命中短路零入队。
+        batch.add(&s_big, reg_big + 4096, 8192);
+        batch.add(&s_small, reg_small, 4096);
+        assert!(batch.refreshes.is_empty());
+
+        crate::watch::title_memory_freed(reg_big, 0);
+        crate::watch::title_memory_freed(reg_small, 0);
+        // SAFETY: 释放测试分配。
+        unsafe {
+            VirtualFree(reg_big as *mut _, 0, MEM_RELEASE);
+            VirtualFree(reg_small as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

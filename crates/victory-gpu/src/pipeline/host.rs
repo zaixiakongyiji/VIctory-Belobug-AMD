@@ -405,6 +405,8 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// 构建期预计算存在 `USER_VIEW_BIAS` 的根 SRV 槽位掩码（`slot < 64`），免除每绘制线性扫描 `user_data`。
+    pub(crate) biased_srv_mask: u64,
 }
 
 impl Stage {
@@ -412,6 +414,18 @@ impl Stage {
         self.shader
             .translated()
             .expect("host pipelines are made from translated shaders")
+    }
+
+    #[inline]
+    pub(crate) fn is_biased_srv(&self, slot: u8) -> bool {
+        if slot < 64 {
+            (self.biased_srv_mask & (1u64 << slot)) != 0
+        } else {
+            self.translated().host.user_data.iter().any(|u| {
+                u.slot == slot
+                    && u.root == victory_shader::native::RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+            })
+        }
     }
 }
 
@@ -563,12 +577,22 @@ impl HostPipeline {
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
+            let biased_srv_mask = t.user_data.iter().fold(0u64, |mask, u| {
+                if u.slot < 64
+                    && u.root == victory_shader::native::RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                {
+                    mask | (1u64 << u.slot)
+                } else {
+                    mask
+                }
+            });
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                biased_srv_mask,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {

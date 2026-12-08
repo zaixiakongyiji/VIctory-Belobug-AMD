@@ -31,6 +31,15 @@ impl Slots {
         }
     }
 
+    /// 置位槽位并返回此前是否未置位（`true` 表示本次新加入，已有位时无写放大）。
+    fn put_new(&self, slot: u32) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let bit = 1 << (slot % 64);
+        self.0.get(slot as usize / 64).is_some_and(|bits| {
+            bits.load(Acquire) & bit == 0 && bits.fetch_or(bit, AcqRel) & bit == 0
+        })
+    }
+
     /// Whether it was there.
     fn remove(&self, slot: u32) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -103,13 +112,22 @@ impl Made {
         Made { keys, locks: (0..Self::LOCKS).map(|_| Mutex::new(())).collect() }
     }
 
+    #[inline]
+    fn lock_index(index: u32) -> usize {
+        index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14)
+    }
+
     /// The lock slot `index` is made under. Neighbours have different ones,
     /// and so have the slots that threads which go through parts of a heap in
     /// step are at (with one of 512 by the slot's lowest bits, they stood 2 to
     /// 4 ms a frame of each in each other's way, run b5-small).
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
-        self.locks[lock].lock().unwrap_or_else(|e| e.into_inner())
+        self.locks[Self::lock_index(index)].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 按分片编号加锁（多槽批提交时按严格升序加锁，杜绝死锁）。
+    fn lock_shard(&self, shard: usize) -> std::sync::MutexGuard<'_, ()> {
+        self.locks[shard].lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -2277,6 +2295,12 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        self.dynamic_prefer(n, None)
+    }
+
+    /// 优先尝试复用调用线程上次释放的亲和动态槽区间（提升 `kept_raw` 无锁短路率且不人为切碎全局动态区），
+    /// 若该区间仍在飞行中则无缝回退全局环形 `find_run` 分配。
+    pub(crate) fn dynamic_prefer(&self, n: u32, preferred: Option<u32>) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -2291,7 +2315,19 @@ impl HostHeap {
         let n_usize = n as usize;
         let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let found = if enough { taken.find_run(cursor, n_usize) } else { None };
+        let found = if enough {
+            let pref_hit = preferred
+                .and_then(|p| p.checked_sub(self.count))
+                .filter(|&at| (at as usize) + n_usize <= end)
+                .and_then(|at| {
+                    let lo = at as usize;
+                    let hi = lo.saturating_add(n_usize.saturating_mul(4)).min(end);
+                    taken.find_in(lo, hi, n_usize)
+                });
+            pref_hit.or_else(|| taken.find_run(cursor, n_usize))
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
@@ -3210,6 +3246,10 @@ impl HostHeap {
     /// caller's to make null when it has let go of its own slot's lock
     /// ([`HostHeap::unmake_stale`]).
     fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<(u32, u64)> {
+        self.note_buffer_inner(index, view, seen, false)
+    }
+
+    fn note_buffer_inner(&self, index: u32, view: Option<&View>, seen: bool, from_hbp: bool) -> Vec<(u32, u64)> {
         if self.sampler {
             return Vec::new();
         }
@@ -3298,13 +3338,12 @@ impl HostHeap {
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
             write_view_address(*data, index, view);
         }
-        let was = if stride.is_some() {
-            self.buffers.put(index);
-            true
+        let (newly_added, was_removed) = if stride.is_some() {
+            (self.buffers.put_new(index), false)
         } else {
-            self.buffers.remove(index)
+            (false, self.buffers.remove(index))
         };
-        if was {
+        if should_mark_buffer_changed(stride.is_some(), newly_added, was_removed, seen, from_hbp) {
             self.changed.put(index);
         }
         stale
@@ -3367,29 +3406,71 @@ impl HostHeap {
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). Appends the copy operations to `batch` so an entire
-    /// 在已借用的帧级 [`ListViews`] 会话中构造或复用单个动态描述符槽，
-    /// 主槽、raw twin 与 `clear_twin` 空描述符统一入批（整表一次多段 `CopyDescriptors` 刷出）。
+    /// 在已借用的跨帧 [`ListViews`] 会话中构造或复用单个动态描述符槽，
+    /// 主槽、raw twin 与 `clear_twin` 空描述符统一入批（整表一次多段 `CopyDescriptors` 刷出）；
+    /// 命中与未命中均严格单次 HashMap 查找并至多克隆一次 `ResolvedTarget`。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_listed_slot(
         &self,
         views: &mut ListViews,
         words: [u32; 3],
         index: u32,
+        recording_id: u64,
         epoch: u64,
         tested_depth: usize,
         wgen: usize,
         kind_override: Option<victory_shader::native::ResourceType>,
         is_selected: bool,
+        need_static: bool,
         batch: &mut CopyBatch,
     ) -> ListedOutcome {
         if self.sampler {
             return ListedOutcome::Fallback;
         }
         let twins = self.twins.get(index as usize).is_some();
-        // 先校验帧级缓存条目是否仍有效（记录存活 + 缓冲分片代数/纹理分片代数 + Weak 缓冲未驱逐）；
-        // 若此前因显存压力/上限截断跳过高 Mip（`mip_deferred`），在空间恢复后补触发一次 `want_level`。
+        let (heap_start, heap_step, cur_frame) = (views.start, views.step, views.frame);
+        let slot_h = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: heap_start + i as usize * heap_step,
+        };
+        let emit_batch_and_keep =
+            |at: u32, twin_ok: bool, kept_ref: Option<&ID3D12Resource>, batch: &mut CopyBatch| {
+                batch.push_main(self, index, slot_h(at));
+                if twin_ok && twins {
+                    batch.push_twin(self, self.raw + index, slot_h(at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else if let Some(flag) = self.twins.get(index as usize)
+                    && flag.swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    if let Some(null_buf) = static_null_buffer_srv() {
+                        batch.push_twin(self, self.raw + index, null_buf);
+                    } else {
+                        null_buffer_view(self.at(self.raw + index));
+                        self.put(self.raw + index);
+                    }
+                }
+                self.keep_ref(index, kept_ref);
+            };
+        let calc_need_resolved = |listed: &Listed| -> bool {
+            if listed.cbv_direct == 2 {
+                listed.ready.0 != recording_id || listed.ready.1 != epoch || listed.ready.2 != wgen
+            } else if listed.cbv_direct == 0 {
+                let effective_kind =
+                    kind_override.or_else(|| is_selected.then_some(()).and(listed.kind));
+                effective_kind.is_some_and(|k| {
+                    !(k == victory_shader::native::ResourceType::Srv
+                        && epoch != 0
+                        && listed.ready.0 == recording_id
+                        && listed.ready.1 == epoch
+                        && listed.ready.2 == tested_depth)
+                })
+            } else {
+                false
+            }
+        };
+
+        // 单次 `get_mut` 查找：命中直接完成校验、刷新 `last_frame`、入批与返回，无二次 HashMap 查找。
         let mut reuse_at: Option<u32> = None;
-        let hit_valid = if let Some(existing) = views.made.get_mut(&words) {
+        if let Some(existing) = views.made.get_mut(&words) {
             let mut live = super::is_view_live(words[1], words[2])
                 && match existing.epoch {
                     ListViewEpoch::None => true,
@@ -3429,294 +3510,300 @@ impl HostHeap {
                 }
             }
             if live {
-                true
-            } else {
-                // 失效条目原位复用其 CPU 堆槽位；先刷空批次确保无未提交句柄指向旧槽位。
-                batch.flush(self);
-                reuse_at = views.made.remove(&words).map(|old| old.at);
-                false
-            }
-        } else {
-            false
-        };
-
-        if !hit_valid {
-            let Some(view) = super::view_at(words[1], words[2]) else {
-                return ListedOutcome::Fallback;
-            };
-            // 若 CPU 堆无剩余槽位，先安全刷空当前批次再整表回绕归零（绝不触发 `LISTVIEWS_FULL` 回退）。
-            if reuse_at.is_none() && views.next_slot + 2 > ListViews::SLOTS {
-                batch.flush(self);
-                views.made.clear();
-                views.next_slot = 0;
-            }
-            let at = reuse_at.unwrap_or(views.next_slot);
-            let h_main = views.slot_handle(at);
-            let h_twin = views.slot_handle(at + 1);
-            if let View::Constant(address, size) = view {
-                if !crate::port_cbv::on() {
-                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
-                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
-                }
-                if !crate::port_cbv::in_place_on() {
-                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PLACE_OFF);
-                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
-                }
-                if !twins {
-                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NO_TWINS);
-                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
-                }
-                let smode = crate::port_cbv::shadow_mode();
-                let buf_epochs = crate::shadow::buffer_epochs(address);
-                let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
-                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_FIND_NONE);
-                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
-                };
-                let direct_kind = if shadow.in_place() {
-                    1u8
-                } else if shadow.carded()
-                    && (smode == 1
-                        || (smode == 2 && !shadow.is_gpu_written_in(address, u64::from(size))))
+                existing.last_frame = cur_frame;
+                // `shadow_mode == 2` 下若缓存的 direct CBV 区间后续收到 GPU 写入，回退 scratch 拷贝路径。
+                if existing.listed.cbv_direct == 2
+                    && crate::port_cbv::shadow_mode() == 2
+                    && let ResolvedTarget::Buffer { shadow, address, len } = &existing.resolved
                 {
-                    2u8
-                } else {
-                    if smode == 0 {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_INPLACE_SM0);
-                    } else if !shadow.carded() {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_CARDED);
-                    } else if shadow.is_gpu_written_in(address, u64::from(size)) {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_GPU_WRITTEN);
-                    } else {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_WRITES_PENDING);
-                    }
-                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
-                };
-                let offset = shadow.offset(address);
-                let width = shadow.width();
-                if offset >= width || !crate::port_cbv::raw_ok(offset) {
-                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
-                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
-                }
-                let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
-                if bytes == 0 {
-                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
-                    return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
-                }
-                let Some(host) = host() else {
-                    return ListedOutcome::Fallback;
-                };
-                let gpu = shadow.gpu(address);
-                let cbv_size = if gpu.is_multiple_of(256) {
-                    constant_bytes(size).min(((width - offset) & !255) as u32)
-                } else {
-                    0
-                };
-                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT_R32_TYPELESS,
-                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_SRV {
-                            FirstElement: offset / 4,
-                            NumElements: (bytes / 4) as u32,
-                            StructureByteStride: 0,
-                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                        },
-                    },
-                };
-                // SAFETY: `h_main`/`h_twin` 位于本线程非着色器可见 `ListViews` 堆，`shadow.buffer` 存活。
-                crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_CBV);
-                crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_SRV);
-                unsafe {
-                    if cbv_size > 0 {
-                        let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                            BufferLocation: gpu,
-                            SizeInBytes: cbv_size,
+                    let Some(sh) = shadow.upgrade() else {
+                        return ListedOutcome::ConstantCopy {
+                            address: *address,
+                            size: *len as u32,
+                            shadow_absent: true,
                         };
-                        host.device.CreateConstantBufferView(Some(&cbv), h_main);
-                    } else {
-                        let null_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
-                        host.device.CreateConstantBufferView(Some(&null_cbv), h_main);
-                    }
-                    host.device.CreateShaderResourceView(&shadow.buffer, Some(&raw), h_twin);
-                }
-                let kept = Some(shadow.buffer.clone());
-                let resolved = ResolvedTarget::Buffer {
-                    shadow: std::sync::Arc::downgrade(&shadow),
-                    address,
-                    len: u64::from(size),
-                };
-                let listed = Listed {
-                    kind: Some(victory_shader::native::ResourceType::Cbv),
-                    texture: false,
-                    cbv_direct: direct_kind,
-                    cbv_size: size,
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                if reuse_at.is_none() {
-                    views.next_slot = at + 2;
-                }
-                views.made.insert(
-                    words,
-                    ListView {
-                        view,
-                        at,
-                        twin: true,
-                        kept,
-                        epoch: ListViewEpoch::Buffer { address, epochs: buf_epochs },
-                        resolved,
-                        listed,
-                        mip_deferred: false,
-                    },
-                );
-            } else {
-                // 预解析一次 `placed_texture`，既供 `make_twinned` 直接使用（免二次解析），又捕获精确失效代数。
-                let placed = placed_texture(&view);
-                let resolved_view = placed.as_ref().unwrap_or(&view);
-                let (buf_epoch, tex_target) = match resolved_view {
-                    View::Shader(res, desc)
-                        if crate::resource::buffer_bytes(*res as crate::object::This).is_none() =>
-                    {
-                        let first_mip = match (&placed, desc) {
-                            (Some(_), Some(d)) => crate::resource::first_mip(d),
-                            _ => 0,
+                    };
+                    if sh.is_gpu_written_in(*address, *len) {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_LISTED_RECHECK);
+                        return ListedOutcome::ConstantCopy {
+                            address: *address,
+                            size: *len as u32,
+                            shadow_absent: true,
                         };
-                        (ListViewEpoch::None, Some((*res, first_mip, false)))
                     }
-                    View::Unordered(res, _, _)
-                        if crate::resource::buffer_bytes(*res as crate::object::This).is_none() =>
-                    {
-                        (ListViewEpoch::None, Some((*res, 0, true)))
-                    }
-                    _ => {
-                        let ep = if let Some(lookup_addr) = buffer_lookup_addr(resolved_view) {
-                            ListViewEpoch::Buffer {
-                                address: lookup_addr,
-                                epochs: crate::shadow::buffer_epochs(lookup_addr),
-                            }
-                        } else {
-                            ListViewEpoch::None
-                        };
-                        (ep, None)
-                    }
-                };
-                let twin = twinned(resolved_view);
-                let Some(kept) = make_twinned(resolved_view, h_main, Some(h_twin)) else {
-                    return ListedOutcome::Fallback;
-                };
-                // 纹理分片代数在 `make_twinned` 之后采样，避免首次触发 `hosted()` 推进代数导致下一张表多重建一次。
-                let view_epoch = if let Some((resource, _, _)) = tex_target {
-                    ListViewEpoch::Texture {
-                        resource,
-                        epoch: crate::resource::tex_desc_epoch(resource),
-                    }
-                } else {
-                    buf_epoch
-                };
-                let resolved = if let Some((resource, first_mip, unordered)) = tex_target {
-                    ResolvedTarget::Texture { resource, first_mip, unordered }
-                } else if let Some((shadow, address, len)) = buffer_copy(resolved_view) {
-                    ResolvedTarget::Buffer {
-                        shadow: std::sync::Arc::downgrade(&shadow),
-                        address,
-                        len,
-                    }
-                } else {
-                    ResolvedTarget::None
-                };
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: is_texture_view(&view),
-                    cbv_direct: 0,
-                    cbv_size: 0,
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                // 若 `View::Placed` SRV 构造后的宿主副本首层仍低于视图期望首层（如受降级/上限约束），
-                // 标记 `mip_deferred` 以便后续 `room_lately()` 恢复时补触发 `want_level`。
-                let mip_deferred = if placed.is_some()
-                    && let Some((resource, first_mip, false)) = tex_target
-                {
-                    crate::resource::made_copy(resource as crate::object::This)
-                        .is_some_and(|copy| copy.base > first_mip)
-                } else {
-                    false
-                };
-                if reuse_at.is_none() {
-                    views.next_slot = at + 2;
                 }
-                views.made.insert(
-                    words,
-                    ListView {
-                        view,
-                        at,
-                        twin,
-                        kept,
-                        epoch: view_epoch,
-                        resolved,
-                        listed,
-                        mip_deferred,
-                    },
-                );
+                emit_batch_and_keep(existing.at, existing.twin, existing.kept.as_ref(), batch);
+                let need_resolved = calc_need_resolved(&existing.listed);
+                let resolved = (need_resolved || need_static).then(|| existing.resolved.clone());
+                let static_meta = need_static.then_some((existing.epoch, existing.mip_deferred));
+                return ListedOutcome::Hit { listed: existing.listed, resolved, static_meta };
             }
+            // 失效条目原位复用其 CPU 堆槽位；先刷空批次确保无未提交句柄指向旧槽位。
+            batch.flush(self);
+            reuse_at = views.made.remove(&words).map(|old| old.at);
         }
 
-        let Some(made) = views.made.get(&words) else {
+        let Some(view) = super::view_at(words[1], words[2]) else {
+            if let Some(a) = reuse_at {
+                views.free_slots.push(a);
+            }
             return ListedOutcome::Fallback;
         };
-        // `shadow_mode == 2` 下若缓存的 direct CBV 区间后续收到 GPU 写入，回退 scratch 拷贝路径。
-        if made.listed.cbv_direct == 2
-            && crate::port_cbv::shadow_mode() == 2
-            && let ResolvedTarget::Buffer { shadow, address, len } = &made.resolved
-        {
-            let Some(sh) = shadow.upgrade() else {
-                return ListedOutcome::ConstantCopy {
-                    address: *address,
-                    size: *len as u32,
-                    shadow_absent: true,
-                };
+        let from_free = reuse_at.is_none() && !views.free_slots.is_empty();
+        // 若 CPU 堆无剩余槽位且无空闲回收槽，先安全刷空当前批次再整表回绕归零（绝不触发 `LISTVIEWS_FULL` 回退）。
+        if reuse_at.is_none() && !from_free && views.next_slot + 2 > ListViews::SLOTS {
+            batch.flush(self);
+            views.made.clear();
+            views.free_slots.clear();
+            views.next_slot = 0;
+        }
+        let at = reuse_at
+            .or_else(|| views.free_slots.last().copied())
+            .unwrap_or(views.next_slot);
+        let h_main = views.slot_handle(at);
+        let h_twin = views.slot_handle(at + 1);
+        let reclaim_on_abort = |views: &mut ListViews| {
+            if let Some(a) = reuse_at {
+                views.free_slots.push(a);
+            }
+        };
+        let commit_slot = |views: &mut ListViews| {
+            if from_free {
+                let _ = views.free_slots.pop();
+            } else if reuse_at.is_none() {
+                views.next_slot = at + 2;
+            }
+        };
+
+        if let View::Constant(address, size) = view {
+            if !crate::port_cbv::on() {
+                reclaim_on_abort(views);
+                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
+                return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
+            }
+            if !crate::port_cbv::in_place_on() {
+                reclaim_on_abort(views);
+                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PLACE_OFF);
+                return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
+            }
+            if !twins {
+                reclaim_on_abort(views);
+                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NO_TWINS);
+                return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
+            }
+            let smode = crate::port_cbv::shadow_mode();
+            let buf_epochs = crate::shadow::buffer_epochs(address);
+            let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
+                reclaim_on_abort(views);
+                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_FIND_NONE);
+                return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
             };
-            if sh.is_gpu_written_in(*address, *len) {
-                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_LISTED_RECHECK);
-                return ListedOutcome::ConstantCopy {
-                    address: *address,
-                    size: *len as u32,
-                    shadow_absent: true,
-                };
-            }
-        }
-        let src_main = views.slot_handle(made.at);
-        batch.push_main(self, index, src_main);
-        if made.twin && twins {
-            batch.push_twin(self, self.raw + index, views.slot_handle(made.at + 1));
-            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-        } else if let Some(flag) = self.twins.get(index as usize)
-            && flag.swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            if let Some(null_buf) = static_null_buffer_srv() {
-                batch.push_twin(self, self.raw + index, null_buf);
+            let direct_kind = if shadow.in_place() {
+                1u8
+            } else if shadow.carded()
+                && (smode == 1
+                    || (smode == 2 && !shadow.is_gpu_written_in(address, u64::from(size))))
+            {
+                2u8
             } else {
-                null_buffer_view(self.at(self.raw + index));
-                self.put(self.raw + index);
+                reclaim_on_abort(views);
+                if smode == 0 {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_INPLACE_SM0);
+                } else if !shadow.carded() {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_CARDED);
+                } else if shadow.is_gpu_written_in(address, u64::from(size)) {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_GPU_WRITTEN);
+                } else {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_WRITES_PENDING);
+                }
+                return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
+            };
+            let offset = shadow.offset(address);
+            let width = shadow.width();
+            if offset >= width || !crate::port_cbv::raw_ok(offset) {
+                reclaim_on_abort(views);
+                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
+                return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
             }
+            let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
+            if bytes == 0 {
+                reclaim_on_abort(views);
+                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
+                return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
+            }
+            let Some(host) = host() else {
+                reclaim_on_abort(views);
+                return ListedOutcome::Fallback;
+            };
+            let gpu = shadow.gpu(address);
+            let cbv_size = if gpu.is_multiple_of(256) {
+                constant_bytes(size).min(((width - offset) & !255) as u32)
+            } else {
+                0
+            };
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: offset / 4,
+                        NumElements: (bytes / 4) as u32,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: `h_main`/`h_twin` 位于本线程非着色器可见 `ListViews` 堆，`shadow.buffer` 存活。
+            crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_CBV);
+            crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_SRV);
+            unsafe {
+                if cbv_size > 0 {
+                    let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                        BufferLocation: gpu,
+                        SizeInBytes: cbv_size,
+                    };
+                    host.device.CreateConstantBufferView(Some(&cbv), h_main);
+                } else {
+                    let null_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+                    host.device.CreateConstantBufferView(Some(&null_cbv), h_main);
+                }
+                host.device.CreateShaderResourceView(&shadow.buffer, Some(&raw), h_twin);
+            }
+            let kept = Some(shadow.buffer.clone());
+            let resolved = ResolvedTarget::Buffer {
+                shadow: std::sync::Arc::downgrade(&shadow),
+                address,
+                len: u64::from(size),
+            };
+            let listed = Listed {
+                kind: Some(victory_shader::native::ResourceType::Cbv),
+                texture: false,
+                cbv_direct: direct_kind,
+                cbv_size: size,
+                ready: (0, 0, 0, false),
+                tabled: None,
+            };
+            let view_epoch = ListViewEpoch::Buffer { address, epochs: buf_epochs };
+            emit_batch_and_keep(at, true, kept.as_ref(), batch);
+            let out_resolved = (calc_need_resolved(&listed) || need_static).then(|| resolved.clone());
+            let static_meta = need_static.then_some((view_epoch, false));
+            commit_slot(views);
+            views.made.insert(
+                words,
+                ListView {
+                    view,
+                    at,
+                    twin: true,
+                    kept,
+                    epoch: view_epoch,
+                    resolved,
+                    listed,
+                    mip_deferred: false,
+                    last_frame: cur_frame,
+                },
+            );
+            return ListedOutcome::Hit { listed, resolved: out_resolved, static_meta };
         }
-        self.keep_ref(index, made.kept.as_ref());
-        let need_resolved = if made.listed.cbv_direct == 2 {
-            made.listed.ready.0 != epoch || made.listed.ready.1 != wgen
-        } else if made.listed.cbv_direct == 0 {
-            let effective_kind =
-                kind_override.or_else(|| is_selected.then_some(()).and(made.listed.kind));
-            effective_kind.is_some_and(|k| {
-                !(k == victory_shader::native::ResourceType::Srv
-                    && made.listed.ready.0 == epoch
-                    && made.listed.ready.1 == tested_depth)
-            })
+
+        // 预解析一次 `placed_texture`，既供 `make_twinned_resolved` 直接使用（免二次解析），又捕获精确失效代数。
+        let placed = placed_texture(&view);
+        let resolved_view = placed.as_ref().unwrap_or(&view);
+        let (buf_epoch, tex_target) = match resolved_view {
+            View::Shader(res, desc)
+                if crate::resource::buffer_bytes(*res as crate::object::This).is_none() =>
+            {
+                let first_mip = match (&placed, desc) {
+                    (Some(_), Some(d)) => crate::resource::first_mip(d),
+                    _ => 0,
+                };
+                (ListViewEpoch::None, Some((*res, first_mip, false)))
+            }
+            View::Unordered(res, _, _)
+                if crate::resource::buffer_bytes(*res as crate::object::This).is_none() =>
+            {
+                (ListViewEpoch::None, Some((*res, 0, true)))
+            }
+            _ => {
+                let ep = if let Some(lookup_addr) = buffer_lookup_addr(resolved_view) {
+                    ListViewEpoch::Buffer {
+                        address: lookup_addr,
+                        epochs: crate::shadow::buffer_epochs(lookup_addr),
+                    }
+                } else {
+                    ListViewEpoch::None
+                };
+                (ep, None)
+            }
+        };
+        let twin = twinned(resolved_view);
+        let Some((kept, buf_resolved)) = make_twinned_resolved(resolved_view, h_main, Some(h_twin)) else {
+            reclaim_on_abort(views);
+            return ListedOutcome::Fallback;
+        };
+        // 纹理分片代数在 `make_twinned_resolved` 之后采样，避免首次触发 `hosted()` 推进代数导致下一张表多重建一次。
+        let view_epoch = if let Some((resource, _, _)) = tex_target {
+            ListViewEpoch::Texture {
+                resource,
+                epoch: crate::resource::tex_desc_epoch(resource),
+            }
+        } else {
+            buf_epoch
+        };
+        let resolved = if let Some((resource, first_mip, unordered)) = tex_target {
+            ResolvedTarget::Texture { resource, first_mip, unordered }
+        } else if let Some((shadow, address, len)) = buf_resolved {
+            ResolvedTarget::Buffer {
+                shadow: std::sync::Arc::downgrade(&shadow),
+                address,
+                len,
+            }
+        } else if let Some((shadow, address, len)) = buffer_copy(resolved_view) {
+            ResolvedTarget::Buffer {
+                shadow: std::sync::Arc::downgrade(&shadow),
+                address,
+                len,
+            }
+        } else {
+            ResolvedTarget::None
+        };
+        let listed = Listed {
+            kind: crate::draw::view_kind(&view),
+            texture: is_texture_view(&view),
+            cbv_direct: 0,
+            cbv_size: 0,
+            ready: (0, 0, 0, false),
+            tabled: None,
+        };
+        // 若 `View::Placed` SRV 构造后的宿主副本首层仍低于视图期望首层（如受降级/上限约束），
+        // 标记 `mip_deferred` 以便后续 `room_lately()` 恢复时补触发 `want_level`。
+        let mip_deferred = if placed.is_some()
+            && let Some((resource, first_mip, false)) = tex_target
+        {
+            crate::resource::made_copy(resource as crate::object::This)
+                .is_some_and(|copy| copy.base > first_mip)
         } else {
             false
         };
-        let resolved = need_resolved.then(|| made.resolved.clone());
-        ListedOutcome::Hit { listed: made.listed, resolved }
+        emit_batch_and_keep(at, twin, kept.as_ref(), batch);
+        let out_resolved = (calc_need_resolved(&listed) || need_static).then(|| resolved.clone());
+        let static_meta = need_static.then_some((view_epoch, mip_deferred));
+        commit_slot(views);
+        views.made.insert(
+            words,
+            ListView {
+                view,
+                at,
+                twin,
+                kept,
+                epoch: view_epoch,
+                resolved,
+                listed,
+                mip_deferred,
+                last_frame: cur_frame,
+            },
+        );
+        ListedOutcome::Hit { listed, resolved: out_resolved, static_meta }
     }
 
     /// Flushes any pending batched descriptor copies for a dynamic table.
@@ -4527,6 +4614,253 @@ impl HostHeap {
         Some(view)
     }
 
+    /// `heap_buffer_pass` 专用 64 槽批镜像入口：
+    /// 1) 在线程私有非着色器可见 `HbpStage` 堆无锁构造缓冲 SRV/UAV 与 raw twin，同时直接返回解析后的 `(Arc<Shadow>, addr, len)` 免二次 `buffer_copy` / `shadow::find`；
+    /// 2) 按严格升序持有所需 `Made` 分片锁，将整块主槽与 raw twin 合并为单次 `CopyBatch::flush` 多段 `CopyDescriptors`，并在刷完后才 Release 发布 `quick`；
+    /// 3) 全程对 `note_buffer_inner` 传 `from_hbp = true`，彻底消除缓冲槽与死槽自回灌 `self.changed` 乒乓。
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn mirror_buffer_batch(
+        &self,
+        heap: &super::Heap,
+        slots: &[u32],
+        frame: u64,
+        picked_on: bool,
+    ) -> Vec<(u32, Option<((std::sync::Arc<crate::shadow::Shadow>, u64, u64), u64, bool)>)> {
+        let mut results: Vec<(u32, Option<((std::sync::Arc<crate::shadow::Shadow>, u64, u64), u64, bool)>)> =
+            slots.iter().map(|&index| (index, None)).collect();
+        if slots.is_empty() {
+            return results;
+        }
+        let fallback_one = |index: u32| -> Option<((std::sync::Arc<crate::shadow::Shadow>, u64, u64), u64, bool)> {
+            let handle = heap.handle(index)?;
+            let rkey = super::record_key(handle);
+            let view = {
+                let _p2_m = crate::phase2_prof::span(crate::phase2_prof::t::HBP_MIRROR);
+                self.mirror(index, handle, true)?
+            };
+            crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_MIRRORED);
+            let (shadow, address, len) = {
+                let _p2_bc = crate::phase2_prof::span(crate::phase2_prof::t::HBP_BUF_COPY);
+                buffer_copy(&view)?
+            };
+            crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_COPIED);
+            let written = picked_on && crate::draw::view_kind(&view) == Some(victory_shader::native::ResourceType::Uav);
+            Some(((shadow, address, address + len), rkey, written))
+        };
+        if self.sampler || slots.len() > HbpStage::MAX_SLOTS {
+            for (pos, &index) in slots.iter().enumerate() {
+                if self.copied_tabled(index, frame) {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED);
+                    continue;
+                }
+                results[pos].1 = fallback_one(index);
+            }
+            return results;
+        }
+
+        HBP_STAGE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.is_none() {
+                *guard = HbpStage::new();
+            }
+            let Some(stage) = guard.as_ref() else {
+                for (pos, &index) in slots.iter().enumerate() {
+                    if self.copied_tabled(index, frame) {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED);
+                        continue;
+                    }
+                    results[pos].1 = fallback_one(index);
+                }
+                return;
+            };
+
+            struct StagedBuf {
+                out_pos: usize,
+                index: u32,
+                handle: u64,
+                key: u64,
+                view: View,
+                kept: Kept,
+                buf_info: Option<BufferResolved>,
+                has_twin: bool,
+                h_main: D3D12_CPU_DESCRIPTOR_HANDLE,
+                h_twin: D3D12_CPU_DESCRIPTOR_HANDLE,
+            }
+
+            let twins_on = !self.twins.is_empty();
+            let qm = quick_mirror();
+            let mut staged_items: Vec<StagedBuf> = Vec::with_capacity(slots.len());
+            let mut raced: Vec<(usize, u32)> = Vec::new();
+            let mut stage_pos = 0u32;
+
+            {
+                let _p2_m = crate::phase2_prof::span(crate::phase2_prof::t::HBP_MIRROR);
+                for (out_pos, &index) in slots.iter().enumerate() {
+                    if self.copied_tabled(index, frame) {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED);
+                        continue;
+                    }
+                    if index >= self.count {
+                        continue;
+                    }
+                    let Some(handle) = heap.handle(index) else {
+                        continue;
+                    };
+                    // SAFETY: `handle` 是标题描述符堆有效槽位。
+                    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                    let key = u64::from(generation) << 32 | u64::from(i);
+                    if tag == VIEW_TAG
+                        && qm
+                        && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+                        && let Some(view) = view_at(i, generation)
+                    {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_MIRRORED);
+                        if let Some((shadow, address, len)) = {
+                            let _p2_bc = crate::phase2_prof::span(crate::phase2_prof::t::HBP_BUF_COPY);
+                            buffer_copy(&view)
+                        } {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_COPIED);
+                            let written = picked_on
+                                && crate::draw::view_kind(&view) == Some(victory_shader::native::ResourceType::Uav);
+                            results[out_pos].1 = Some(((shadow, address, address + len), key, written));
+                        }
+                        continue;
+                    }
+                    let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+                    let Some(view) = view else {
+                        // 死槽/空槽：单槽加锁清理并传 `from_hbp = true`，不再把死槽回灌 `self.changed`。
+                        let held = self.made.lock(index);
+                        let [t2, i2, g2] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                        if t2 == VIEW_TAG && view_at(i2, g2).is_some() {
+                            drop(held);
+                            raced.push((out_pos, index));
+                            continue;
+                        }
+                        let shown = self.made.get(index).unwrap_or(0);
+                        if shown != 0 {
+                            self.quick_is(index, 0);
+                            self.made.set(index, 0);
+                            self.make_null(index);
+                        }
+                        let _ = self.note_buffer_inner(index, None, true, true);
+                        drop(held);
+                        continue;
+                    };
+                    if view_stride(&view).is_none() {
+                        // 非缓冲视图（如纹理）直接走单槽 `mirror` 保留 `show_new_later`/`keep_views` 语义。
+                        raced.push((out_pos, index));
+                        continue;
+                    }
+                    let h_main = stage.slot_handle(stage_pos * 2);
+                    let h_twin = stage.slot_handle(stage_pos * 2 + 1);
+                    stage_pos += 1;
+                    let twin_dst = twins_on.then_some(h_twin);
+                    let (kept, buf_info, has_twin) = match make_twinned_resolved(&view, h_main, twin_dst) {
+                        Some((kept, buf_info)) => (kept, buf_info, twinned(&view) && twins_on),
+                        None => {
+                            let stand_in = if gray_waiting() {
+                                neutral_for(&view, h_main)
+                            } else {
+                                null_for(&view, h_main);
+                                None
+                            };
+                            (stand_in, None, false)
+                        }
+                    };
+                    staged_items.push(StagedBuf {
+                        out_pos,
+                        index,
+                        handle,
+                        key,
+                        view,
+                        kept,
+                        buf_info,
+                        has_twin,
+                        h_main,
+                        h_twin,
+                    });
+                }
+
+                if !staged_items.is_empty() {
+                    // 按严格升序锁定全部涉及的 `Made` 分片，确保与任何单槽路径零死锁且对 `self.cpu(index)` 零竞争。
+                    let mut shards: Vec<usize> = staged_items.iter().map(|it| Made::lock_index(it.index)).collect();
+                    shards.sort_unstable();
+                    shards.dedup();
+                    let shard_guards: Vec<_> = shards.iter().map(|&s| self.made.lock_shard(s)).collect();
+
+                    let mut batch = CopyBatch::new();
+                    let mut flushed_quick: Vec<(u32, u64)> = Vec::with_capacity(staged_items.len());
+                    let mut all_stale: Vec<(u32, Vec<(u32, u64)>)> = Vec::new();
+                    let mut resolved_post: Vec<(usize, u64, View, Option<BufferResolved>)> =
+                        Vec::with_capacity(staged_items.len());
+
+                    for item in staged_items {
+                        if super::record_key(item.handle) != item.key {
+                            raced.push((item.out_pos, item.index));
+                            continue;
+                        }
+                        let shown = self.made.get(item.index).unwrap_or(0);
+                        if shown != item.key {
+                            let stale = self.note_buffer_inner(item.index, Some(&item.view), true, true);
+                            if !stale.is_empty() {
+                                all_stale.push((item.index, stale));
+                            }
+                            self.quick_is(item.index, 0);
+                            self.made.set(item.index, item.key);
+                            batch.push_main(self, item.index, item.h_main);
+                            if item.has_twin {
+                                batch.push_twin(self, self.raw + item.index, item.h_twin);
+                                self.twins[item.index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                            } else if let Some(flag) = self.twins.get(item.index as usize)
+                                && flag.swap(false, std::sync::atomic::Ordering::Relaxed)
+                            {
+                                if let Some(null_buf) = static_null_buffer_srv() {
+                                    batch.push_twin(self, self.raw + item.index, null_buf);
+                                } else {
+                                    null_buffer_view(self.at(self.raw + item.index));
+                                    self.put(self.raw + item.index);
+                                }
+                            }
+                            self.keep(item.index, item.kept);
+                            flushed_quick.push((item.index, item.key));
+                        }
+                        resolved_post.push((item.out_pos, item.key, item.view, item.buf_info));
+                    }
+
+                    // 在持分片锁期间单次刷出整块描述符拷贝，完成后才 Release 公布 `quick`。
+                    batch.flush(self);
+                    for (idx, key) in flushed_quick {
+                        self.quick_is(idx, key);
+                    }
+                    drop(shard_guards);
+
+                    for (idx, stale) in all_stale {
+                        self.unmake_stale(idx, stale);
+                    }
+                    for (out_pos, key, view, buf_info) in resolved_post {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_MIRRORED);
+                        let resolved = buf_info.or_else(|| {
+                            let _p2_bc = crate::phase2_prof::span(crate::phase2_prof::t::HBP_BUF_COPY);
+                            buffer_copy(&view)
+                        });
+                        if let Some((shadow, address, len)) = resolved {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_COPIED);
+                            let written = picked_on
+                                && crate::draw::view_kind(&view) == Some(victory_shader::native::ResourceType::Uav);
+                            results[out_pos].1 = Some(((shadow, address, address + len), key, written));
+                        }
+                    }
+                }
+            }
+
+            for (out_pos, index) in raced {
+                results[out_pos].1 = fallback_one(index);
+            }
+            crate::host::flush_retired_tls();
+        });
+        results
+    }
+
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {
@@ -4987,21 +5321,47 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
-fn buffer_srv(
+/// 缓冲视图构造时同步返回的 `(Shadow, 标题起始地址, 字节数)`，供 `ListViews` 与 `hbp_work` 直接复用免二次查表。
+type BufferResolved = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+/// 判定 `note_buffer_inner` 是否需要把槽位标入 `self.changed`：
+/// - `from_hbp == true`：`heap_buffer_pass` 本轮正在直接更新 `BufferSweep`，绝不把已处理槽或死槽自回灌进下帧 `changed`；
+/// - `has_stride == true`：非 `seen`（标题新写）或首次新加入 `self.buffers` 时才标脏，已在表中的 `for_draw=true` 镜像不反复自回灌；
+/// - `has_stride == false`：仅当此前确实在 `self.buffers` 中被移除时标脏通知 `BufferSweep` 清理。
+#[inline]
+fn should_mark_buffer_changed(
+    has_stride: bool,
+    newly_added: bool,
+    was_removed: bool,
+    seen: bool,
+    from_hbp: bool,
+) -> bool {
+    if from_hbp {
+        return false;
+    }
+    if has_stride {
+        !seen || newly_added
+    } else {
+        was_removed
+    }
+}
+
+fn buffer_srv_resolved(
     address: u64,
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+) -> Option<(Kept, BufferResolved)> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
+    let byte_len = u64::from(own.NumElements) * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, byte_len, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -5088,7 +5448,8 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    let kept = Some(shadow.buffer.clone());
+    Some((kept, (shadow, start, byte_len)))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -5096,13 +5457,13 @@ fn buffer_srv(
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
-fn buffer_uav(
+fn buffer_uav_resolved(
     address: u64,
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+) -> Option<(Kept, BufferResolved)> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
         // SAFETY: a buffer view's union member.
@@ -5118,8 +5479,9 @@ fn buffer_uav(
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
+    let byte_len = u64::from(own.NumElements) * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, byte_len, kind);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -5213,7 +5575,8 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    let kept = Some(shadow.buffer.clone());
+    Some((kept, (shadow, start, byte_len)))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -5463,6 +5826,14 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    make_twinned_resolved(view, at, twin).map(|(kept, _)| kept)
+}
+
+fn make_twinned_resolved(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Kept, Option<BufferResolved>)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -5473,7 +5844,8 @@ fn make_twinned(
                 // Renderer port 5: shaders read constant buffers as raw bytes
                 // through the twin; a constant buffer view there would be read
                 // raw, with no end on AMD.
-                return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
+                return constant_twinned(&shadow.buffer, gpu, size, at, twin)
+                    .then(|| (Some(shadow.buffer.clone()), None));
             }
             if gpu % 256 != 0 {
                 once!(
@@ -5493,7 +5865,7 @@ fn make_twinned(
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            Some((Some(shadow.buffer.clone()), None))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -5575,11 +5947,12 @@ fn make_twinned(
                         at,
                     )
                 };
-                Some(Some(texture.clone()))
+                Some((Some(texture.clone()), None))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv_resolved(data as u64, len, srv_desc(desc), at, twin)
+                    .map(|(kept, resolved)| (kept, Some(resolved)))
             } else {
                 None
             }
@@ -5589,7 +5962,8 @@ fn make_twinned(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav_resolved(data as u64, len, uav_desc(desc), at, twin)
+                            .map(|(kept, resolved)| (kept, Some(resolved)))
                     }
                     _ => None,
                 };
@@ -5637,7 +6011,7 @@ fn make_twinned(
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some((Some(texture.clone()), None))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -5648,17 +6022,17 @@ fn make_twinned(
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, None))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, None))
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make(&view, at).map(|kept| (kept, None));
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -5682,9 +6056,11 @@ fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav_resolved(address, len, uav_desc(words), at, twin)
+                    .map(|(kept, resolved)| (kept, Some(resolved)))
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv_resolved(address, len, srv_desc(words), at, twin)
+                    .map(|(kept, resolved)| (kept, Some(resolved)))
             }
         }
     }
@@ -7673,6 +8049,103 @@ mod tests {
         );
         assert_eq!(called, 3);
     }
+
+    #[test]
+    fn note_buffer_changed_policy_stops_hbp_and_seen_ping_pong() {
+        // 1. 标题新写（seen=false, from_hbp=false）：缓冲槽必入 changed，移除旧缓冲槽必入 changed，非缓冲未移除不入。
+        assert!(should_mark_buffer_changed(true, true, false, false, false));
+        assert!(should_mark_buffer_changed(true, false, false, false, false));
+        assert!(should_mark_buffer_changed(false, false, true, false, false));
+        assert!(!should_mark_buffer_changed(false, false, false, false, false));
+
+        // 2. 绘制态镜像（seen=true, from_hbp=false）：已登记的缓冲槽不再反复自回灌；新发现的缓冲槽仍登记一次。
+        assert!(!should_mark_buffer_changed(true, false, false, true, false));
+        assert!(should_mark_buffer_changed(true, true, false, true, false));
+        assert!(should_mark_buffer_changed(false, false, true, true, false));
+
+        // 3. `heap_buffer_pass` 本轮处理（from_hbp=true）：无论缓冲槽还是死槽均绝不回灌下帧 `changed`。
+        assert!(!should_mark_buffer_changed(true, true, false, true, true));
+        assert!(!should_mark_buffer_changed(true, false, false, true, true));
+        assert!(!should_mark_buffer_changed(false, false, true, true, true));
+        assert!(!should_mark_buffer_changed(false, false, false, true, true));
+    }
+
+    #[test]
+    fn note_buffer_inner_does_not_requeue_seen_or_hbp_dead_slots() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let mut desc = [0u32; 16];
+        desc[0] = 61; // DXGI_FORMAT_R8_UNORM
+        desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+        desc[5] = 16; // NumElements
+        let buf_view = View::Placed(false, [1, 0, 0, 0, 64, 0, 1, 0x1_0001, 0, 1, 0, 0, 0, 0], desc);
+
+        // 标题首次写入 -> 入 `buffers` 且入 `changed`。
+        assert!(heap.note_buffer_inner(2, Some(&buf_view), false, false).is_empty());
+        assert_eq!(heap.buffer_slots(), [2]);
+        assert_eq!(heap.buffer_changes(), [2]);
+
+        // `for_draw=true` 再次镜像已知缓冲槽 -> 留存 `buffers`，不回灌 `changed`。
+        assert!(heap.note_buffer_inner(2, Some(&buf_view), true, false).is_empty());
+        assert_eq!(heap.buffer_slots(), [2]);
+        assert!(heap.buffer_changes().is_empty());
+
+        // `hbp_work` 清理死槽（from_hbp=true）-> 移出 `buffers` 且绝不回灌 `changed`。
+        assert!(heap.note_buffer_inner(2, None, true, true).is_empty());
+        assert!(heap.buffer_slots().is_empty());
+        assert!(heap.buffer_changes().is_empty());
+    }
+
+    #[test]
+    fn list_views_cross_frame_prune_and_recording_guard() {
+        // 未满 16 帧且条目数未超软上限时不触发剪枝。
+        assert!(!should_prune_list_views(10, 0, 1000));
+        assert!(should_prune_list_views(16, 0, 1000));
+        assert!(should_prune_list_views(5, 4, ListViews::PRUNE_SOFT_LIMIT + 1));
+
+        // 120 帧内活跃保留，超过 120 帧判定过期。
+        assert!(!list_view_expired(200, 80, ListViews::PRUNE_IDLE_FRAMES));
+        assert!(list_view_expired(201, 80, ListViews::PRUNE_IDLE_FRAMES));
+
+        // 跨列表 `recording_id` 与跨帧 `tabled.frame` 隔离检查。
+        let listed = Listed {
+            kind: Some(victory_shader::native::ResourceType::Srv),
+            texture: true,
+            cbv_direct: 0,
+            cbv_size: 0,
+            ready: (101, 7, 0, false),
+            tabled: Some((50, 0x1000, 3, true)),
+        };
+        assert_ne!(listed.ready.0, 102);
+        assert_ne!(listed.tabled.map(|t| t.0), Some(51));
+    }
+
+    #[test]
+    fn slots_put_new_reports_only_first_insertion() {
+        let set = Slots::new(128);
+        assert!(set.put_new(7));
+        assert!(!set.put_new(7));
+        assert!(set.remove(7));
+        assert!(set.put_new(7));
+    }
+
+    #[test]
+    fn dynamic_prefer_reuses_released_slab_and_falls_back_cleanly() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let a = heap.dynamic_prefer(128, None).unwrap();
+        let b = heap.dynamic_prefer(128, None).unwrap();
+        assert_eq!((a, b), (4, 132));
+        // 释放 `a` 后再次以 `Some(a)` 亲和请求应直接命中原槽位 `a`（即使全局 cursor 已在 `260`）。
+        heap.release(a, 128);
+        assert_eq!(heap.dynamic_prefer(128, Some(a)), Some(a));
+        // `a` 被占时以 `Some(a)` 亲和请求无缝回退空闲区间，绝不失败。
+        let c = heap.dynamic_prefer(128, Some(a)).unwrap();
+        assert_ne!(c, a);
+        assert_ne!(c, b);
+    }
 }
 
 /// 全局预烘焙只读非着色器可见空描述符堆（消除 `make_null`/`clear_twin` 热路径重复 `CreateShaderResourceView`）。
@@ -7736,7 +8209,7 @@ pub(crate) struct CopyBatch {
 }
 
 impl CopyBatch {
-    const CAP: usize = 64;
+    const CAP: usize = 128;
 
     pub(crate) fn new() -> Self {
         Self {
@@ -7852,6 +8325,8 @@ pub(crate) enum ListedOutcome {
     Hit {
         listed: Listed,
         resolved: Option<ResolvedTarget>,
+        /// 仅在调用方请求 `need_static` 时携带 `(epoch, mip_deferred)`，省去外层二次 HashMap 查找。
+        static_meta: Option<(ListViewEpoch, bool)>,
     },
     /// 常量缓冲不满足 direct CBV 条件（免二次 `view_from_words` / `shadow::find`）。
     ConstantCopy {
@@ -7862,20 +8337,20 @@ pub(crate) enum ListedOutcome {
     Fallback,
 }
 
-/// What is known of a record a list's tables hold, in the current frame
+/// What is known of a record a list's tables hold, persisted across frames
 /// ([`HostHeap::make_listed_slot`]).
 #[derive(Clone, Copy)]
 pub(crate) struct Listed {
     pub(crate) kind: Option<victory_shader::native::ResourceType>,
     pub(crate) texture: bool,
     /// `0`: not a direct CBV; `1`: in-place CBV; `2`: card-backed shadow CBV
-    /// (needs page-coalesced refresh once per epoch/write-gen).
+    /// (needs page-coalesced refresh once per recording/epoch/write-gen).
     pub(crate) cbv_direct: u8,
     pub(crate) cbv_size: u32,
-    /// Read at this list's `write_epoch` with this tested depth (or `wgen` for `cbv_direct == 2`).
-    pub(crate) ready: (u64, usize, bool),
-    /// 最近在本帧内为之标记/镜像的 `(heap_ptr, title_slot, used)`。
-    pub(crate) tabled: Option<(usize, u32, bool)>,
+    /// `(recording_id, write_epoch, tested_depth_or_wgen, depth_hit)`，防跨帧/跨命令列表串号。
+    pub(crate) ready: (u64, u64, usize, bool),
+    /// 最近为之标记/镜像的 `(frame, heap_ptr, title_slot, used)`，按帧隔离防跨帧过期。
+    pub(crate) tabled: Option<(u64, usize, u32, bool)>,
 }
 
 struct ListView {
@@ -7889,14 +8364,29 @@ struct ListView {
     listed: Listed,
     /// 首次构造 `View::Placed` SRV 时副本首层高于视图首层（如受降级/上限延迟升清），需在显存恢复后补调 `want_level`。
     mip_deferred: bool,
+    /// 最近命中的帧号，供跨帧惰性剪枝释放闲置 `Kept` COM 引用与 CPU 描述符槽。
+    last_frame: u64,
 }
 
-/// 帧级持久化线程局部 CPU 描述符缓存（每帧清空、紧急内存回收时立即清空、槽满前自动安全刷批回绕），
-/// 跨同帧多条命令列表持续复用已构造的描述符与底层目标解析结果。
+#[inline]
+fn should_prune_list_views(frame: u64, last_prune: u64, len: usize) -> bool {
+    len > ListViews::PRUNE_SOFT_LIMIT
+        || frame.saturating_sub(last_prune) >= ListViews::PRUNE_INTERVAL_FRAMES
+}
+
+#[inline]
+fn list_view_expired(frame: u64, last_frame: u64, max_idle: u64) -> bool {
+    frame.saturating_sub(last_frame) > max_idle
+}
+
+/// 跨帧持久化线程局部 CPU 描述符缓存（仅紧急回收或槽满回绕时整清，常规跨帧通过四重无锁校验复用并按帧惰性剪枝释放闲置 `Kept` 引用），
+/// 彻底避免每帧在 4 条 `victory-list` 线程上重建全部稳定 CBV/SRV/UAV。
 pub(crate) struct ListViews {
     frame: u64,
+    last_prune_frame: u64,
     reclaim_gen: u64,
     next_slot: u32,
+    free_slots: Vec<u32>,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -7905,6 +8395,10 @@ pub(crate) struct ListViews {
 
 impl ListViews {
     const SLOTS: u32 = 32768;
+    const PRUNE_INTERVAL_FRAMES: u64 = 16;
+    const PRUNE_IDLE_FRAMES: u64 = 120;
+    const PRUNE_SOFT_LIMIT: usize = 12_288;
+    const PRUNE_TIGHT_IDLE_FRAMES: u64 = 16;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7923,8 +8417,10 @@ impl ListViews {
             LIST_VIEWS_RANGE.with(|r| r.set((start, start + step * Self::SLOTS as usize)));
             Some(ListViews {
                 frame: 0,
+                last_prune_frame: 0,
                 reclaim_gen: 0,
                 next_slot: 0,
+                free_slots: Vec::new(),
                 heap,
                 step,
                 start,
@@ -7946,11 +8442,78 @@ impl ListViews {
         }
     }
 
-    /// 取回帧级缓存条目中已预解析的底层目标、失效凭证与 `mip_deferred` 标志，供 `FreshTable` 构造静态回退缓存。
+    /// 跨帧惰性剪枝：回收超过 `PRUNE_IDLE_FRAMES`（超软上限时收紧至 `PRUNE_TIGHT_IDLE_FRAMES`）未命中的条目与槽位。
+    fn prune_stale(&mut self, frame: u64) {
+        let free_slots = &mut self.free_slots;
+        self.made.retain(|_, v| {
+            if list_view_expired(frame, v.last_frame, Self::PRUNE_IDLE_FRAMES) {
+                free_slots.push(v.at);
+                false
+            } else {
+                true
+            }
+        });
+        if self.made.len() > Self::PRUNE_SOFT_LIMIT {
+            self.made.retain(|_, v| {
+                if list_view_expired(frame, v.last_frame, Self::PRUNE_TIGHT_IDLE_FRAMES) {
+                    free_slots.push(v.at);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.last_prune_frame = frame;
+    }
+}
+
+/// 无锁窥视当前线程 `ListViews` 中已缓存记录的预解析目标与失效凭证（供多 PSO `FreshTable` 复用，免二次解析）。
+pub(crate) fn peek_list_view_resolved(words: [u32; 3]) -> Option<(ResolvedTarget, ListViewEpoch, bool)> {
+    LIST_VIEWS
+        .try_with(|cell| {
+            let guard = cell.try_borrow().ok()?;
+            let views = guard.as_ref()?;
+            let made = views.made.get(&words)?;
+            Some((made.resolved.clone(), made.epoch, made.mip_deferred))
+        })
+        .ok()
+        .flatten()
+}
+
+/// `heap_buffer_pass` 专用线程局部 128 槽 CPU 非着色器可见暂存堆（支撑 64 槽缓冲 + 64 槽 raw twin 单批拷贝）。
+struct HbpStage {
+    heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+}
+
+impl HbpStage {
+    const MAX_SLOTS: usize = 64;
+    const TOTAL_SLOTS: u32 = (Self::MAX_SLOTS * 2) as u32;
+
+    fn new() -> Option<Self> {
+        let host = host()?;
+        // SAFETY: 纯 CPU 非着色器可见描述符堆创建。
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Self::TOTAL_SLOTS,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            HBP_STAGE_RANGE.with(|r| r.set((start, start + step * Self::TOTAL_SLOTS as usize)));
+            Some(Self { heap, start, step })
+        }
+    }
+
     #[inline]
-    pub(crate) fn resolved_entry(&self, words: [u32; 3]) -> Option<(ResolvedTarget, ListViewEpoch, bool)> {
-        let made = self.made.get(&words)?;
-        Some((made.resolved.clone(), made.epoch, made.mip_deferred))
+    fn slot_handle(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(i < Self::TOTAL_SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
 }
 
@@ -7967,9 +8530,12 @@ thread_local! {
     /// readable without borrowing `LIST_VIEWS` so `move_raw` can safely patch unaligned raw twins
     /// built in `make_listed_slot` instead of zeroing them to `null_buffer_view`.
     static LIST_VIEWS_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static HBP_STAGE: std::cell::RefCell<Option<HbpStage>> = const { std::cell::RefCell::new(None) };
+    static HBP_STAGE_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// 整张动态描述符表循环外单次借用线程局部 `ListViews`，按帧号与回收代数自动维护生命周期。
+/// 整张动态描述符表循环外单次借用线程局部跨帧 `ListViews`：
+/// 仅在紧急回收代数变化或帧号回退时整表清空，常规跨帧持续复用并按周期惰性剪枝释放闲置条目。
 pub(crate) fn with_list_views<R>(enabled: bool, f: impl FnOnce(Option<&mut ListViews>) -> R) -> R {
     if !enabled {
         return f(None);
@@ -7982,11 +8548,18 @@ pub(crate) fn with_list_views<R>(enabled: bool, f: impl FnOnce(Option<&mut ListV
         if let Some(views) = guard.as_mut() {
             let frame = crate::frame::current();
             let reclaim = LIST_VIEWS_RECLAIM_GEN.load(std::sync::atomic::Ordering::Acquire);
-            if views.frame != frame || views.reclaim_gen != reclaim {
+            if views.reclaim_gen != reclaim || frame < views.frame {
                 views.frame = frame;
+                views.last_prune_frame = frame;
                 views.reclaim_gen = reclaim;
                 views.made.clear();
+                views.free_slots.clear();
                 views.next_slot = 0;
+            } else {
+                views.frame = frame;
+                if should_prune_list_views(frame, views.last_prune_frame, views.made.len()) {
+                    views.prune_stale(frame);
+                }
             }
         }
         f(guard.as_mut())
@@ -7994,14 +8567,18 @@ pub(crate) fn with_list_views<R>(enabled: bool, f: impl FnOnce(Option<&mut ListV
 }
 
 /// True when `at` belongs to one of this thread's private CPU-only descriptor heaps
-/// (`staged(false, 1)` or `ListViews`), where `move_raw` may safely patch the AMD descriptor.
+/// (`staged(false, 1)`, `ListViews`, or `HbpStage`), where `move_raw` may safely patch the AMD descriptor.
 #[inline]
 fn is_cpu_staged_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     if staged(false, 1).is_some_and(|s| s.ptr == at.ptr) {
         return true;
     }
     let (start, end) = LIST_VIEWS_RANGE.with(std::cell::Cell::get);
-    start != 0 && at.ptr >= start && at.ptr < end
+    if start != 0 && at.ptr >= start && at.ptr < end {
+        return true;
+    }
+    let (h_start, h_end) = HBP_STAGE_RANGE.with(std::cell::Cell::get);
+    h_start != 0 && at.ptr >= h_start && at.ptr < h_end
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:

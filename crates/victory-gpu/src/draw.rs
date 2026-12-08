@@ -326,10 +326,13 @@ pub(crate) fn note_write(at: u64, len: u64) {
     });
 }
 
-/// What the command recorded last declared it writes (`None`: unknown), and
-/// a fresh start for the next.
-fn take_writes() -> Option<Vec<(u64, u64)>> {
-    PENDING_WRITES.with_borrow_mut(|w| w.replace(Vec::new()))
+/// 清空本线程待消耗的缓冲写区间记录并复用已有 `Vec` 容量，消除每绘制一次堆分配/释放。
+#[inline]
+fn clear_writes() {
+    PENDING_WRITES.with_borrow_mut(|w| match w {
+        Some(v) => v.clear(),
+        None => *w = Some(Vec::new()),
+    });
 }
 
 /// A run of indirect records clamped in one pass ([`windows`]): the host
@@ -569,10 +572,8 @@ pub(crate) struct State {
     /// global `HostHeap::next` mutex on every table (~9.5k/frame -> ~500/frame).
     dynamic_slab: Option<(usize, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none) → dynamic slot, and the host copy the slot
-    /// shows: later draws of the list bring that one up to date, whatever
-    /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// address; 0 for none) → dynamic slot, host copy, and last `write_epoch` refreshed.
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootSrvSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
@@ -600,6 +601,9 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: u32,
     ) -> Option<u32> {
+        thread_local! {
+            static LAST_SLAB: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+        }
         if let Some((slab_heap, next, rem)) = &mut self.dynamic_slab
             && *slab_heap == heap_ptr
             && *rem >= n
@@ -609,9 +613,14 @@ impl State {
             *rem -= n;
             return Some(first);
         }
+        let pref = LAST_SLAB.with(|c| {
+            let (h, base) = c.get();
+            (h == heap_ptr && base != 0).then_some(base)
+        });
         if n <= Self::DYNAMIC_SLAB
-            && let Some(base) = host.dynamic(Self::DYNAMIC_SLAB)
+            && let Some(base) = host.dynamic_prefer(Self::DYNAMIC_SLAB, pref)
         {
+            LAST_SLAB.with(|c| c.set((heap_ptr, base)));
             self.dynamic.push((heap_ptr, base, Self::DYNAMIC_SLAB));
             self.dynamic_slab = Some((heap_ptr, base + n, Self::DYNAMIC_SLAB - n));
             return Some(base);
@@ -735,6 +744,12 @@ pub(crate) fn take_dropped() -> u64 {
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+
+struct RootSrvSlot {
+    index: u32,
+    shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    refreshed_epoch: u64,
+}
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -1872,6 +1887,73 @@ impl CleanTexturePassTracker {
     }
 }
 
+struct HeapTexGateState {
+    running: bool,
+    /// 同帧同堆已执行过实质非烘焙 `due` 扫描的 `(frame, host_id)`，防 `early_textures` 与 `heap_buffers` 同帧双扫。
+    non_bake_scanned: Option<(u64, usize)>,
+}
+
+/// 非阻塞并发门控与同帧非烘焙去重器：
+/// - 非烘焙态并发冲突或同帧同堆已扫描时立即返回 `None`（调用方仅执行轻量 `remade+flip`）；
+/// - 烘焙态（`baking == true`）100% 串行等待并忽略非烘焙去重，零画质妥协。
+struct HeapTexGate {
+    state: std::sync::Mutex<HeapTexGateState>,
+    done: std::sync::Condvar,
+}
+
+struct HeapTexGuard<'a> {
+    gate: &'a HeapTexGate,
+    mark_non_bake: Option<(u64, usize)>,
+}
+
+impl HeapTexGate {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(HeapTexGateState {
+                running: false,
+                non_bake_scanned: None,
+            }),
+            done: std::sync::Condvar::new(),
+        }
+    }
+
+    fn enter(&self, frame: u64, host_id: usize, baking: bool) -> Option<HeapTexGuard<'_>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if baking {
+            while st.running {
+                st = self.done.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.running = true;
+            return Some(HeapTexGuard { gate: self, mark_non_bake: None });
+        }
+        if st.running || st.non_bake_scanned == Some((frame, host_id)) {
+            return None;
+        }
+        st.running = true;
+        Some(HeapTexGuard { gate: self, mark_non_bake: None })
+    }
+}
+
+impl HeapTexGuard<'_> {
+    #[inline]
+    fn mark_non_bake_scanned(&mut self, frame: u64, host_id: usize) {
+        self.mark_non_bake = Some((frame, host_id));
+    }
+}
+
+impl Drop for HeapTexGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.running = false;
+        if let Some(k) = self.mark_non_bake {
+            st.non_bake_scanned = Some(k);
+        }
+        self.gate.done.notify_all();
+    }
+}
+
+static HEAP_TEX_GATE: HeapTexGate = HeapTexGate::new();
+
 /// 非烘焙态同步 `heap_textures` 默认单轮时间预算（毫秒），避免在 `VICTORY_THIN` 线程制造数百毫秒卡顿。
 const DEFAULT_TEXTURE_STAGE_MS: u64 = 24;
 /// 烘焙态（`baking == true`）默认单轮时间预算（毫秒），维持加载与建世阶段的高吞吐。
@@ -2193,43 +2275,22 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
     }
     let heap = Shared(heap);
-    // What a slot of the title's shows: its copy and range, and whether it is
-    // an unordered view.
-    let look = |index: u32| {
-        // A draw's table's: the draw brings what it reads up to date.
-        if host.copied_tabled(index, frame) {
-            crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED);
-            return None;
-        }
-        let handle = heap.handle(index)?;
-        let rkey = crate::descriptor::record_key(handle);
-        let view = {
-            let _p2_m = crate::phase2_prof::span(crate::phase2_prof::t::HBP_MIRROR);
-            host.mirror(index, handle, true)?
-        };
-        crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_MIRRORED);
-        // The copy the slot shows (`buffer_copy`), not the one the
-        // view's range alone would find.
-        let (shadow, address, len) = {
-            let _p2_bc = crate::phase2_prof::span(crate::phase2_prof::t::HBP_BUF_COPY);
-            crate::descriptor::host::buffer_copy(&view)?
-        };
-        crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_COPIED);
-        #[cfg(feature = "diagnostics")]
-        if host.shows(index, &shadow.buffer) == Some(false) {
-            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-        }
-        let written = picked_on && view_kind(&view) == Some(ResourceType::Uav);
-        Some(((shadow, address, address + len), rkey, written))
-    };
-    // 细粒度动态微批（64 槽）派发至 `victory-views`，压平高耗时 `mirror`/`buffer_copy` 长尾。
+    // 细粒度动态微批（64 槽）派发至 `victory-views`，每块内通过 `mirror_buffer_batch` 单批 `CopyDescriptors` 刷出并直返缓冲解析结果。
     const AT_A_TIME: usize = 64;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
     if !parts.is_empty() {
         let _p2_sl = crate::phase2_prof::span(crate::phase2_prof::t::HBP_SLOTS);
         crate::land::each_view(false, parts.len(), &|n| {
-            let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
+            let looked = host.mirror_buffer_batch(heap.0, parts[n], frame, picked_on);
+            #[cfg(feature = "diagnostics")]
+            for &(index, ref shows) in &looked {
+                if let Some(((shadow, _, _), _, _)) = shows
+                    && host.shows(index, &shadow.buffer) == Some(false)
+                {
+                    HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             // (After each piece while the device lives: a cheap query.)
             if alive
                 && let Some(why) = crate::descriptor::host::device_removed()
@@ -3057,7 +3118,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _p2_bind = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_BIND_TOTAL);
-        take_writes();
+        clear_writes();
         if !compute && self.incompatible_depth_target && p.requires_depth_target {
             return false;
         }
@@ -3306,11 +3367,7 @@ impl State {
                         continue;
                     };
                     // The shader adds the bytes a raw view begins early by.
-                    let biased = srv
-                        && t.host.user_data.iter().any(|u| {
-                            u.slot == slot
-                                && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
-                        });
+                    let biased = srv && stage.is_biased_srv(slot);
                     if tabled {
                         if !self.root_srv_table(list, Some(address), param, compute, biased) {
                             return false;
@@ -3531,15 +3588,22 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
-        let (index, shadow) = match self.root_srv_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+        let index = match self.root_srv_slots.get_mut(&key) {
+            Some(entry) => {
+                if let (Some(a), Some(s)) = (address, &entry.shadow) {
+                    let ep = list.write_epoch();
+                    if entry.refreshed_epoch != ep {
+                        s.refresh(list, a, s.left(a));
+                        entry.refreshed_epoch = ep;
+                    }
+                }
+                entry.index
+            }
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
                 let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
                     return false;
                 };
-                self.root_srv_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
                     Some((a, s)) => {
                         let offset = s.offset(*a);
@@ -3559,18 +3623,25 @@ impl State {
                             );
                             host.null_raw_at(index);
                         }
+                        // As for root descriptors (`root_view`): all that is left of the
+                        // buffer is brought up to date. The first 1 MiB only left what lay
+                        // past it stale (most mesh vertex streams reach further).
+                        s.refresh(list, *a, s.left(*a));
                     }
                     None => host.null_raw_at(index),
                 }
-                (index, shadow)
+                let ep = list.write_epoch();
+                self.root_srv_slots.insert(
+                    key,
+                    RootSrvSlot {
+                        index,
+                        shadow: shadow.map(|(_, s)| s),
+                        refreshed_epoch: ep,
+                    },
+                );
+                index
             }
         };
-        // As for root descriptors (`root_view`): all that is left of the
-        // buffer is brought up to date. The first 1 MiB only left what lay
-        // past it stale (most mesh vertex streams reach further).
-        if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
-        }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         if !self.root_val_hit(compute, param, 4, handle.ptr) {
@@ -3852,6 +3923,13 @@ impl State {
         }
         let host_id = std::ptr::from_ref(host) as usize;
         let baking = crate::texture::BAKING.get();
+        // 非阻塞并发门控 + 同帧非烘焙去重：阻止 `early_textures` 与 `heap_buffers` 并发/双跑重扫同一批 `due` 槽；
+        // 烘焙态（`baking == true`）串行等待并完整放行，零画质妥协。
+        let Some(mut tex_gate) = HEAP_TEX_GATE.enter(frame, host_id, baking) else {
+            host.texture_views_remade();
+            host.texture_slots_flip();
+            return;
+        };
         // 同帧同堆若已完整排空且无新写入或重映射/改写通知，跳过重复全表扫查，仅执行就绪翻转。
         if !baking {
             let (writes, noted) = host.texture_news();
@@ -3935,6 +4013,9 @@ impl State {
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
+        if !baking && on_time > 0 {
+            tex_gate.mark_non_bake_scanned(frame, host_id);
+        }
         if baking {
             let known: std::collections::HashSet<u32> = due.iter().map(|d| d.index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -5395,7 +5476,8 @@ impl State {
             }
             // 按内容 128 位指纹 `(heap_ptr, n, h0, h1)` 去重（同列表不同环形表址若内容一致可复用同一批动态槽）。
             let heap_ptr = std::ptr::from_ref(heap) as usize;
-            let mut cached_words = [[0u32; 3]; 64];
+            let mut cached_words = [std::mem::MaybeUninit::<[u32; 3]>::uninit(); 64];
+            let cached_len = (n as usize).min(64);
             let key = {
                 let _p2_thash = crate::phase2_prof::span(crate::phase2_prof::t::TBL_HASH);
                 let mut h = RecordHash::default();
@@ -5404,11 +5486,20 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
                     if (k as usize) < 64 {
-                        cached_words[k as usize] = w;
+                        cached_words[k as usize].write(w);
                     }
                     h.add(w);
                 }
                 (heap_ptr, n, h.0, h.1)
+            };
+            let read_cached = |k: u32, byte_off: u64| -> [u32; 3] {
+                if (k as usize) < cached_len && byte_off == u64::from(k) * 32 {
+                    // SAFETY: 上方哈希循环已完整初始化 `0..cached_len` 的每个槽位。
+                    unsafe { cached_words[k as usize].assume_init() }
+                } else {
+                    // SAFETY: a descriptor slot in title memory.
+                    unsafe { ((table + byte_off) as *const [u32; 3]).read_unaligned() }
+                }
             };
             let plan_ptr = std::ptr::from_ref(plan) as usize;
             let plan_slot = (plan_ptr, slot);
@@ -5479,12 +5570,7 @@ impl State {
                             if group.entry(k).is_some() {
                                 continue;
                             }
-                            let w = if (k as usize) < 64 {
-                                cached_words[k as usize]
-                            } else {
-                                // SAFETY: a descriptor slot in title memory.
-                                unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
-                            };
+                            let w = read_cached(k, u64::from(k) * 32);
                             if w[0] == crate::descriptor::VIEW_TAG
                                 && let Some(hit) = self.srv_readable_hit(w, depth_before.0, list.write_epoch())
                             {
@@ -5516,11 +5602,7 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
                 let mut collected_uavs: Vec<UavAction> = Vec::new();
                 let mut uavs_ok = true;
-                let mut cached_static = if known.static_plan == plan_slot {
-                    known.static_entries.take()
-                } else {
-                    None
-                };
+                let mut cached_static = known.take_static_plan(plan_slot);
                 let mut static_cache_valid = cached_static.is_some();
                 let mut built_static: Vec<CachedStaticEntry> = Vec::new();
                 let mut built_static_ok = cached_static.is_none();
@@ -5578,18 +5660,24 @@ impl State {
                 } else {
                     for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                         let k = u.table_offset_dwords / 8;
-                        let w = if (k as usize) < 64 && u.table_offset_dwords.is_multiple_of(8) {
-                            cached_words[k as usize]
-                        } else {
-                            // SAFETY: a descriptor slot in title memory.
-                            unsafe { ((table + u64::from(u.table_offset_dwords) * 4) as *const [u32; 3]).read_unaligned() }
-                        };
+                        let w = read_cached(k, u64::from(u.table_offset_dwords) * 4);
                         if u.kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                             if let Some(hit) = self.srv_readable_hit(w, depth_before.0, list.write_epoch()) {
                                 if hit {
                                     TESTED_DEPTH.set((depth_before.0, true));
                                 }
-                                built_static_ok = false;
+                                // 命中 `SrvReadableCache` 时直接从线程局部 `ListViews` 复用预解析目标构建多 PSO 静态缓存，
+                                // 不再误置 `built_static_ok = false` 导致跨 PSO 反复失效。
+                                if built_static_ok {
+                                    if let Some((tgt, ep, mip_def)) =
+                                        crate::descriptor::host::peek_list_view_resolved(w)
+                                        && let Some(ce) = cached_entry_from_listed(u.kind, w, tgt, ep, mip_def)
+                                    {
+                                        built_static.push(ce);
+                                    } else {
+                                        built_static_ok = false;
+                                    }
+                                }
                                 continue;
                             }
                             if let Some(view) = crate::descriptor::view_words(w) {
@@ -5638,12 +5726,7 @@ impl State {
                     if group.entry(k).is_some() {
                         continue;
                     }
-                    let w = if (k as usize) < 64 {
-                        cached_words[k as usize]
-                    } else {
-                        // SAFETY: a descriptor slot in title memory.
-                        unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
-                    };
+                    let w = read_cached(k, u64::from(k) * 32);
                     if w[0] == crate::descriptor::VIEW_TAG
                         && let Some(hit) = self.srv_readable_hit(w, depth_before.0, list.write_epoch())
                     {
@@ -5683,13 +5766,11 @@ impl State {
                         known.uavs = Some(collected_uavs);
                     }
                     if static_cache_valid && let Some(cached) = cached_static {
-                        known.static_plan = plan_slot;
-                        known.static_entries = Some(cached);
+                        known.put_static_plan(plan_slot, cached);
                     } else if built_static_ok
                         && built_static.len() == entries.iter().filter(|u| u.kind != ResourceType::Cbv).count()
                     {
-                        known.static_plan = plan_slot;
-                        known.static_entries = Some(built_static);
+                        known.put_static_plan(plan_slot, built_static);
                     }
                 }
                 made.push((slot, first * 32));
@@ -5714,8 +5795,7 @@ impl State {
                         srv_ready: Vec::new(),
                         uav_plan: (0, 0),
                         uavs: None,
-                        static_plan: (0, 0),
-                        static_entries: None,
+                        static_plans: Vec::new(),
                     },
                 );
                 first
@@ -5723,23 +5803,24 @@ impl State {
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            let cur_frame = crate::frame::current();
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
                 let _p2_dyn = crate::phase2_prof::span(crate::phase2_prof::t::TBL_DYN);
-                let frame = crate::frame::current();
                 if n <= 64 {
-                    host.slots_tabled(title, n, frame);
+                    host.slots_tabled(title, n, cur_frame);
                 } else {
                     for k in (0..n).filter(|&k| group.entry(k).is_some()) {
-                        host.slots_tabled(title + k, 1, frame);
+                        host.slots_tabled(title + k, 1, cur_frame);
                     }
                 }
             }
             let list_views = crate::descriptor::host::list_views();
             let mut copy_batch = crate::descriptor::host::CopyBatch::new();
             let port_cbv_on = crate::port_cbv::on();
+            let recording_id = list.recording_id();
             let depth_before = TESTED_DEPTH.get();
             TESTED_DEPTH.set((depth_before.0, false));
             let mut static_depth_hit = false;
@@ -5748,55 +5829,279 @@ impl State {
             let mut collected_static: Vec<CachedStaticEntry> = Vec::new();
             let mut static_ok = group.entries_in_slot_order;
             let mut collected_tex_slots: Vec<u32> = Vec::new();
-            // 整表循环外仅借用一次线程局部 `LIST_VIEWS`，消除逐槽 `RefCell::borrow_mut` 与二次哈希查找。
-            crate::descriptor::host::with_list_views(list_views, |mut views| {
-                // The whole range: a shader may index past the entries its
-                // used-resource list names (descriptor arrays).
-                for k in 0..n {
-                    let index = first + k;
-                    let words = if (k as usize) < 64 {
-                        cached_words[k as usize]
-                    } else {
-                        // SAFETY: a descriptor slot in title memory.
-                        unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
-                    };
-                    // Fast path when `PORT_CBV=0`: inline constant views never live
-                    // in `ListViews`, so skip the TLS HashMap miss + double `view_at`.
-                    if !port_cbv_on
-                        && let Some((address, size)) = crate::descriptor::inline_constant(words)
-                    {
+            let run_fallback = |this: &mut Self,
+                                    k: u32,
+                                    index: u32,
+                                    words: [u32; 3],
+                                    used_kind: Option<ResourceType>,
+                                    is_selected: bool,
+                                    static_depth_hit: &mut bool,
+                                    collected_uavs: &mut Vec<UavAction>,
+                                    uavs_ok: &mut bool,
+                                    collected_static: &mut Vec<CachedStaticEntry>,
+                                    static_ok: &mut bool,
+                                    collected_tex_slots: &mut Vec<u32>| {
+                match crate::descriptor::view_from_words(words) {
+                    Some(View::Constant(address, size)) => {
                         crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
-                        self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
-                        continue;
-                    }
-                    let used = group.entry(k);
-                    let is_selected = used.is_none() && selected.binary_search(&k).is_ok();
-                    if words[0] == crate::descriptor::VIEW_TAG
-                        && let Some(v) = views.as_deref_mut()
-                    {
-                        let outcome = {
-                            let _p2_li = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_LISTED);
-                            host.make_listed_slot(
-                                v,
-                                words,
-                                index,
-                                list.write_epoch(),
-                                depth_before.0,
-                                GPU_WRITE_GEN.get() as usize,
-                                used.map(|u| u.kind),
-                                is_selected,
-                                &mut copy_batch,
-                            )
-                        };
-                        match outcome {
-                            crate::descriptor::host::ListedOutcome::Hit { mut listed, resolved } => {
-                                if listed.cbv_direct != 0 {
-                                    if listed.cbv_direct == 1 {
-                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
-                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
-                                        crate::port_cbv::in_place(listed.cbv_size);
+                        if !crate::port_cbv::on() {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
+                        } else if !crate::port_cbv::in_place_on() {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PLACE_OFF);
+                        }
+                        if crate::port_cbv::in_place_on() {
+                            let smode = crate::port_cbv::shadow_mode();
+                            let matched = match crate::shadow::find(address, u64::from(size)) {
+                                None => {
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_FIND_NONE);
+                                    None
+                                }
+                                Some(s) => {
+                                    let ok = if s.in_place() {
+                                        true
+                                    } else if smode == 0 {
+                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_INPLACE_SM0);
+                                        false
+                                    } else if !s.carded() {
+                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_CARDED);
+                                        false
+                                    } else if smode == 1 {
+                                        true
+                                    } else if s.is_gpu_written_in(address, u64::from(size)) {
+                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_GPU_WRITTEN);
+                                        false
                                     } else {
+                                        true
+                                    };
+                                    ok.then_some(s)
+                                }
+                            };
+                            match matched {
+                                Some(shadow) => {
+                                    let gpu = shadow.gpu(address);
+                                    let offset = shadow.offset(address);
+                                    let width = shadow.width();
+                                    if host.constant_raw_at_known(index, &shadow.buffer, gpu, offset, width, size) {
+                                        if shadow.in_place() {
+                                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
+                                            crate::port_cbv::in_place(size);
+                                        } else {
+                                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
+                                            crate::phase2_prof::inc_by(
+                                                crate::phase2_prof::c::CBV_OK_SHADOW_BYTES,
+                                                u64::from(size),
+                                            );
+                                            this.refresh_cbv_pages(list, &shadow, address, size);
+                                            crate::port_cbv::shadow_direct(size);
+                                        }
+                                        return;
+                                    }
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
+                                    crate::port_cbv::copied(false);
+                                }
+                                None => crate::port_cbv::copied(true),
+                            }
+                        }
+                        this.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
+                    }
+                    Some(view) => {
+                        {
+                            let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
+                            host.make_at(index, &view);
+                        }
+                        let kind = used_kind.or_else(|| is_selected.then_some(()).and_then(|_| view_kind(&view)));
+                        if let Some(kind) = kind {
+                            let prev = TESTED_DEPTH.get().1;
+                            TESTED_DEPTH.set((depth_before.0, false));
+                            let (act, cached_entry) = readable_and_cache(list, kind, words, &view);
+                            let hit = TESTED_DEPTH.get().1;
+                            TESTED_DEPTH.set((depth_before.0, prev || hit));
+                            if hit && used_kind.is_some() {
+                                *static_depth_hit = true;
+                            }
+                            if used_kind.is_some() && kind == ResourceType::Uav {
+                                if let Some(a) = act {
+                                    collected_uavs.push(a);
+                                } else {
+                                    *uavs_ok = false;
+                                }
+                            }
+                            if *static_ok && used_kind.is_some_and(|uk| uk != ResourceType::Cbv) {
+                                if let Some(ce) = cached_entry {
+                                    collected_static.push(ce);
+                                } else {
+                                    *static_ok = false;
+                                }
+                            }
+                        } else if used_kind.is_some_and(|uk| uk != ResourceType::Cbv) {
+                            *static_ok = false;
+                        }
+                        let is_tex = crate::descriptor::host::is_texture_view(&view);
+                        if is_tex {
+                            collected_tex_slots.push(k);
+                        }
+                        if let Some(title) = title_first
+                            && is_tex
+                        {
+                            host.texture_slot_tabled(title + k, kind.is_some());
+                            if kind.is_some() {
+                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            }
+                        }
+                    }
+                    None => {
+                        {
+                            let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
+                            host.make_null(index);
+                        }
+                        if let Some(uk) = used_kind {
+                            once!(slot, "a table entry without a view");
+                            if uk == ResourceType::Uav {
+                                *uavs_ok = false;
+                            }
+                            if uk != ResourceType::Cbv {
+                                *static_ok = false;
+                            }
+                        }
+                    }
+                }
+            };
+            // 整表循环外单次借用跨帧 `LIST_VIEWS`，分两遍执行：
+            // Pass 1 用单次表级 `DRAW_LISTED` span 集中完成全部槽位描述符拷贝入批（砍掉逐槽 `Instant::now()`），
+            // Pass 2 按精确槽序 `0..n` 仅处理需后置准备的槽位，零额外 `ListViews` 查找与二次 `ResolvedTarget::clone`。
+            crate::descriptor::host::with_list_views(list_views, |views| {
+                if let Some(v) = views {
+                    let can_fast_epoch = !group.has_uav && selected.is_empty();
+                    let pass1_epoch = if can_fast_epoch { list.write_epoch() } else { 0 };
+                    let wgen = GPU_WRITE_GEN.get() as usize;
+                    LISTED_POST.with_borrow_mut(|post| {
+                        post.clear();
+                        {
+                            let _p2_li = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_LISTED);
+                            for k in 0..n {
+                                let index = first + k;
+                                let words = read_cached(k, u64::from(k) * 32);
+                                if !port_cbv_on
+                                    && let Some((address, size)) = crate::descriptor::inline_constant(words)
+                                {
+                                    post.push(SlotPost::InlineConstant { index, address, size });
+                                    continue;
+                                }
+                                let used_kind = group.entry(k).map(|u| u.kind);
+                                let is_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
+                                let need_static = static_ok && used_kind.is_some_and(|uk| uk != ResourceType::Cbv);
+                                if words[0] == crate::descriptor::VIEW_TAG {
+                                    match host.make_listed_slot(
+                                        v,
+                                        words,
+                                        index,
+                                        recording_id,
+                                        pass1_epoch,
+                                        depth_before.0,
+                                        wgen,
+                                        used_kind,
+                                        is_selected,
+                                        need_static,
+                                        &mut copy_batch,
+                                    ) {
+                                        crate::descriptor::host::ListedOutcome::Hit {
+                                            listed,
+                                            resolved,
+                                            static_meta,
+                                        } => {
+                                            if listed.cbv_direct == 1 {
+                                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
+                                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
+                                                crate::port_cbv::in_place(listed.cbv_size);
+                                                continue;
+                                            }
+                                            if listed.texture {
+                                                collected_tex_slots.push(k);
+                                            }
+                                            if listed.cbv_direct == 0
+                                                && can_fast_epoch
+                                                && !need_static
+                                                && listed.kind != Some(victory_shader::native::ResourceType::Cbv)
+                                            {
+                                                let eff_kind = used_kind
+                                                    .or_else(|| is_selected.then_some(()).and(listed.kind));
+                                                let srv_ready_hit = eff_kind == Some(ResourceType::Srv)
+                                                    && listed.ready.0 == recording_id
+                                                    && listed.ready.1 == pass1_epoch
+                                                    && listed.ready.2 == depth_before.0;
+                                                let tabled_ok = !listed.texture
+                                                    || title_first.is_none_or(|tf| {
+                                                        listed.tabled
+                                                            == Some((cur_frame, heap_ptr, tf + k, eff_kind.is_some()))
+                                                            && (eff_kind.is_none()
+                                                                || host.is_quick_made(tf + k, words))
+                                                    });
+                                                if tabled_ok && (eff_kind.is_none() || srv_ready_hit) {
+                                                    if srv_ready_hit && listed.ready.3 {
+                                                        TESTED_DEPTH.set((depth_before.0, true));
+                                                        if used_kind.is_some() {
+                                                            static_depth_hit = true;
+                                                        }
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                            post.push(SlotPost::ListedHit {
+                                                k,
+                                                words,
+                                                listed,
+                                                resolved,
+                                                static_meta,
+                                                used_kind,
+                                                is_selected,
+                                            });
+                                        }
+                                        crate::descriptor::host::ListedOutcome::ConstantCopy {
+                                            address,
+                                            size,
+                                            shadow_absent,
+                                        } => {
+                                            post.push(SlotPost::ConstantCopy {
+                                                index,
+                                                address,
+                                                size,
+                                                shadow_absent,
+                                            });
+                                        }
+                                        crate::descriptor::host::ListedOutcome::Fallback => {
+                                            post.push(SlotPost::Fallback {
+                                                k,
+                                                index,
+                                                words,
+                                                used_kind,
+                                                is_selected,
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    post.push(SlotPost::Fallback {
+                                        k,
+                                        index,
+                                        words,
+                                        used_kind,
+                                        is_selected,
+                                    });
+                                }
+                            }
+                        }
+
+                        for item in post.drain(..) {
+                            match item {
+                                SlotPost::ListedHit {
+                                    k,
+                                    words,
+                                    mut listed,
+                                    resolved,
+                                    static_meta,
+                                    used_kind,
+                                    is_selected,
+                                } => {
+                                    if listed.cbv_direct == 2 {
                                         crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_SHADOW_DIRECT);
                                         crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
                                         crate::phase2_prof::inc_by(
@@ -5804,8 +6109,11 @@ impl State {
                                             u64::from(listed.cbv_size),
                                         );
                                         let epoch = list.write_epoch();
-                                        let wgen = GPU_WRITE_GEN.get() as usize;
-                                        if listed.ready.0 != epoch || listed.ready.1 != wgen {
+                                        let wgen_now = GPU_WRITE_GEN.get() as usize;
+                                        if listed.ready.0 != recording_id
+                                            || listed.ready.1 != epoch
+                                            || listed.ready.2 != wgen_now
+                                        {
                                             if let Some(crate::descriptor::host::ResolvedTarget::Buffer {
                                                 shadow,
                                                 address,
@@ -5815,246 +6123,162 @@ impl State {
                                             {
                                                 self.refresh_cbv_pages(list, &sh, address, len as u32);
                                             }
-                                            listed.ready = (epoch, wgen, false);
+                                            listed.ready = (recording_id, epoch, wgen_now, false);
                                             v.update_listed(words, listed);
                                         }
                                         crate::port_cbv::shadow_direct(listed.cbv_size);
+                                        continue;
                                     }
-                                    continue;
-                                }
-                                if listed.kind == Some(victory_shader::native::ResourceType::Cbv) {
-                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_LISTED_COPY);
-                                }
-                                let kind = used
-                                    .map(|u| u.kind)
-                                    .or_else(|| is_selected.then_some(()).and(listed.kind));
-                                let was = (listed.ready, listed.tabled);
-                                if let Some(kind) = kind {
-                                    if kind == ResourceType::Srv {
-                                        let cur_ep = list.write_epoch();
-                                        if listed.ready.0 == cur_ep && listed.ready.1 == depth_before.0 {
-                                            if listed.ready.2 {
-                                                TESTED_DEPTH.set((depth_before.0, true));
-                                                if used.is_some() {
+                                    if listed.kind == Some(victory_shader::native::ResourceType::Cbv) {
+                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_LISTED_COPY);
+                                    }
+                                    let kind = used_kind
+                                        .or_else(|| is_selected.then_some(()).and(listed.kind));
+                                    let was = (listed.ready, listed.tabled);
+                                    if let Some(kind) = kind {
+                                        if kind == ResourceType::Srv {
+                                            let cur_ep = list.write_epoch();
+                                            if listed.ready.0 == recording_id
+                                                && listed.ready.1 == cur_ep
+                                                && listed.ready.2 == depth_before.0
+                                            {
+                                                if listed.ready.3 {
+                                                    TESTED_DEPTH.set((depth_before.0, true));
+                                                    if used_kind.is_some() {
+                                                        static_depth_hit = true;
+                                                    }
+                                                }
+                                            } else if let Some(hit) =
+                                                self.srv_readable_hit(words, depth_before.0, cur_ep)
+                                            {
+                                                if hit {
+                                                    TESTED_DEPTH.set((depth_before.0, true));
+                                                    if used_kind.is_some() {
+                                                        static_depth_hit = true;
+                                                    }
+                                                }
+                                                listed.ready = (recording_id, cur_ep, depth_before.0, hit);
+                                            } else if let Some(target) = resolved.as_ref() {
+                                                let prev = TESTED_DEPTH.get().1;
+                                                TESTED_DEPTH.set((depth_before.0, false));
+                                                let _ = readable_resolved(list, kind, target);
+                                                let hit = TESTED_DEPTH.get().1;
+                                                TESTED_DEPTH.set((depth_before.0, prev || hit));
+                                                if hit && used_kind.is_some() {
                                                     static_depth_hit = true;
                                                 }
+                                                let ep = list.write_epoch();
+                                                listed.ready = (recording_id, ep, depth_before.0, hit);
+                                                self.note_srv_readable(words, depth_before.0, ep, hit);
                                             }
-                                        } else if let Some(hit) =
-                                            self.srv_readable_hit(words, depth_before.0, cur_ep)
-                                        {
-                                            if hit {
-                                                TESTED_DEPTH.set((depth_before.0, true));
-                                                if used.is_some() {
-                                                    static_depth_hit = true;
+                                        } else if let Some(target) = resolved.as_ref() {
+                                            if let Some(act) = readable_resolved(list, kind, target) {
+                                                if used_kind.is_some() && kind == ResourceType::Uav {
+                                                    collected_uavs.push(act);
                                                 }
+                                            } else if used_kind.is_some() && kind == ResourceType::Uav {
+                                                uavs_ok = false;
                                             }
-                                            listed.ready = (cur_ep, depth_before.0, hit);
-                                        } else if let Some(target) = resolved {
-                                            let prev = TESTED_DEPTH.get().1;
-                                            TESTED_DEPTH.set((depth_before.0, false));
-                                            let _ = readable_resolved(list, kind, &target);
-                                            let hit = TESTED_DEPTH.get().1;
-                                            TESTED_DEPTH.set((depth_before.0, prev || hit));
-                                            if hit && used.is_some() {
-                                                static_depth_hit = true;
-                                            }
-                                            let ep = list.write_epoch();
-                                            listed.ready = (ep, depth_before.0, hit);
-                                            self.note_srv_readable(words, depth_before.0, ep, hit);
-                                        }
-                                    } else if let Some(target) = resolved {
-                                        if let Some(act) = readable_resolved(list, kind, &target) {
-                                            if used.is_some() && kind == ResourceType::Uav {
-                                                collected_uavs.push(act);
-                                            }
-                                        } else if used.is_some() && kind == ResourceType::Uav {
+                                        } else if used_kind.is_some() && kind == ResourceType::Uav {
                                             uavs_ok = false;
                                         }
-                                    } else if used.is_some() && kind == ResourceType::Uav {
-                                        uavs_ok = false;
                                     }
-                                }
-                                if static_ok
-                                    && let Some(u) = used
-                                    && u.kind != ResourceType::Cbv
-                                {
-                                    if let Some((tgt, ep, mip_def)) = v.resolved_entry(words)
-                                        && let Some(ce) = cached_entry_from_listed(u.kind, words, tgt, ep, mip_def)
+                                    if static_ok
+                                        && let Some(uk) = used_kind
+                                        && uk != ResourceType::Cbv
                                     {
-                                        collected_static.push(ce);
-                                    } else {
-                                        static_ok = false;
-                                    }
-                                }
-                                if listed.texture {
-                                    collected_tex_slots.push(k);
-                                }
-                                if let Some(title) = title_first
-                                    && listed.texture
-                                {
-                                    let tabled_key = (heap_ptr, title + k, kind.is_some());
-                                    let already_tabled = listed.tabled == Some(tabled_key)
-                                        && (kind.is_none() || host.is_quick_made(title + k, words));
-                                    if !already_tabled {
-                                        let _p2_ma = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MIR_AFTER);
-                                        listed.tabled = Some(tabled_key);
-                                        host.texture_slot_tabled(title + k, kind.is_some());
-                                        if kind.is_some() {
-                                            host.mirror_listed_after(
-                                                list,
-                                                title + k,
-                                                table + u64::from(k) * 32,
-                                                words,
-                                                v,
-                                            );
-                                        }
-                                    }
-                                }
-                                if was != (listed.ready, listed.tabled) {
-                                    v.update_listed(words, listed);
-                                }
-                                continue;
-                            }
-                            crate::descriptor::host::ListedOutcome::ConstantCopy {
-                                address,
-                                size,
-                                shadow_absent,
-                            } => {
-                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
-                                if crate::port_cbv::in_place_on() {
-                                    crate::port_cbv::copied(shadow_absent);
-                                }
-                                self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
-                                continue;
-                            }
-                            crate::descriptor::host::ListedOutcome::Fallback => {}
-                        }
-                    }
-                    match crate::descriptor::view_from_words(words) {
-                        Some(View::Constant(address, size)) => {
-                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
-                            if !crate::port_cbv::on() {
-                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
-                            } else if !crate::port_cbv::in_place_on() {
-                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PLACE_OFF);
-                            }
-                            if crate::port_cbv::in_place_on() {
-                                let smode = crate::port_cbv::shadow_mode();
-                                let matched = match crate::shadow::find(address, u64::from(size)) {
-                                    None => {
-                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_FIND_NONE);
-                                        None
-                                    }
-                                    Some(s) => {
-                                        let ok = if s.in_place() {
-                                            true
-                                        } else if smode == 0 {
-                                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_INPLACE_SM0);
-                                            false
-                                        } else if !s.carded() {
-                                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_CARDED);
-                                            false
-                                        } else if smode == 1 {
-                                            true
-                                        } else if s.is_gpu_written_in(address, u64::from(size)) {
-                                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_GPU_WRITTEN);
-                                            false
+                                        if let (Some(tgt), Some((ep, mip_def))) = (resolved, static_meta)
+                                            && let Some(ce) = cached_entry_from_listed(uk, words, tgt, ep, mip_def)
+                                        {
+                                            collected_static.push(ce);
                                         } else {
-                                            true
-                                        };
-                                        ok.then_some(s)
-                                    }
-                                };
-                                match matched {
-                                    Some(shadow) => {
-                                        let gpu = shadow.gpu(address);
-                                        let offset = shadow.offset(address);
-                                        let width = shadow.width();
-                                        if host.constant_raw_at_known(index, &shadow.buffer, gpu, offset, width, size) {
-                                            if shadow.in_place() {
-                                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
-                                                crate::port_cbv::in_place(size);
-                                            } else {
-                                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
-                                                crate::phase2_prof::inc_by(
-                                                    crate::phase2_prof::c::CBV_OK_SHADOW_BYTES,
-                                                    u64::from(size),
-                                                );
-                                                self.refresh_cbv_pages(list, &shadow, address, size);
-                                                crate::port_cbv::shadow_direct(size);
-                                            }
-                                            continue;
+                                            static_ok = false;
                                         }
-                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
-                                        crate::port_cbv::copied(false);
                                     }
-                                    None => crate::port_cbv::copied(true),
+                                    if let Some(title) = title_first
+                                        && listed.texture
+                                    {
+                                        let tabled_key = (cur_frame, heap_ptr, title + k, kind.is_some());
+                                        let already_tabled = listed.tabled == Some(tabled_key)
+                                            && (kind.is_none() || host.is_quick_made(title + k, words));
+                                        if !already_tabled {
+                                            let _p2_ma = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MIR_AFTER);
+                                            listed.tabled = Some(tabled_key);
+                                            host.texture_slot_tabled(title + k, kind.is_some());
+                                            if kind.is_some() {
+                                                host.mirror_listed_after(
+                                                    list,
+                                                    title + k,
+                                                    table + u64::from(k) * 32,
+                                                    words,
+                                                    v,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if was != (listed.ready, listed.tabled) {
+                                        v.update_listed(words, listed);
+                                    }
+                                }
+                                SlotPost::InlineConstant { index, address, size } => {
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
+                                    self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
+                                }
+                                SlotPost::ConstantCopy { index, address, size, shadow_absent } => {
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
+                                    if crate::port_cbv::in_place_on() {
+                                        crate::port_cbv::copied(shadow_absent);
+                                    }
+                                    self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
+                                }
+                                SlotPost::Fallback { k, index, words, used_kind, is_selected } => {
+                                    run_fallback(
+                                        self,
+                                        k,
+                                        index,
+                                        words,
+                                        used_kind,
+                                        is_selected,
+                                        &mut static_depth_hit,
+                                        &mut collected_uavs,
+                                        &mut uavs_ok,
+                                        &mut collected_static,
+                                        &mut static_ok,
+                                        &mut collected_tex_slots,
+                                    );
                                 }
                             }
+                        }
+                    });
+                } else {
+                    for k in 0..n {
+                        let index = first + k;
+                        let words = read_cached(k, u64::from(k) * 32);
+                        if !port_cbv_on
+                            && let Some((address, size)) = crate::descriptor::inline_constant(words)
+                        {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
                             self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
+                            continue;
                         }
-                        Some(view) => {
-                            {
-                                let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
-                                host.make_at(index, &view);
-                            }
-                            let kind = used.map(|u| u.kind).or_else(|| {
-                                selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
-                            });
-                            if let Some(kind) = kind {
-                                let prev = TESTED_DEPTH.get().1;
-                                TESTED_DEPTH.set((depth_before.0, false));
-                                let (act, cached_entry) = readable_and_cache(list, kind, words, &view);
-                                let hit = TESTED_DEPTH.get().1;
-                                TESTED_DEPTH.set((depth_before.0, prev || hit));
-                                if hit && used.is_some() {
-                                    static_depth_hit = true;
-                                }
-                                if used.is_some() && kind == ResourceType::Uav {
-                                    if let Some(a) = act {
-                                        collected_uavs.push(a);
-                                    } else {
-                                        uavs_ok = false;
-                                    }
-                                }
-                                if static_ok && used.is_some_and(|u| u.kind != ResourceType::Cbv) {
-                                    if let Some(ce) = cached_entry {
-                                        collected_static.push(ce);
-                                    } else {
-                                        static_ok = false;
-                                    }
-                                }
-                            } else if used.is_some_and(|u| u.kind != ResourceType::Cbv) {
-                                static_ok = false;
-                            }
-                            let is_tex = crate::descriptor::host::is_texture_view(&view);
-                            if is_tex {
-                                collected_tex_slots.push(k);
-                            }
-                            if let Some(title) = title_first
-                                && is_tex
-                            {
-                                host.texture_slot_tabled(title + k, kind.is_some());
-                                if kind.is_some() {
-                                    host.mirror_after(list, title + k, table + u64::from(k) * 32);
-                                }
-                            }
-                        }
-                        None => {
-                            {
-                                let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
-                                host.make_null(index);
-                            }
-                            if used.is_some() {
-                                once!(slot, "a table entry without a view");
-                                if used.is_some_and(|u| u.kind == ResourceType::Uav) {
-                                    uavs_ok = false;
-                                }
-                                if used.is_some_and(|u| u.kind != ResourceType::Cbv) {
-                                    static_ok = false;
-                                }
-                            }
-                        }
+                        let used_kind = group.entry(k).map(|u| u.kind);
+                        let is_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
+                        run_fallback(
+                            self,
+                            k,
+                            index,
+                            words,
+                            used_kind,
+                            is_selected,
+                            &mut static_depth_hit,
+                            &mut collected_uavs,
+                            &mut uavs_ok,
+                            &mut collected_static,
+                            &mut static_ok,
+                            &mut collected_tex_slots,
+                        );
                     }
                 }
             });
@@ -6064,7 +6288,7 @@ impl State {
             }
             let table_depth = TESTED_DEPTH.get().1;
             TESTED_DEPTH.set((depth_before.0, depth_before.1 || table_depth));
-            // 首次 miss 结束时即填充 `FreshTable` 的 `srv_epoch`/`srv_ready`/`uavs`/`static_entries`，使第二次绑定立即命中快速路径。
+            // 首次 miss 结束时即填充 `FreshTable` 的 `srv_epoch`/`srv_ready`/`uavs`/`static_plans`，使第二次绑定立即命中快速路径。
             if ready_once() && let Some(known) = self.fresh_tables.get_mut(&key) {
                 known.srv_epoch = list.write_epoch();
                 known.srv_ready.clear();
@@ -6077,8 +6301,7 @@ impl State {
                 if static_ok
                     && collected_static.len() == entries.iter().filter(|u| u.kind != ResourceType::Cbv).count()
                 {
-                    known.static_plan = plan_slot;
-                    known.static_entries = Some(collected_static);
+                    known.put_static_plan(plan_slot, collected_static);
                 }
             }
             made.push((slot, first * 32));
@@ -6325,18 +6548,38 @@ impl State {
     /// from here on.
     fn buffers_written(&mut self) {
         self.fenced = false;
-        let writes = take_writes();
-        // A command that declared no buffer writes ends no batch ([`trust`]).
-        if trust() && exact() && writes.as_ref().is_some_and(Vec::is_empty) {
-            return;
-        }
-        match &mut self.batch {
-            Some(batch) if batches() == 2 => batch.wrote = true,
-            Some(batch) if exact() && writes.as_ref().is_some_and(|w| !w.is_empty() && batch.written.len() + w.len() <= EXACT_MOST) => {
-                batch.written.extend(writes.unwrap_or_default());
+        PENDING_WRITES.with_borrow_mut(|w| {
+            let empty = w.as_ref().is_some_and(Vec::is_empty);
+            // A command that declared no buffer writes ends no batch ([`trust`]).
+            if trust() && exact() && empty {
+                return;
             }
-            batch => *batch = None,
-        }
+            match &mut self.batch {
+                Some(batch) if batches() == 2 => {
+                    batch.wrote = true;
+                    match w {
+                        Some(v) => v.clear(),
+                        None => *w = Some(Vec::new()),
+                    }
+                }
+                Some(batch)
+                    if exact()
+                        && w.as_ref()
+                            .is_some_and(|v| !v.is_empty() && batch.written.len() + v.len() <= EXACT_MOST) =>
+                {
+                    if let Some(v) = w.as_mut() {
+                        batch.written.append(v);
+                    }
+                }
+                batch => {
+                    *batch = None;
+                    match w {
+                        Some(v) => v.clear(),
+                        None => *w = Some(Vec::new()),
+                    }
+                }
+            }
+        });
     }
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
@@ -6346,12 +6589,12 @@ impl State {
             if exact() && batches() == 1 {
                 self.buffers_written();
             } else {
-                take_writes();
+                clear_writes();
                 self.fenced = false;
                 self.batch = None;
             }
         } else {
-            take_writes();
+            clear_writes();
         }
         if let Some(p) = p
             && p.stages.iter().any(|s| s.shader.probe.is_some())
@@ -7007,6 +7250,42 @@ fn replay_cached_static_entry(list: &HostList, entry: &CachedStaticEntry) -> Opt
     }
 }
 
+/// `tables()` Pass 1（集中描述符入批）向 Pass 2（`readable`/`mirror_after`/回退）传递的槽级后置任务。
+enum SlotPost {
+    ListedHit {
+        k: u32,
+        words: [u32; 3],
+        listed: crate::descriptor::host::Listed,
+        resolved: Option<crate::descriptor::host::ResolvedTarget>,
+        static_meta: Option<(crate::descriptor::host::ListViewEpoch, bool)>,
+        used_kind: Option<ResourceType>,
+        is_selected: bool,
+    },
+    InlineConstant {
+        index: u32,
+        address: u64,
+        size: u32,
+    },
+    ConstantCopy {
+        index: u32,
+        address: u64,
+        size: u32,
+        shadow_absent: bool,
+    },
+    Fallback {
+        k: u32,
+        index: u32,
+        words: [u32; 3],
+        used_kind: Option<ResourceType>,
+        is_selected: bool,
+    },
+}
+
+thread_local! {
+    /// 线程局部复用的 `SlotPost` 缓冲，避免每张 `FreshTable` miss 表分配一次堆 `Vec`。
+    static LISTED_POST: std::cell::RefCell<Vec<SlotPost>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
@@ -7022,10 +7301,28 @@ struct FreshTable {
     uav_plan: (usize, u8),
     /// 静态 UAV 预解析动作；`Some` 时命中直接重放 UAV 而跳过静态 SRV。
     uavs: Option<Vec<UavAction>>,
-    /// `static_entries` 对应的 `(TablePlan 指针, 根表槽位)`。
-    static_plan: (usize, u8),
-    /// `srv_epoch != write_epoch` 回退时的静态 SRV/UAV 预解析缓存（按 `entries` 声明序保存）。
-    static_entries: Option<Vec<CachedStaticEntry>>,
+    /// 最多缓存 4 组 `(TablePlan 指针, 根表槽位)` 对应的静态 SRV/UAV 预解析条目，消除多 PSO 复用同表时的反复失效。
+    static_plans: Vec<((usize, u8), Vec<CachedStaticEntry>)>,
+}
+
+impl FreshTable {
+    const MAX_STATIC_PLANS: usize = 4;
+
+    fn take_static_plan(&mut self, plan_slot: (usize, u8)) -> Option<Vec<CachedStaticEntry>> {
+        let pos = self.static_plans.iter().position(|(p, _)| *p == plan_slot)?;
+        Some(self.static_plans.swap_remove(pos).1)
+    }
+
+    fn put_static_plan(&mut self, plan_slot: (usize, u8), entries: Vec<CachedStaticEntry>) {
+        if let Some((_, existing)) = self.static_plans.iter_mut().find(|(p, _)| *p == plan_slot) {
+            *existing = entries;
+            return;
+        }
+        if self.static_plans.len() >= Self::MAX_STATIC_PLANS {
+            self.static_plans.remove(0);
+        }
+        self.static_plans.push((plan_slot, entries));
+    }
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -8134,6 +8431,88 @@ mod tests {
 
         let unaligned = TablePlan::new(&[mk(ResourceType::Srv, 4)], &[]);
         assert!(!unaligned.groups[0].entries_in_slot_order);
+    }
+
+    #[test]
+    fn heap_tex_gate_dedups_non_baking_and_serializes_baking() {
+        let gate = super::HeapTexGate::new();
+
+        // 1. 非烘焙态并发冲突：首线程持有门控期间，次线程立即非阻塞跳过。
+        let mut g1 = gate.enter(10, 0x100, false).expect("first non-bake enters");
+        assert!(gate.enter(10, 0x100, false).is_none());
+        // 未标 `mark_non_bake_scanned`（如 `on_time == 0` 空扫）释放后，同帧后续非烘焙仍可进入。
+        drop(g1);
+
+        // 2. 实质扫描后标定 `mark_non_bake_scanned`：同帧同堆非烘焙跳过，新帧或他堆放行。
+        g1 = gate.enter(10, 0x100, false).expect("re-enter after empty pass");
+        g1.mark_non_bake_scanned(10, 0x100);
+        drop(g1);
+        assert!(gate.enter(10, 0x100, false).is_none());
+        assert!(gate.enter(10, 0x200, false).is_some());
+        assert!(gate.enter(11, 0x100, false).is_some());
+
+        // 3. 烘焙态完全不受同帧非烘焙去重拦截，且会在非烘焙结束后串行进入。
+        let mut g2 = gate.enter(20, 0x100, false).expect("frame 20 non-bake");
+        g2.mark_non_bake_scanned(20, 0x100);
+        drop(g2);
+        assert!(gate.enter(20, 0x100, false).is_none());
+        let gb = gate.enter(20, 0x100, true).expect("baking always enters");
+        drop(gb);
+    }
+
+    #[test]
+    fn fresh_table_caches_up_to_four_static_plans_without_thrashing() {
+        use super::{CachedStaticEntry, CachedStaticTarget, FreshTable};
+        use victory_shader::native::ResourceType;
+        let mut ft = FreshTable {
+            first: 0,
+            last_table: 0,
+            texture_slots: Vec::new(),
+            srv_epoch: 0,
+            srv_ready: Vec::new(),
+            uav_plan: (0, 0),
+            uavs: None,
+            static_plans: Vec::new(),
+        };
+        let mk_entry = |id: u32| CachedStaticEntry {
+            kind: ResourceType::Srv,
+            words: [crate::descriptor::VIEW_TAG, id, 1],
+            target: CachedStaticTarget::Texture {
+                resource: id as usize,
+                first_mip: 0,
+                unordered: false,
+                epoch: 1,
+            },
+        };
+        for p in 1..=4usize {
+            ft.put_static_plan((p, 0), vec![mk_entry(p as u32)]);
+        }
+        assert_eq!(ft.static_plans.len(), 4);
+        // 4 个不同 PSO 交替取出并归还均零抖动命中。
+        for p in 1..=4usize {
+            let entries = ft.take_static_plan((p, 0)).expect("cached plan must hit");
+            assert_eq!(entries[0].words[1], p as u32);
+            ft.put_static_plan((p, 0), entries);
+        }
+        // 第 5 个 PSO 淘汰最早条目，总长严守上限 4。
+        ft.put_static_plan((5, 0), vec![mk_entry(5)]);
+        assert_eq!(ft.static_plans.len(), FreshTable::MAX_STATIC_PLANS);
+        assert!(ft.take_static_plan((5, 0)).is_some());
+    }
+
+    #[test]
+    fn clear_writes_reuses_pending_writes_capacity() {
+        use super::{PENDING_WRITES, clear_writes, note_write};
+        clear_writes();
+        note_write(0x1000, 64);
+        note_write(0x2000, 128);
+        let cap_before = PENDING_WRITES.with_borrow(|w| w.as_ref().map_or(0, Vec::capacity));
+        assert!(cap_before >= 2);
+        clear_writes();
+        let (len_after, cap_after) =
+            PENDING_WRITES.with_borrow(|w| w.as_ref().map_or((usize::MAX, 0), |v| (v.len(), v.capacity())));
+        assert_eq!(len_after, 0);
+        assert!(cap_after >= cap_before);
     }
 }
 

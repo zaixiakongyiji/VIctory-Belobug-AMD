@@ -34,8 +34,8 @@ const SMALL_RESERVE_BYTES: u64 = 8 << 20;
 const SMALL_RESERVE_ABUNDANT: u64 = 32 << 20;
 /// 16 GB RAM 受限主机周期性空闲水位淘汰间隔（毫秒）。
 const TRIM_EVERY_MS: u64 = 10_000;
-/// 充裕内存主机周期性空闲水位淘汰间隔（毫秒，避免 10 s 频繁清零 4 MiB 窗口桶）。
-const TRIM_EVERY_MS_ABUNDANT: u64 = 60_000;
+/// 充裕内存主机周期性空闲水位淘汰间隔（毫秒，180 s 跨越常见过场/菜单避免回归大世界时误清零温热缓冲池）。
+const TRIM_EVERY_MS_ABUNDANT: u64 = 180_000;
 
 /// 按主机内存规模返回单个小桶上限（16 GB RAM 基线维持 64）。
 #[inline]
@@ -107,7 +107,7 @@ pub(super) fn budget_for(
     } else if limited_host_ram {
         64 << 20
     } else {
-        256 << 20
+        384 << 20
     }
 }
 
@@ -600,8 +600,8 @@ pub(super) fn uav_limits_for(
         // 16 GB RAM 基线最多 2 MiB + 2 MiB = 4 MiB 显存，极保守。
         (32, 2 << 20)
     } else {
-        // 充裕内存主机最多 128 × 64 KiB（8 MiB）+ 8 MiB indirect = 16 MiB 显存。
-        (128, 8 << 20)
+        // 充裕内存主机最多 256 × 64 KiB（16 MiB）+ 16 MiB indirect = 32 MiB 显存，覆盖过场回归 +230 列表突发。
+        (256, 16 << 20)
     }
 }
 
@@ -1047,11 +1047,11 @@ mod tests {
         assert_eq!(budget_for(false, false, false, true, 50, false), 32 << 20);
         assert_eq!(budget_for(false, false, false, false, 70, false), 32 << 20);
         assert_eq!(budget_for(false, false, false, false, 50, true), 64 << 20);
-        assert_eq!(budget_for(false, false, false, false, 50, false), 256 << 20);
+        assert_eq!(budget_for(false, false, false, false, 50, false), 384 << 20);
         assert_eq!(small_bucket_max_for(true), 64);
         assert_eq!(small_bucket_max_for(false), 256);
         assert_eq!(trim_every_ms_for(true), 10_000);
-        assert_eq!(trim_every_ms_for(false), 60_000);
+        assert_eq!(trim_every_ms_for(false), 180_000);
     }
 
     #[test]
@@ -1067,7 +1067,7 @@ mod tests {
         assert_eq!(uav_limits_for(false, true, false, false, false), (0, 0));
         assert_eq!(uav_limits_for(false, false, true, false, false), (0, 0));
         assert_eq!(uav_limits_for(false, false, false, false, true), (32, 2 << 20));
-        assert_eq!(uav_limits_for(false, false, false, false, false), (128, 8 << 20));
+        assert_eq!(uav_limits_for(false, false, false, false, false), (256, 16 << 20));
 
         let mut pool: UavPoolCore<u32> = UavPoolCore::new();
         let mut dropped = Vec::new();

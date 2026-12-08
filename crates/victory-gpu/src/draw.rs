@@ -1935,6 +1935,12 @@ pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 /// 显存高压缺连续空洞返回 `HostResourceOutcome::Deferred` 后安全暂挂重试的槽位次数（绝不静默丢弃）。
 static HEAP_TEXTURES_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
+/// 返回显存高压缺连续空洞暂挂重试的累计槽位次数，供周期 `TEX_HEALTH` 遥测输出。
+#[inline]
+pub(crate) fn heap_textures_deferred() -> u64 {
+    HEAP_TEXTURES_DEFERRED.load(Ordering::Relaxed)
+}
+
 /// `HostResourceOutcome::Deferred` 对应的暂挂队列变更：保留待重试，绝不提交 `Done { again: None }`。
 #[inline]
 fn deferred_queue_op(index: u32, write: u64, frame: u64, most: u64) -> crate::descriptor::host::TextureQueueOp {

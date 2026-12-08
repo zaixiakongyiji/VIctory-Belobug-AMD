@@ -10912,7 +10912,7 @@ impl Meter {
                 {
                     let th = [0, 1, 2, 3, 4, 5, 6].map(|i| crate::descriptor::host::TEX_HEALTH[i].load(Ordering::Relaxed));
                     tracing::info!(
-                        "TEX_HEALTH (totals): flip_ok={} flip_none_req={} flip_unmap_req={} flip_stale={} neutral={} null_no_room={} null_unmapped={} null_stale={} refused_no_room={} ahead_req={} recheck_chg={} views={}/{}",
+                        "TEX_HEALTH (totals): flip_ok={} flip_none_req={} flip_unmap_req={} flip_stale={} neutral={} null_no_room={} null_unmapped={} null_stale={} refused_no_room={} ahead_req={} recheck_chg={} views={}/{} deferred={}",
                         th[5],
                         th[0],
                         th[1],
@@ -10925,15 +10925,17 @@ impl Meter {
                         th[3],
                         crate::draw::HEAP_TEXTURES_RECHECKED[1].load(Ordering::Relaxed),
                         crate::descriptor::views_len(),
-                        crate::descriptor::VIEWS_GEN_CAP
+                        crate::descriptor::VIEWS_GEN_CAP,
+                        crate::draw::heap_textures_deferred()
                     );
                 }
                 tracing::info!(
-                    "textures blurry instead of black (VICTORY_PRESSURE_LEVELS={}), since start: {} made without their largest levels, {} given them back, {} asks while still no room",
+                    "textures blurry instead of black (VICTORY_PRESSURE_LEVELS={}), since start: {} made without their largest levels, {} given them back, {} asks while still no room, {} queued now",
                     crate::resource::pressure_levels(),
                     crate::resource::REDUCED_COUNTS[0].load(Ordering::Relaxed),
                     crate::resource::REDUCED_COUNTS[1].load(Ordering::Relaxed),
-                    crate::resource::REDUCED_COUNTS[2].load(Ordering::Relaxed)
+                    crate::resource::REDUCED_COUNTS[2].load(Ordering::Relaxed),
+                    crate::resource::reduced_queued_len()
                 );
                 tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
                 if let Some(line) = crate::texstore::line() {
@@ -10942,12 +10944,13 @@ impl Meter {
                 if crate::resource::held_only() {
                     let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                     let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
+                    let [l_tot, l_free, s_tot, s_free] = crate::pool::texture_pool_split_mb();
                     tracing::info!(
                         "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
                          levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
                          {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
                          out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
-                         {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
+                         {} looks for textures to let go, {:.2} ms each, the longest {:.1}; pool split large {l_free}/{l_tot} MB free, small {s_free}/{s_tot} MB free",
                         bytes >> 20,
                         whole >> 20,
                         crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),

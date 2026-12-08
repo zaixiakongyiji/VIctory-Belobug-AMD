@@ -37,6 +37,8 @@ struct TableGroup {
     slot: u8,
     has_cbv: bool,
     has_uav: bool,
+    /// `by_descriptor` 与 `entries` 一一对应，且全部非 CBV 条目按 8-dword 槽位严格升序排列（便于 `FreshTable` miss 阶段直接复用 `k in 0..n` 顺序收集静态解析缓存）。
+    entries_in_slot_order: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
@@ -59,6 +61,7 @@ impl TablePlan {
                 slot,
                 has_cbv: false,
                 has_uav: false,
+                entries_in_slot_order: false,
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
@@ -83,6 +86,23 @@ impl TablePlan {
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
+            let mut prev_slot: Option<u32> = None;
+            let mut non_cbv_ordered = group.by_descriptor.len() == group.entries.len();
+            if non_cbv_ordered {
+                for u in group.entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                    if !u.table_offset_dwords.is_multiple_of(8) {
+                        non_cbv_ordered = false;
+                        break;
+                    }
+                    let slot = u.table_offset_dwords / 8;
+                    if prev_slot.is_some_and(|p| slot <= p) {
+                        non_cbv_ordered = false;
+                        break;
+                    }
+                    prev_slot = Some(slot);
+                }
+            }
+            group.entries_in_slot_order = non_cbv_ordered;
         }
         Self { groups, direct }
     }
@@ -1912,6 +1932,18 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// Uploads of textures already on the card made while it had no room for
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
+/// 显存高压缺连续空洞返回 `HostResourceOutcome::Deferred` 后安全暂挂重试的槽位次数（绝不静默丢弃）。
+static HEAP_TEXTURES_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// `HostResourceOutcome::Deferred` 对应的暂挂队列变更：保留待重试，绝不提交 `Done { again: None }`。
+#[inline]
+fn deferred_queue_op(index: u32, write: u64, frame: u64, most: u64) -> crate::descriptor::host::TextureQueueOp {
+    crate::descriptor::host::TextureQueueOp::Held {
+        index,
+        write,
+        due: frame.saturating_add(most),
+    }
+}
 
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`VICTORY_FULL_CARD_PASS=0`:
@@ -3872,9 +3904,10 @@ impl State {
                 .mark_dirty(frame, host_id);
         }
         // Room again: the slots held back while the card was full are due
-        // now (`full_card_pass`).
+        // now (`full_card_pass`), and reduced-mip textures recover in rate-limited batches.
         if room {
             host.texture_slots_room(frame);
+            crate::resource::recover_reduced_step(16);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
@@ -4247,9 +4280,33 @@ impl State {
                     continue;
                 }
             };
-            let texture = crate::resource::host_resource(resource);
-            let title_fills = texture.is_some_and(crate::texture::title_written);
-            if !title_fills {
+            let texture = match crate::resource::host_resource_outcome(resource) {
+                crate::resource::HostResourceOutcome::Made(tex) => tex,
+                crate::resource::HostResourceOutcome::Deferred => {
+                    HEAP_TEXTURES_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                    refused += 1;
+                    queue_ops.push(deferred_queue_op(index, write, frame, most));
+                    // `Deferred` 暂挂不递增 `TextureQueue.writes`，必须立刻推进脏代数避免并发线程误标干净。
+                    TEXTURES_CLEAN_PASS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_dirty(frame, host_id);
+                    if full_card_pass() && refused > 1024 {
+                        break;
+                    }
+                    continue;
+                }
+                crate::resource::HostResourceOutcome::None => {
+                    at_once();
+                    queue_ops.push(crate::descriptor::host::TextureQueueOp::Done {
+                        index,
+                        write,
+                        again: None,
+                    });
+                    continue;
+                }
+            };
+            if !crate::texture::title_written(&texture) {
                 at_once();
                 queue_ops.push(crate::descriptor::host::TextureQueueOp::Done {
                     index,
@@ -4277,7 +4334,7 @@ impl State {
                 if shows_other && let Some(h) = handle {
                     let _ = host.mirror(index, h, true);
                 }
-                if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
+                if late && crate::pool::fresh(&texture) && !crate::texture::ahead::there(resource) {
                     if let Some(h) = handle {
                         host.texture_slot_show_after(list, index, h);
                     }
@@ -4298,7 +4355,7 @@ impl State {
                 continue;
             }
             pass_cache.invalidate_unchanged(resource as usize);
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if late && !tabled && crate::pool::fresh(&texture) {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
                 None
@@ -4341,9 +4398,7 @@ impl State {
                 host.texture_slot_show_after(list, index, h);
             }
             #[cfg(feature = "diagnostics")]
-            if crate::book::on()
-                && let Some(texture) = texture.filter(|t| crate::pool::fresh(t))
-            {
+            if crate::book::on() && crate::pool::fresh(&texture) {
                 use windows::core::Interface;
                 let raw = texture.as_raw() as usize;
                 let asked = crate::host::submissions();
@@ -4372,7 +4427,13 @@ impl State {
                     .mark_dirty(frame, host_id);
                 return;
             }
-            let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
+            let (bytes, whole, raw_memory) = if tabled {
+                let (b, w) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
+                (b, w, None)
+            } else {
+                crate::texture::take_staged_info(resource, there.is_none(), partly.is_none() && heap_recheck())
+                    .unwrap_or((0, true, None))
+            };
             let again = match partly {
                 Some(mapped) => Some((frame + 1, mapped)),
                 None => (!whole).then_some((frame + 120, 0)),
@@ -4389,12 +4450,7 @@ impl State {
                 });
                 continue;
             }
-            let memory = if again.is_none() && heap_recheck() {
-                crate::texture::staged_memory(resource)
-            } else {
-                None
-            };
-            crate::texture::unstage(resource);
+            let memory = if again.is_none() { raw_memory } else { None };
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
@@ -5454,39 +5510,121 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
                 let mut collected_uavs: Vec<UavAction> = Vec::new();
                 let mut uavs_ok = true;
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                    let k = u.table_offset_dwords / 8;
-                    let w = if (k as usize) < 64 && u.table_offset_dwords.is_multiple_of(8) {
-                        cached_words[k as usize]
-                    } else {
-                        // SAFETY: a descriptor slot in title memory.
-                        unsafe { ((table + u64::from(u.table_offset_dwords) * 4) as *const [u32; 3]).read_unaligned() }
-                    };
-                    if u.kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
-                        if let Some(hit) = self.srv_readable_hit(w, depth_before.0, list.write_epoch()) {
-                            if hit {
-                                TESTED_DEPTH.set((depth_before.0, true));
+                let mut cached_static = if known.static_plan == plan_slot {
+                    known.static_entries.take()
+                } else {
+                    None
+                };
+                let mut static_cache_valid = cached_static.is_some();
+                let mut built_static: Vec<CachedStaticEntry> = Vec::new();
+                let mut built_static_ok = cached_static.is_none();
+                if let Some(cached) = cached_static.as_mut() {
+                    for entry in cached.iter_mut() {
+                        if entry.kind == ResourceType::Srv {
+                            if let Some(hit) = self.srv_readable_hit(entry.words, depth_before.0, list.write_epoch()) {
+                                if hit {
+                                    TESTED_DEPTH.set((depth_before.0, true));
+                                }
+                                continue;
+                            }
+                            let prev = TESTED_DEPTH.get().1;
+                            TESTED_DEPTH.set((depth_before.0, false));
+                            if replay_cached_static_entry(list, entry).is_none() {
+                                if let Some(view) = crate::descriptor::view_words(entry.words) {
+                                    let (_, refreshed) = readable_and_cache(list, entry.kind, entry.words, &view);
+                                    if let Some(new_entry) = refreshed {
+                                        *entry = new_entry;
+                                    } else {
+                                        static_cache_valid = false;
+                                    }
+                                } else {
+                                    static_cache_valid = false;
+                                }
+                            }
+                            let hit = TESTED_DEPTH.get().1;
+                            TESTED_DEPTH.set((depth_before.0, prev || hit));
+                            self.note_srv_readable(entry.words, depth_before.0, list.write_epoch(), hit);
+                        } else {
+                            let act = match replay_cached_static_entry(list, entry) {
+                                Some(act) => act,
+                                None => {
+                                    if let Some(view) = crate::descriptor::view_words(entry.words) {
+                                        let (act, refreshed) = readable_and_cache(list, entry.kind, entry.words, &view);
+                                        if let Some(new_entry) = refreshed {
+                                            *entry = new_entry;
+                                        } else {
+                                            static_cache_valid = false;
+                                        }
+                                        act
+                                    } else {
+                                        static_cache_valid = false;
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(act) = act {
+                                collected_uavs.push(act);
+                            } else if entry.kind == ResourceType::Uav {
+                                uavs_ok = false;
+                            }
+                        }
+                    }
+                } else {
+                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                        let k = u.table_offset_dwords / 8;
+                        let w = if (k as usize) < 64 && u.table_offset_dwords.is_multiple_of(8) {
+                            cached_words[k as usize]
+                        } else {
+                            // SAFETY: a descriptor slot in title memory.
+                            unsafe { ((table + u64::from(u.table_offset_dwords) * 4) as *const [u32; 3]).read_unaligned() }
+                        };
+                        if u.kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
+                            if let Some(hit) = self.srv_readable_hit(w, depth_before.0, list.write_epoch()) {
+                                if hit {
+                                    TESTED_DEPTH.set((depth_before.0, true));
+                                }
+                                built_static_ok = false;
+                                continue;
+                            }
+                            if let Some(view) = crate::descriptor::view_words(w) {
+                                let prev = TESTED_DEPTH.get().1;
+                                TESTED_DEPTH.set((depth_before.0, false));
+                                let (_, cached_entry) = readable_and_cache(list, u.kind, w, &view);
+                                let hit = TESTED_DEPTH.get().1;
+                                TESTED_DEPTH.set((depth_before.0, prev || hit));
+                                self.note_srv_readable(w, depth_before.0, list.write_epoch(), hit);
+                                if built_static_ok {
+                                    if let Some(ce) = cached_entry {
+                                        built_static.push(ce);
+                                    } else {
+                                        built_static_ok = false;
+                                    }
+                                }
+                            } else {
+                                built_static_ok = false;
                             }
                             continue;
                         }
                         if let Some(view) = crate::descriptor::view_words(w) {
-                            let prev = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((depth_before.0, false));
-                            readable(list, u.kind, &view);
-                            let hit = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((depth_before.0, prev || hit));
-                            self.note_srv_readable(w, depth_before.0, list.write_epoch(), hit);
+                            let (act, cached_entry) = readable_and_cache(list, u.kind, w, &view);
+                            if let Some(act) = act {
+                                collected_uavs.push(act);
+                            } else if u.kind == ResourceType::Uav {
+                                uavs_ok = false;
+                            }
+                            if built_static_ok {
+                                if let Some(ce) = cached_entry {
+                                    built_static.push(ce);
+                                } else {
+                                    built_static_ok = false;
+                                }
+                            }
+                        } else {
+                            if u.kind == ResourceType::Uav {
+                                uavs_ok = false;
+                            }
+                            built_static_ok = false;
                         }
-                        continue;
-                    }
-                    if let Some(view) = crate::descriptor::view_words(w) {
-                        if let Some(act) = readable_with_uav(list, u.kind, &view) {
-                            collected_uavs.push(act);
-                        } else if u.kind == ResourceType::Uav {
-                            uavs_ok = false;
-                        }
-                    } else if u.kind == ResourceType::Uav {
-                        uavs_ok = false;
                     }
                 }
                 let static_depth = TESTED_DEPTH.get().1;
@@ -5538,6 +5676,15 @@ impl State {
                         known.uav_plan = plan_slot;
                         known.uavs = Some(collected_uavs);
                     }
+                    if static_cache_valid && let Some(cached) = cached_static {
+                        known.static_plan = plan_slot;
+                        known.static_entries = Some(cached);
+                    } else if built_static_ok
+                        && built_static.len() == entries.iter().filter(|u| u.kind != ResourceType::Cbv).count()
+                    {
+                        known.static_plan = plan_slot;
+                        known.static_entries = Some(built_static);
+                    }
                 }
                 made.push((slot, first * 32));
                 continue;
@@ -5561,6 +5708,8 @@ impl State {
                         srv_ready: Vec::new(),
                         uav_plan: (0, 0),
                         uavs: None,
+                        static_plan: (0, 0),
+                        static_entries: None,
                     },
                 );
                 first
@@ -5590,6 +5739,8 @@ impl State {
             let mut static_depth_hit = false;
             let mut collected_uavs: Vec<UavAction> = Vec::new();
             let mut uavs_ok = true;
+            let mut collected_static: Vec<CachedStaticEntry> = Vec::new();
+            let mut static_ok = group.entries_in_slot_order;
             let mut collected_tex_slots: Vec<u32> = Vec::new();
             // 整表循环外仅借用一次线程局部 `LIST_VIEWS`，消除逐槽 `RefCell::borrow_mut` 与二次哈希查找。
             crate::descriptor::host::with_list_views(list_views, |mut views| {
@@ -5717,6 +5868,18 @@ impl State {
                                         uavs_ok = false;
                                     }
                                 }
+                                if static_ok
+                                    && let Some(u) = used
+                                    && u.kind != ResourceType::Cbv
+                                {
+                                    if let Some((tgt, ep, mip_def)) = v.resolved_entry(words)
+                                        && let Some(ce) = cached_entry_from_listed(u.kind, words, tgt, ep, mip_def)
+                                    {
+                                        collected_static.push(ce);
+                                    } else {
+                                        static_ok = false;
+                                    }
+                                }
                                 if listed.texture {
                                     collected_tex_slots.push(k);
                                 }
@@ -5835,7 +5998,7 @@ impl State {
                             if let Some(kind) = kind {
                                 let prev = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((depth_before.0, false));
-                                let act = readable_with_uav(list, kind, &view);
+                                let (act, cached_entry) = readable_and_cache(list, kind, words, &view);
                                 let hit = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((depth_before.0, prev || hit));
                                 if hit && used.is_some() {
@@ -5848,6 +6011,15 @@ impl State {
                                         uavs_ok = false;
                                     }
                                 }
+                                if static_ok && used.is_some_and(|u| u.kind != ResourceType::Cbv) {
+                                    if let Some(ce) = cached_entry {
+                                        collected_static.push(ce);
+                                    } else {
+                                        static_ok = false;
+                                    }
+                                }
+                            } else if used.is_some_and(|u| u.kind != ResourceType::Cbv) {
+                                static_ok = false;
                             }
                             let is_tex = crate::descriptor::host::is_texture_view(&view);
                             if is_tex {
@@ -5872,6 +6044,9 @@ impl State {
                                 if used.is_some_and(|u| u.kind == ResourceType::Uav) {
                                     uavs_ok = false;
                                 }
+                                if used.is_some_and(|u| u.kind != ResourceType::Cbv) {
+                                    static_ok = false;
+                                }
                             }
                         }
                     }
@@ -5883,7 +6058,7 @@ impl State {
             }
             let table_depth = TESTED_DEPTH.get().1;
             TESTED_DEPTH.set((depth_before.0, depth_before.1 || table_depth));
-            // 首次 miss 结束时即填充 `FreshTable` 的 `srv_epoch`/`srv_ready`/`uavs`，使第二次绑定立即命中 O(1) 快速路径。
+            // 首次 miss 结束时即填充 `FreshTable` 的 `srv_epoch`/`srv_ready`/`uavs`/`static_entries`，使第二次绑定立即命中快速路径。
             if ready_once() && let Some(known) = self.fresh_tables.get_mut(&key) {
                 known.srv_epoch = list.write_epoch();
                 known.srv_ready.clear();
@@ -5892,6 +6067,12 @@ impl State {
                 if uavs_ok {
                     known.uav_plan = plan_slot;
                     known.uavs = Some(collected_uavs);
+                }
+                if static_ok
+                    && collected_static.len() == entries.iter().filter(|u| u.kind != ResourceType::Cbv).count()
+                {
+                    known.static_plan = plan_slot;
+                    known.static_entries = Some(collected_static);
                 }
             }
             made.push((slot, first * 32));
@@ -6712,6 +6893,114 @@ enum UavAction {
     Texture(usize),
 }
 
+/// `FreshTable` 静态回退缓存的预解析目标与零锁失效凭证（`srv_epoch != write_epoch` 回退时直接复用，跳过 `view_words`/`placed_texture`/`buffer_copy`）。
+#[derive(Clone)]
+enum CachedStaticTarget {
+    Buffer {
+        shadow: std::sync::Weak<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+        lookup_addr: u64,
+        epochs: (u64, u64, u64),
+    },
+    Texture {
+        resource: usize,
+        first_mip: u32,
+        unordered: bool,
+        epoch: u64,
+    },
+}
+
+#[derive(Clone)]
+struct CachedStaticEntry {
+    kind: ResourceType,
+    words: [u32; 3],
+    target: CachedStaticTarget,
+}
+
+/// 从 `ListViews` 的预解析结果构造 `FreshTable` 静态回退缓存条目；
+/// 若存在 `mip_deferred`（低 Mip 延迟升清）则不缓存，确保后续绘制仍能补触发 `want_level`。
+fn cached_entry_from_listed(
+    kind: ResourceType,
+    words: [u32; 3],
+    target: crate::descriptor::host::ResolvedTarget,
+    epoch: crate::descriptor::host::ListViewEpoch,
+    mip_deferred: bool,
+) -> Option<CachedStaticEntry> {
+    if words[0] != crate::descriptor::VIEW_TAG || mip_deferred {
+        return None;
+    }
+    let cached = match (target, epoch) {
+        (
+            crate::descriptor::host::ResolvedTarget::Buffer { shadow, address, len },
+            crate::descriptor::host::ListViewEpoch::Buffer { address: lookup_addr, epochs },
+        ) => CachedStaticTarget::Buffer { shadow, address, len, lookup_addr, epochs },
+        (
+            crate::descriptor::host::ResolvedTarget::Texture { resource, first_mip, unordered },
+            crate::descriptor::host::ListViewEpoch::Texture { resource: ep_res, epoch },
+        ) if resource == ep_res
+            && ((kind == ResourceType::Srv && !unordered) || (kind == ResourceType::Uav && unordered)) =>
+        {
+            CachedStaticTarget::Texture { resource, first_mip, unordered, epoch }
+        }
+        _ => return None,
+    };
+    Some(CachedStaticEntry { kind, words, target: cached })
+}
+
+/// 校验缓存的静态解析条目是否仍与当前记录/缓冲分片代/纹理分片代一致（无锁原子检查）。
+fn cached_static_target_valid(entry: &CachedStaticEntry) -> bool {
+    if entry.words[0] != crate::descriptor::VIEW_TAG
+        || !crate::descriptor::is_view_live(entry.words[1], entry.words[2])
+    {
+        return false;
+    }
+    match &entry.target {
+        CachedStaticTarget::Buffer { shadow, lookup_addr, epochs, .. } => {
+            crate::shadow::buffer_epochs(*lookup_addr) == *epochs && shadow.strong_count() > 0
+        }
+        CachedStaticTarget::Texture { resource, epoch, .. } => {
+            crate::resource::tex_desc_epoch(*resource) == *epoch
+        }
+    }
+}
+
+/// 使用 `FreshTable` 预解析缓存执行静态 SRV/UAV 准备；凭证失效或缓冲已被回收时返回 `None` 触发安全回退。
+fn replay_cached_static_entry(list: &HostList, entry: &CachedStaticEntry) -> Option<Option<UavAction>> {
+    if !cached_static_target_valid(entry) {
+        return None;
+    }
+    match &entry.target {
+        CachedStaticTarget::Buffer { shadow, address, len, .. } => {
+            let sh = shadow.upgrade()?;
+            let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
+            sh.refresh(list, *address, *len);
+            if entry.kind == ResourceType::Uav {
+                replay_buffer_uav(list, &sh, *address, *len);
+                Some(Some(UavAction::Buffer {
+                    shadow: shadow.clone(),
+                    address: *address,
+                    len: *len,
+                }))
+            } else {
+                Some(None)
+            }
+        }
+        CachedStaticTarget::Texture { resource, first_mip, unordered, .. } => {
+            let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
+            if !*unordered && entry.kind == ResourceType::Srv {
+                readable_texture_srv(list, *resource, *first_mip);
+                Some(None)
+            } else if *unordered && entry.kind == ResourceType::Uav {
+                replay_texture_uav(list, *resource);
+                Some(Some(UavAction::Texture(*resource)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
@@ -6727,6 +7016,10 @@ struct FreshTable {
     uav_plan: (usize, u8),
     /// 静态 UAV 预解析动作；`Some` 时命中直接重放 UAV 而跳过静态 SRV。
     uavs: Option<Vec<UavAction>>,
+    /// `static_entries` 对应的 `(TablePlan 指针, 根表槽位)`。
+    static_plan: (usize, u8),
+    /// `srv_epoch != write_epoch` 回退时的静态 SRV/UAV 预解析缓存（按 `entries` 声明序保存）。
+    static_entries: Option<Vec<CachedStaticEntry>>,
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -6867,10 +7160,29 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
 }
 
 fn readable_with_uav(list: &HostList, kind: ResourceType, view: &View) -> Option<UavAction> {
+    let (uav, _) = readable_and_cache(list, kind, [0; 3], view);
+    uav
+}
+
+/// 执行完整 `readable` 准备，并顺带返回可供 `FreshTable` 静态回退复用的 [`CachedStaticEntry`]。
+fn readable_and_cache(
+    list: &HostList,
+    kind: ResourceType,
+    words: [u32; 3],
+    view: &View,
+) -> (Option<UavAction>, Option<CachedStaticEntry>) {
     let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
+    let want_cache = words[0] == crate::descriptor::VIEW_TAG;
+    let buf_epoch_before = if want_cache {
+        crate::descriptor::host::buffer_lookup_addr(view)
+            .map(|addr| (addr, crate::shadow::buffer_epochs(addr)))
+    } else {
+        None
+    };
     let mut uav_action = None;
+    let mut cached_target = None;
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
@@ -6883,6 +7195,15 @@ fn readable_with_uav(list: &HostList, kind: ResourceType, view: &View) -> Option
                 len,
             });
         }
+        if let Some((lookup_addr, epochs)) = buf_epoch_before {
+            cached_target = Some(CachedStaticTarget::Buffer {
+                shadow: std::sync::Arc::downgrade(&shadow),
+                address,
+                len,
+                lookup_addr,
+                epochs,
+            });
+        }
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
@@ -6891,16 +7212,37 @@ fn readable_with_uav(list: &HostList, kind: ResourceType, view: &View) -> Option
                 _ => 0,
             };
             readable_texture_srv(list, *resource, first);
+            if want_cache && cached_target.is_none() {
+                let mip_deferred = placed.is_some()
+                    && crate::resource::made_copy(*resource as This).is_some_and(|c| c.base > first);
+                if !mip_deferred {
+                    cached_target = Some(CachedStaticTarget::Texture {
+                        resource: *resource,
+                        first_mip: first,
+                        unordered: false,
+                        epoch: crate::resource::tex_desc_epoch(*resource),
+                    });
+                }
+            }
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             replay_texture_uav(list, *resource);
             if uav_action.is_none() {
                 uav_action = Some(UavAction::Texture(*resource));
             }
+            if want_cache && cached_target.is_none() {
+                cached_target = Some(CachedStaticTarget::Texture {
+                    resource: *resource,
+                    first_mip: 0,
+                    unordered: true,
+                    epoch: crate::resource::tex_desc_epoch(*resource),
+                });
+            }
         }
         _ => {}
     }
-    uav_action
+    let cached_entry = cached_target.map(|target| CachedStaticEntry { kind, words, target });
+    (uav_action, cached_entry)
 }
 
 /// The pixel shaders whose draws get their slots listed
@@ -7671,6 +8013,121 @@ mod tests {
             spent_bytes: 0,
         });
         assert_eq!(saturated, (Duration::from_millis(u64::MAX), u64::MAX));
+    }
+
+    #[test]
+    fn deferred_host_resource_holds_slot_and_marks_clean_pass_dirty() {
+        use super::{CleanPassOutcome, CleanTexturePassTracker, deferred_queue_op};
+        use crate::descriptor::host::TextureQueueOp;
+
+        // 1. `Deferred` 必须生成 `Held { due: frame + most }`，绝不得提交 `Done { again: None }` 永久丢槽。
+        let op = deferred_queue_op(42, 7, 1000, 64);
+        match op {
+            TextureQueueOp::Held { index, write, due } => {
+                assert_eq!((index, write, due), (42, 7, 1064));
+            }
+            _ => panic!("Deferred must produce TextureQueueOp::Held, never Done"),
+        }
+        // 边界大帧号下饱和加法不溢出。
+        match deferred_queue_op(1, 2, u64::MAX - 5, 64) {
+            TextureQueueOp::Held { due, .. } => assert_eq!(due, u64::MAX),
+            _ => panic!("expected Held"),
+        }
+
+        // 2. 触发 `Deferred` 后立刻 `mark_dirty` 且 `refused > 0`，同帧干净跳过跟踪器绝不误标干净。
+        let mut tracker = CleanTexturePassTracker::new();
+        let dirty_before = tracker.dirty_gen();
+        tracker.mark_dirty(1000, 1);
+        assert_ne!(tracker.dirty_gen(), dirty_before);
+        tracker.finish(CleanPassOutcome {
+            frame: 1000,
+            host_id: 1,
+            baking: false,
+            served: true,
+            refused: 1,
+            room: true,
+            census_due: 1,
+            due_count: 1,
+            writes_before_due: 10,
+            writes_after: 10,
+            noted_after: false,
+            dirty_gen_before: dirty_before,
+        });
+        assert!(!tracker.can_skip(1000, 1, 10, false, false));
+    }
+
+    #[test]
+    fn fresh_table_static_cache_validates_liveness_and_epochs() {
+        use super::{TablePlan, cached_entry_from_listed, cached_static_target_valid};
+        use crate::descriptor::host::{ListViewEpoch, ResolvedTarget};
+        use victory_shader::native::{ResourceType, RootType, UsedResource};
+
+        let placed_words = [crate::descriptor::VIEW_TAG, 1, 2u32 << 30];
+        let fake_res = 0x1234_0000usize;
+        let ep = crate::resource::tex_desc_epoch(fake_res);
+
+        // 1. `mip_deferred == true` 必须拒绝缓存，防止 `FreshTable` 回退路径绕过 `want_level` 升级。
+        assert!(
+            cached_entry_from_listed(
+                ResourceType::Srv,
+                placed_words,
+                ResolvedTarget::Texture { resource: fake_res, first_mip: 0, unordered: false },
+                ListViewEpoch::Texture { resource: fake_res, epoch: ep },
+                true,
+            )
+            .is_none()
+        );
+
+        // 2. 非延迟纹理条目缓存后在同代下有效，一旦 `bump_tex_desc_epoch` 推进即刻失效触发安全回退。
+        let entry = cached_entry_from_listed(
+            ResourceType::Srv,
+            placed_words,
+            ResolvedTarget::Texture { resource: fake_res, first_mip: 0, unordered: false },
+            ListViewEpoch::Texture { resource: fake_res, epoch: ep },
+            false,
+        )
+        .expect("non-deferred texture SRV should cache");
+        assert!(cached_static_target_valid(&entry));
+        crate::resource::bump_tex_desc_epoch(fake_res);
+        assert!(!cached_static_target_valid(&entry));
+
+        // 3. 缓冲 `Weak` 失效（已回收）必须判定无效，不得解引用或跳过重查。
+        let dead_buf = cached_entry_from_listed(
+            ResourceType::Srv,
+            placed_words,
+            ResolvedTarget::Buffer {
+                shadow: std::sync::Weak::new(),
+                address: 0x2000_0000,
+                len: 256,
+            },
+            ListViewEpoch::Buffer {
+                address: 0x2000_0000,
+                epochs: crate::shadow::buffer_epochs(0x2000_0000),
+            },
+            false,
+        )
+        .expect("buffer SRV should construct");
+        assert!(!cached_static_target_valid(&dead_buf));
+
+        // 4. `TablePlan::new` 对按 8-dword 升序的非 CBV 声明置 `entries_in_slot_order = true`，乱序/非对齐置 `false`。
+        let mk = |kind, off| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: off,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        };
+        let ordered = TablePlan::new(&[mk(ResourceType::Cbv, 0), mk(ResourceType::Srv, 8), mk(ResourceType::Uav, 16)], &[]);
+        assert!(ordered.groups[0].entries_in_slot_order);
+
+        let reversed = TablePlan::new(&[mk(ResourceType::Srv, 16), mk(ResourceType::Uav, 8)], &[]);
+        assert!(!reversed.groups[0].entries_in_slot_order);
+
+        let unaligned = TablePlan::new(&[mk(ResourceType::Srv, 4)], &[]);
+        assert!(!unaligned.groups[0].entries_in_slot_order);
     }
 }
 

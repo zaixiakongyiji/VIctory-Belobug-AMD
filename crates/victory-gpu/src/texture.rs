@@ -1982,19 +1982,9 @@ pub(crate) fn unstage(resource: This) {
     drop(removed);
 }
 
-/// Where a staged title texture's memory is: address and bytes.
-pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
-    let table = STAGING.get()?;
-    let key = resource as usize;
-    let map = table.shard(key).read().unwrap_or_else(|e| e.into_inner());
-    let (at, len) = map.get(&key)?.memory();
-    Some((at as u64, len as u64))
-}
-
 /// 单次分片写锁移除并返回标题纹理的 staging 摘要，合并 `staged()` + `staged_memory()` + `unstage()`：
 /// 返回 `Some((bytes, whole, memory))`，其中 `memory` 仅在 `need_memory` 为真时返回 `Some((at, len))`；
 /// `committed` 检查与 `Arc<Staging>` 析构均在释放分片写锁后执行。
-#[allow(dead_code)]
 pub(crate) fn take_staged_info(
     resource: This,
     ask_committed: bool,

@@ -3386,10 +3386,11 @@ impl HostHeap {
             return ListedOutcome::Fallback;
         }
         let twins = self.twins.get(index as usize).is_some();
-        // 先校验帧级缓存条目是否仍有效（记录存活 + 缓冲分片代数/纹理分片代数 + Weak 缓冲未驱逐）。
+        // 先校验帧级缓存条目是否仍有效（记录存活 + 缓冲分片代数/纹理分片代数 + Weak 缓冲未驱逐）；
+        // 若此前因显存压力/上限截断跳过高 Mip（`mip_deferred`），在空间恢复后补触发一次 `want_level`。
         let mut reuse_at: Option<u32> = None;
-        let hit_valid = if let Some(existing) = views.made.get(&words) {
-            let live = super::is_view_live(words[1], words[2])
+        let hit_valid = if let Some(existing) = views.made.get_mut(&words) {
+            let mut live = super::is_view_live(words[1], words[2])
                 && match existing.epoch {
                     ListViewEpoch::None => true,
                     ListViewEpoch::Buffer { address, epochs } => {
@@ -3403,6 +3404,30 @@ impl HostHeap {
                     ResolvedTarget::Buffer { shadow, .. } => shadow.strong_count() > 0,
                     _ => true,
                 };
+            if live && existing.mip_deferred {
+                if let (
+                    ListViewEpoch::Texture { resource, epoch: prev_epoch },
+                    ResolvedTarget::Texture { first_mip, unordered: false, .. },
+                ) = (existing.epoch, &existing.resolved)
+                {
+                    let (still_valid, new_deferred) = eval_list_view_mip_retry(
+                        existing.mip_deferred,
+                        crate::resource::room_lately(),
+                        prev_epoch,
+                        || {
+                            crate::resource::want_level(resource as crate::object::This, *first_mip);
+                            (
+                                crate::resource::tex_desc_epoch(resource),
+                                crate::resource::room_lately(),
+                            )
+                        },
+                    );
+                    existing.mip_deferred = new_deferred;
+                    live = still_valid;
+                } else {
+                    existing.mip_deferred = false;
+                }
+            }
             if live {
                 true
             } else {
@@ -3542,6 +3567,7 @@ impl HostHeap {
                         epoch: ListViewEpoch::Buffer { address, epochs: buf_epochs },
                         resolved,
                         listed,
+                        mip_deferred: false,
                     },
                 );
             } else {
@@ -3564,18 +3590,7 @@ impl HostHeap {
                         (ListViewEpoch::None, Some((*res, 0, true)))
                     }
                     _ => {
-                        let ep = if let Some((address, len)) = buffer_range(resolved_view)
-                            && len > 0
-                        {
-                            let lookup_addr = if view_extent()
-                                && let Some((base, width)) = buffer_extent(resolved_view)
-                                && address >= base
-                                && address - base < width.max(1)
-                            {
-                                base
-                            } else {
-                                address
-                            };
+                        let ep = if let Some(lookup_addr) = buffer_lookup_addr(resolved_view) {
                             ListViewEpoch::Buffer {
                                 address: lookup_addr,
                                 epochs: crate::shadow::buffer_epochs(lookup_addr),
@@ -3618,6 +3633,16 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
+                // 若 `View::Placed` SRV 构造后的宿主副本首层仍低于视图期望首层（如受降级/上限约束），
+                // 标记 `mip_deferred` 以便后续 `room_lately()` 恢复时补触发 `want_level`。
+                let mip_deferred = if placed.is_some()
+                    && let Some((resource, first_mip, false)) = tex_target
+                {
+                    crate::resource::made_copy(resource as crate::object::This)
+                        .is_some_and(|copy| copy.base > first_mip)
+                } else {
+                    false
+                };
                 if reuse_at.is_none() {
                     views.next_slot = at + 2;
                 }
@@ -3631,6 +3656,7 @@ impl HostHeap {
                         epoch: view_epoch,
                         resolved,
                         listed,
+                        mip_deferred,
                     },
                 );
             }
@@ -7593,6 +7619,60 @@ mod tests {
         // Double-clear returns 0.
         assert_eq!(bits.clear_range(60, 68), 0);
     }
+
+    #[test]
+    fn list_view_mip_retry_upgrades_on_room_recovery_and_avoids_spin() {
+        // 1. 非延迟条目：零回调，直接命中。
+        let mut called = 0u32;
+        assert_eq!(
+            eval_list_view_mip_retry(false, true, 10, || {
+                called += 1;
+                (11, true)
+            }),
+            (true, false)
+        );
+        assert_eq!(called, 0);
+
+        // 2. 空间仍不足：保留 `mip_deferred = true` 等待后续重试，不触发 `want_level`。
+        assert_eq!(
+            eval_list_view_mip_retry(true, false, 10, || {
+                called += 1;
+                (11, false)
+            }),
+            (true, true)
+        );
+        assert_eq!(called, 0);
+
+        // 3. 空间恢复且 `want_level` 推进了纹理代计数：失效当前低 Mip 缓存条目，触发原位重建。
+        assert_eq!(
+            eval_list_view_mip_retry(true, true, 10, || {
+                called += 1;
+                (11, true)
+            }),
+            (false, false)
+        );
+        assert_eq!(called, 1);
+
+        // 4. 空间恢复但未推进代数（如受 `over_cap` 上限约束）且空间仍为真：保持命中并清 `mip_deferred` 防止死循环重调。
+        assert_eq!(
+            eval_list_view_mip_retry(true, true, 10, || {
+                called += 1;
+                (10, true)
+            }),
+            (true, false)
+        );
+        assert_eq!(called, 2);
+
+        // 5. 并发瞬间空间回落为假导致未升清：保留 `mip_deferred = true` 以便空间再次恢复时重试。
+        assert_eq!(
+            eval_list_view_mip_retry(true, true, 10, || {
+                called += 1;
+                (10, false)
+            }),
+            (true, true)
+        );
+        assert_eq!(called, 3);
+    }
 }
 
 /// 全局预烘焙只读非着色器可见空描述符堆（消除 `make_null`/`clear_twin` 热路径重复 `CreateShaderResourceView`）。
@@ -7694,9 +7774,51 @@ impl CopyBatch {
     }
 }
 
+/// 计算非常量缓冲视图对应的 `shadow::buffer_epochs` 查表基址，供 `ListViews` 与 `FreshTable` 共享一致的失效口径。
+pub(crate) fn buffer_lookup_addr(view: &View) -> Option<u64> {
+    let (address, len) = buffer_range(view)?;
+    if len == 0 {
+        return None;
+    }
+    let lookup_addr = if view_extent()
+        && let Some((base, width)) = buffer_extent(view)
+        && address >= base
+        && address - base < width.max(1)
+    {
+        base
+    } else {
+        address
+    };
+    Some(lookup_addr)
+}
+
+/// 判定 `ListViews` 命中带有 `mip_deferred` 标记的纹理视图时是否应补触发 `want_level`：
+/// 返回 `(still_valid, new_mip_deferred)`：
+/// - 空间仍不足：保持命中有效并保留 `mip_deferred = true` 等待后续重试；
+/// - 空间已恢复且 `want_level` 推进了 `tex_desc_epoch`：返回 `(false, false)` 触发原位高 Mip 重建；
+/// - 空间已恢复但 `want_level` 未推进代数（如受 `over_cap` 封顶）：若复查仍 `room_after` 则清 `mip_deferred = false` 避免同帧死循环重调。
+fn eval_list_view_mip_retry(
+    mip_deferred: bool,
+    room_before: bool,
+    prev_epoch: u64,
+    retry: impl FnOnce() -> (u64, bool),
+) -> (bool, bool) {
+    if !mip_deferred || !room_before {
+        return (true, mip_deferred);
+    }
+    let (epoch_after, room_after) = retry();
+    if epoch_after != prev_epoch {
+        (false, false)
+    } else if room_after {
+        (true, false)
+    } else {
+        (true, true)
+    }
+}
+
 /// 帧级 `ListViews` 条目的零锁失效校验凭证。
 #[derive(Clone, Copy)]
-enum ListViewEpoch {
+pub(crate) enum ListViewEpoch {
     None,
     Buffer {
         address: u64,
@@ -7765,6 +7887,8 @@ struct ListView {
     epoch: ListViewEpoch,
     resolved: ResolvedTarget,
     listed: Listed,
+    /// 首次构造 `View::Placed` SRV 时副本首层高于视图首层（如受降级/上限延迟升清），需在显存恢复后补调 `want_level`。
+    mip_deferred: bool,
 }
 
 /// 帧级持久化线程局部 CPU 描述符缓存（每帧清空、紧急内存回收时立即清空、槽满前自动安全刷批回绕），
@@ -7820,6 +7944,13 @@ impl ListViews {
         if let Some(made) = self.made.get_mut(&words) {
             made.listed = listed;
         }
+    }
+
+    /// 取回帧级缓存条目中已预解析的底层目标、失效凭证与 `mip_deferred` 标志，供 `FreshTable` 构造静态回退缓存。
+    #[inline]
+    pub(crate) fn resolved_entry(&self, words: [u32; 3]) -> Option<(ResolvedTarget, ListViewEpoch, bool)> {
+        let made = self.made.get(&words)?;
+        Some((made.resolved.clone(), made.epoch, made.mip_deferred))
     }
 }
 

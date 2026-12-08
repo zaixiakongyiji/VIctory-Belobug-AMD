@@ -3669,7 +3669,6 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
 /// 面向 `draw::heap_textures` 等调用方的宿主纹理获取结果，
 /// 显式区分已就绪资源、显存高压暂缓（`Deferred`，必须重试而不得标记完成丢弃）与真正无资源（`None`）。
 #[cfg(windows)]
-#[allow(dead_code)]
 pub(crate) enum HostResourceOutcome {
     Made(windows::Win32::Graphics::Direct3D12::ID3D12Resource),
     Deferred,
@@ -3678,7 +3677,6 @@ pub(crate) enum HostResourceOutcome {
 
 /// 完整结果版本的 [`host_resource`]，供上层在显存高压缺连续空洞时安全暂挂重试而非静默丢槽。
 #[cfg(windows)]
-#[allow(dead_code)]
 pub(crate) fn host_resource_outcome(this: This) -> HostResourceOutcome {
     if this.is_null() {
         return HostResourceOutcome::None;

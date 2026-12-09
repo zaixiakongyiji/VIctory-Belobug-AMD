@@ -1940,14 +1940,25 @@ impl CleanTexturePassTracker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonBakeGateState {
+    /// 同帧同堆已完成非烘焙扫描（或已消耗续跑额度），后续同帧非烘焙直接跳过。
+    Done,
+    /// `early_textures` 因预算提前截断且仍有真实 `fresh`/`partly` 积压时，
+    /// 授予 `heap_buffers` 单次有界续跑的剩余毫秒预算。
+    Remaining(u64),
+}
+
 struct HeapTexGateState {
     running: bool,
-    /// 同帧同堆已执行过实质非烘焙 `due` 扫描的 `(frame, host_id)`，防 `early_textures` 与 `heap_buffers` 同帧双扫。
-    non_bake_scanned: Option<(u64, usize)>,
+    /// 同帧同堆的非烘焙扫描门控状态：`(frame, host_id, state)`。
+    non_bake_frame: Option<(u64, usize, NonBakeGateState)>,
 }
 
 /// 非阻塞并发门控与同帧非烘焙去重器：
-/// - 非烘焙态并发冲突或同帧同堆已扫描时立即返回 `None`（调用方仅执行轻量 `remade+flip`）；
+/// - 正常排空或无 `fresh`/`partly` 积压时记为 `Done`，同帧后续非烘焙立即跳过（零双扫）；
+/// - 若 `early_textures` 触达预算且仍有真实 `fresh`/`partly` 积压，可移交单次 `Remaining(rem_ms)` 续跑，
+///   续跑进入后在释放时无条件转为 `Done`，保证单帧至多续跑一次且总耗时受单帧上限严格约束；
 /// - 烘焙态（`baking == true`）100% 串行等待并忽略非烘焙去重，零画质妥协。
 struct HeapTexGate {
     state: std::sync::Mutex<HeapTexGateState>,
@@ -1956,7 +1967,8 @@ struct HeapTexGate {
 
 struct HeapTexGuard<'a> {
     gate: &'a HeapTexGate,
-    mark_non_bake: Option<(u64, usize)>,
+    remaining_ms: Option<u64>,
+    mark_non_bake: Option<(u64, usize, NonBakeGateState)>,
 }
 
 impl HeapTexGate {
@@ -1964,7 +1976,7 @@ impl HeapTexGate {
         Self {
             state: std::sync::Mutex::new(HeapTexGateState {
                 running: false,
-                non_bake_scanned: None,
+                non_bake_frame: None,
             }),
             done: std::sync::Condvar::new(),
         }
@@ -1977,20 +1989,49 @@ impl HeapTexGate {
                 st = self.done.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             st.running = true;
-            return Some(HeapTexGuard { gate: self, mark_non_bake: None });
+            return Some(HeapTexGuard { gate: self, remaining_ms: None, mark_non_bake: None });
         }
-        if st.running || st.non_bake_scanned == Some((frame, host_id)) {
+        if st.running {
             return None;
         }
-        st.running = true;
-        Some(HeapTexGuard { gate: self, mark_non_bake: None })
+        match st.non_bake_frame {
+            Some((f, h, NonBakeGateState::Done)) if f == frame && h == host_id => None,
+            Some((f, h, NonBakeGateState::Remaining(rem))) if f == frame && h == host_id => {
+                st.running = true;
+                // 续跑通道释放时无条件锁定为 `Done`，确保单帧至多一次有界续跑。
+                Some(HeapTexGuard {
+                    gate: self,
+                    remaining_ms: Some(rem),
+                    mark_non_bake: Some((frame, host_id, NonBakeGateState::Done)),
+                })
+            }
+            _ => {
+                st.running = true;
+                Some(HeapTexGuard { gate: self, remaining_ms: None, mark_non_bake: None })
+            }
+        }
     }
 }
 
 impl HeapTexGuard<'_> {
     #[inline]
+    fn remaining_ms(&self) -> Option<u64> {
+        self.remaining_ms
+    }
+
+    #[inline]
     fn mark_non_bake_scanned(&mut self, frame: u64, host_id: usize) {
-        self.mark_non_bake = Some((frame, host_id));
+        self.mark_non_bake = Some((frame, host_id, NonBakeGateState::Done));
+    }
+
+    #[inline]
+    fn mark_non_bake_remaining(&mut self, frame: u64, host_id: usize, rem_ms: u64) {
+        let state = if rem_ms > 0 && self.remaining_ms.is_none() {
+            NonBakeGateState::Remaining(rem_ms)
+        } else {
+            NonBakeGateState::Done
+        };
+        self.mark_non_bake = Some((frame, host_id, state));
     }
 }
 
@@ -1999,7 +2040,7 @@ impl Drop for HeapTexGuard<'_> {
         let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
         st.running = false;
         if let Some(k) = self.mark_non_bake {
-            st.non_bake_scanned = Some(k);
+            st.non_bake_frame = Some(k);
         }
         self.gate.done.notify_all();
     }
@@ -2009,10 +2050,59 @@ static HEAP_TEX_GATE: HeapTexGate = HeapTexGate::new();
 
 /// 非烘焙态同步 `heap_textures` 默认单轮时间预算（毫秒），避免在 `VICTORY_THIN` 线程制造数百毫秒卡顿。
 const DEFAULT_TEXTURE_STAGE_MS: u64 = 24;
+/// 低帧率（`frame_time_ms >= 60 ms`）且非受限内存主机（`!limited_host_ram`）下的非烘焙追赶上限（毫秒）。
+const LOW_FPS_TEXTURE_STAGE_MS: u64 = 32;
+/// 启用低帧率自适应追赶上限的帧耗门槛（毫秒）。
+const LOW_FPS_FRAME_MS_THRESHOLD: u64 = 60;
+/// 触发 `early_textures` 追赶升级与 `fresh` 追赶放大的真实 `partly + fresh` 积压门槛。
+const EARLY_CATCHUP_FRESH_THRESHOLD: usize = 256;
 /// 烘焙态（`baking == true`）默认单轮时间预算（毫秒），维持加载与建世阶段的高吞吐。
 const BAKE_TEXTURE_STAGE_MS: u64 = 250;
 /// 触发 `catchup` 吞吐放大的到期槽位阈值。
 const TEXTURE_CATCHUP_THRESHOLD: usize = 1024;
+/// `texture::ahead` 路径延迟同步 `fingerprint()` 的突发 `fresh_due` 门槛。
+const AHEAD_DEFER_FP_FRESH_THRESHOLD: usize = 512;
+/// 延迟指纹复查的非零偶数哨兵值：真实 `texture::fingerprint()` 恒设 bit 0（奇数），`0` 表示无复查，
+/// 因此 `2` 在数学上绝不与有效指纹或无复查碰撞。
+const DEFERRED_RECHECK_FINGERPRINT: u64 = 2;
+
+/// 计算非烘焙态的单帧自适应时间预算上限：
+/// 16–32 GiB 受限内存主机（`limited_host_ram == true`）严守 `<= 24 ms`；
+/// 仅在非受限内存且低帧率（`frame_time_ms >= 60 ms`）时温和提升至 `32 ms`。
+#[inline]
+fn adaptive_non_bake_stage_ms(frame_time_ms: u64, limited_host_ram: bool) -> u64 {
+    if !limited_host_ram && frame_time_ms >= LOW_FPS_FRAME_MS_THRESHOLD {
+        LOW_FPS_TEXTURE_STAGE_MS
+    } else {
+        DEFAULT_TEXTURE_STAGE_MS
+    }
+}
+
+/// 判定 `texture::ahead` 突发上传是否可将 `48 KiB` 同步 `fingerprint()` 延迟至下次安全复查窗口：
+/// 仅对非烘焙、非就地变更、非跨虚拟地址别名、启用 `unchanged()` 校验且 `fresh_due >= 512` 的 `ahead` 生效。
+#[inline]
+fn should_defer_ahead_fingerprint(
+    is_ahead: bool,
+    fresh_due: usize,
+    baking: bool,
+    changed_in_place: bool,
+    aliased: bool,
+    same_check_on: bool,
+) -> bool {
+    is_ahead
+        && same_check_on
+        && !baking
+        && !changed_in_place
+        && !aliased
+        && fresh_due >= AHEAD_DEFER_FP_FRESH_THRESHOLD
+}
+
+/// 与 `texture::unchanged` 保持一致的 `VICTORY_TEXTURE_SAME` 开关读取。
+#[inline]
+fn texture_same_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0"))
+}
 
 /// `heap_textures` 单轮时间与字节预算的计算输入。
 #[derive(Clone, Copy, Debug)]
@@ -2021,29 +2111,49 @@ struct HeapTextureBudgetInput {
     explicit_span_ms: Option<u64>,
     catchup: bool,
     on_time: usize,
+    fresh_due: usize,
+    frame_time_ms: u64,
+    limited_host_ram: bool,
     baking: bool,
     pass_budget: Option<(u64, u64, bool)>,
     spent_bytes: u64,
+    remaining_ms: Option<u64>,
 }
 
 /// 计算单轮 `heap_textures` 的 `(时间上限, 字节上限)`：
-/// - 若存在 `early_textures` 传入的 `pass_budget`（含烘焙 1500 ms / 2 GiB 与首绘 12 ms / 64 MiB），直接采用；
+/// - `early_textures` 传入 `pass_budget` 时：烘焙与常规/纯僵尸帧沿用原值；
+///   若为非烘焙且 `catchup && fresh_due >= 256`，将 `early_textures` 升级至自适应预算
+///   （默认 `24 ms`，低帧率非受限内存 `32 ms`，16 GB 主机严守 `<= 24 ms`）与 3× 字节上限，避免积压饿死；
 /// - `baking == true` 保留既有 250 ms 默认上限及 `catchup` 3× 时间/字节放大，绝不拖慢进图加载；
-/// - 非烘焙态默认收敛至 `DEFAULT_TEXTURE_STAGE_MS`（24 ms），若用户显式设置 `VICTORY_TEXTURE_STAGE_MS` 则尊重其值，
-///   且 `catchup && on_time >= 1024` 仅放大字节上限 `per_frame_bytes * 3`，不再将时间上限暴乘至 750 ms。
+/// - `heap_buffers` 续跑携带 `remaining_ms` 时严格钳位至剩余毫秒，确保单帧总耗时不超过单帧上限。
 fn heap_texture_pass_budget(input: HeapTextureBudgetInput) -> (std::time::Duration, u64) {
-    if let Some((ms, bytes, _)) = input.pass_budget {
+    let adaptive_ms = adaptive_non_bake_stage_ms(input.frame_time_ms, input.limited_host_ram);
+    if let Some((ms, bytes, is_bake)) = input.pass_budget {
+        if !is_bake && input.catchup && input.fresh_due >= EARLY_CATCHUP_FRESH_THRESHOLD {
+            let cap_ms = input.explicit_span_ms.map_or(adaptive_ms, |e| e.min(adaptive_ms));
+            let upgraded_ms = ms.max(cap_ms);
+            let upgraded_bytes = input
+                .spent_bytes
+                .saturating_add(bytes)
+                .max(input.per_frame_bytes.saturating_mul(3));
+            return (std::time::Duration::from_millis(upgraded_ms), upgraded_bytes);
+        }
         return (
             std::time::Duration::from_millis(ms),
             input.spent_bytes.saturating_add(bytes),
         );
     }
+    let catchup_on = input.catchup
+        && (input.on_time >= TEXTURE_CATCHUP_THRESHOLD
+            || input.fresh_due >= EARLY_CATCHUP_FRESH_THRESHOLD);
     let base_ms = input.explicit_span_ms.unwrap_or(if input.baking {
         BAKE_TEXTURE_STAGE_MS
+    } else if input.catchup && input.fresh_due >= EARLY_CATCHUP_FRESH_THRESHOLD {
+        adaptive_ms
     } else {
         DEFAULT_TEXTURE_STAGE_MS
     });
-    let (bytes, span_ms) = if input.catchup && input.on_time >= TEXTURE_CATCHUP_THRESHOLD {
+    let (bytes, mut span_ms) = if catchup_on {
         let span_ms = if input.baking {
             base_ms.saturating_mul(3)
         } else {
@@ -2053,6 +2163,11 @@ fn heap_texture_pass_budget(input: HeapTextureBudgetInput) -> (std::time::Durati
     } else {
         (input.per_frame_bytes, base_ms)
     };
+    if !input.baking
+        && let Some(rem) = input.remaining_ms
+    {
+        span_ms = span_ms.min(rem);
+    }
     (std::time::Duration::from_millis(span_ms), bytes)
 }
 
@@ -4063,17 +4178,14 @@ impl State {
         }
         // 在拉取 `due` 之前采样写序号，用于本轮结束时判定期间是否发生并发写入。
         let writes_before_due = host.texture_news().0;
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        let (mut due, census, fresh_due) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
-        if !baking && on_time > 0 {
-            tex_gate.mark_non_bake_scanned(frame, host_id);
-        }
         if baking {
             let known: std::collections::HashSet<u32> = due.iter().map(|d| d.index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+            let (ahead, _, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
             due.extend(ahead.into_iter().filter(|d| !known.contains(&d.index)));
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
@@ -4093,13 +4205,15 @@ impl State {
         static PASSED: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
         let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
+        let current_frame_ms = frame_ms(frame, now);
         // (`took` is since the last pass, of any heap and list: several a
         // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
         // second; `VICTORY_TEXTURE_LOOK_MS` counts by the frame's time.)
         let most = match look_ms() {
-            Some(ms) => (ms / frame_ms(frame, now)).clamp(1, 256),
+            Some(ms) => (ms / current_frame_ms).clamp(1, 256),
             None => (4000 / took).clamp(16, 256),
         };
+        let zombie_most = crate::descriptor::host::zombie_look_cap(current_frame_ms);
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -4111,9 +4225,9 @@ impl State {
             user_data: 0,
             slot: 0,
         };
-        // 同步扫描受单轮时间预算约束：非烘焙态默认收敛至 24 ms，显式设置 `VICTORY_TEXTURE_STAGE_MS` 时尊重该值；
-        // `catchup`（`VICTORY_TEXTURE_CATCHUP != 0` 且 `on_time >= 1024`）在非烘焙态仅将字节上限放大 3×，
-        // 不再把同步时间上限乘 3 暴涨至 750 ms，未完槽位自然顺延至后续帧继续上传。
+        // 同步扫描受单轮时间预算约束：非烘焙态默认收敛至 24 ms（低帧率非受限内存可自适应放宽至 32 ms），
+        // 显式设置 `VICTORY_TEXTURE_STAGE_MS` 时尊重该值；存在真实 `fresh`/`partly` 积压时允许追赶升级
+        // 或单次有界续跑，不再把非烘焙同步时间暴乘至 750 ms。
         static SPAN_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         let explicit_span_ms = *SPAN_MS.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_STAGE_MS")
@@ -4122,19 +4236,27 @@ impl State {
         });
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
+        let limited_ram = crate::residency::limited_host_ram();
+        let pass_budget = PASS_BUDGET.get();
+        let is_early_pass = pass_budget.is_some_and(|(_, _, bake)| !bake);
+        let remaining_ms = tex_gate.remaining_ms();
         let (span, bytes_at_most) = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms,
             catchup,
             on_time,
+            fresh_due,
+            frame_time_ms: current_frame_ms,
+            limited_host_ram: limited_ram,
             baking,
-            pass_budget: PASS_BUDGET.get(),
+            pass_budget,
             spent_bytes: SPENT.load(Ordering::Relaxed),
+            remaining_ms,
         });
         // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox: the frame's ceiling while
         // the system is short of memory, after the catch-up and early budgets;
         // not for a bake, which samples its textures at once.)
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let required = pass_budget.is_some_and(|(_, _, bake)| bake);
         let bytes_at_most = if required || asked.is_some() {
             bytes_at_most
         } else {
@@ -4142,7 +4264,7 @@ impl State {
                 bytes_at_most,
                 crate::residency::pressured(),
                 crate::residency::critical_commit(),
-                crate::residency::limited_host_ram(),
+                limited_ram,
                 crate::texture::live_staging_bytes(),
             )
         };
@@ -4152,6 +4274,8 @@ impl State {
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
+        let mut budget_truncated = false;
+        let same_check_on = texture_same_enabled();
         let mut pass_cache = HeapTexturePassCache::default();
         let mut queue_ops: Vec<crate::descriptor::host::TextureQueueOp> = Vec::with_capacity(due.len().min(512));
         for item in due {
@@ -4159,62 +4283,70 @@ impl State {
                 (item.index, item.write, item.checked, item.mapped, item.since);
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
+                budget_truncated = true;
                 break;
             }
             let mut again_in = RECHECK_FRAMES[0];
             let mut changed_in_place = false;
+            let mut deferred_recheck = false;
             if let Some(mut checked) = initial_checked {
-                let TextureRecheck { address: at, bytes: len, fingerprint, unchanged_looks, uploaded, .. } =
-                    checked;
-                if pass_cache.fingerprint(at, len, crate::texture::fingerprint) == fingerprint {
-                    HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match next_recheck_after_unchanged(unchanged_looks, checked.changed_in_place, || {
-                        pass_cache.is_aliased(at, len, |start, end| {
-                            !crate::inplace::shown_elsewhere(start, end).is_empty()
-                        })
-                    }) {
-                        Some((looks, wait)) => {
-                            checked.unchanged_looks = looks;
-                            queue_ops.push(crate::descriptor::host::TextureQueueOp::Recheck {
+                if checked.fingerprint == DEFERRED_RECHECK_FINGERPRINT {
+                    // `texture::ahead` 突发期延迟了同步指纹采集：转入下方 `unchanged()` 核对 `copy.holds`，
+                    // 确认未变后再采实指纹并开启完整复查链；若期间就地变更则自动触发重传，零漏检、零误报。
+                    deferred_recheck = true;
+                } else {
+                    let TextureRecheck { address: at, bytes: len, fingerprint, unchanged_looks, uploaded, .. } =
+                        checked;
+                    if pass_cache.fingerprint(at, len, crate::texture::fingerprint) == fingerprint {
+                        HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                        match next_recheck_after_unchanged(unchanged_looks, checked.changed_in_place, || {
+                            pass_cache.is_aliased(at, len, |start, end| {
+                                !crate::inplace::shown_elsewhere(start, end).is_empty()
+                            })
+                        }) {
+                            Some((looks, wait)) => {
+                                checked.unchanged_looks = looks;
+                                queue_ops.push(crate::descriptor::host::TextureQueueOp::Recheck {
+                                    index,
+                                    write,
+                                    due: frame + wait,
+                                    checked,
+                                });
+                            }
+                            None => queue_ops.push(crate::descriptor::host::TextureQueueOp::Done {
                                 index,
                                 write,
-                                due: frame + wait,
-                                checked,
-                            });
+                                again: None,
+                            }),
                         }
-                        None => queue_ops.push(crate::descriptor::host::TextureQueueOp::Done {
-                            index,
-                            write,
-                            again: None,
-                        }),
+                        continue;
                     }
-                    continue;
-                }
-                changed_in_place = true;
-                pass_cache.invalidate_range(at, len);
-                if recheck_soon() {
-                    again_in = 1;
-                }
-                let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
-                    // Whether its pages are the title's at other addresses
-                    // too: what is written there is told of there alone.
-                    let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
-                    let first = heap.handle(index).and_then(crate::descriptor::view).map_or(0, |view| match view {
-                        View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
-                        _ => 0,
-                    });
-                    tracing::warn!(
-                        first_level = first,
-                        blocks_shown_elsewhere = elsewhere.len(),
-                        slot = index,
-                        address = format_args!("{at:#x}"),
-                        bytes = len,
-                        frames_after_upload = frame.saturating_sub(uploaded),
-                        looks = unchanged_looks,
-                        changed = n + 1,
-                        "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
-                    );
+                    changed_in_place = true;
+                    pass_cache.invalidate_range(at, len);
+                    if recheck_soon() {
+                        again_in = 1;
+                    }
+                    let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
+                    if n < 200 || n.is_multiple_of(1000) {
+                        // Whether its pages are the title's at other addresses
+                        // too: what is written there is told of there alone.
+                        let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
+                        let first = heap.handle(index).and_then(crate::descriptor::view).map_or(0, |view| match view {
+                            View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
+                            _ => 0,
+                        });
+                        tracing::warn!(
+                            first_level = first,
+                            blocks_shown_elsewhere = elsewhere.len(),
+                            slot = index,
+                            address = format_args!("{at:#x}"),
+                            bytes = len,
+                            frames_after_upload = frame.saturating_sub(uploaded),
+                            looks = unchanged_looks,
+                            changed = n + 1,
+                            "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
+                        );
+                    }
                 }
             }
             let schedule_recheck = |pass_cache: &mut HeapTexturePassCache,
@@ -4222,7 +4354,8 @@ impl State {
                                     address: u64,
                                     bytes: u64,
                                     already_shown_same: bool,
-                                    refresh_fp: bool| {
+                                    refresh_fp: bool,
+                                    is_ahead: bool| {
                 // 物理页存在跨虚拟地址别名时前置标记 `changed_in_place`，确保 4 帧内复查。
                 let aliased = !changed_in_place
                     && pass_cache.is_aliased(address, bytes, |start, end| {
@@ -4230,7 +4363,16 @@ impl State {
                     });
                 let (unchanged_looks, wait, mark_changed) =
                     recheck_schedule_plan(already_shown_same, aliased, changed_in_place, baking, again_in);
-                let fingerprint = if refresh_fp {
+                let fingerprint = if should_defer_ahead_fingerprint(
+                    is_ahead,
+                    fresh_due,
+                    baking,
+                    changed_in_place,
+                    aliased,
+                    same_check_on,
+                ) {
+                    DEFERRED_RECHECK_FINGERPRINT
+                } else if refresh_fp {
                     pass_cache.refresh_fingerprint(address, bytes, crate::texture::fingerprint)
                 } else {
                     pass_cache.fingerprint(address, bytes, crate::texture::fingerprint)
@@ -4270,6 +4412,7 @@ impl State {
                         write,
                         frame,
                         most,
+                        zombie_most,
                     });
                     continue;
                 }
@@ -4283,6 +4426,7 @@ impl State {
                             write,
                             frame,
                             most,
+                            zombie_most,
                         });
                         continue;
                     }
@@ -4455,6 +4599,25 @@ impl State {
                 });
                 continue;
             }
+            // 若本槽系突发期延迟指纹的 `texture::ahead` 复查，且后台拷贝仍在途中（`ahead == PENDING`），
+            // 直接续排下次复查，避免重复挂接 `ahead::take` 或丢失复查链。
+            if deferred_recheck
+                && !crate::texture::ahead::there(resource)
+                && crate::resource::made_copy(resource).is_some_and(|copy| {
+                    let st = copy.ahead.load(Ordering::Acquire);
+                    st != crate::texture::ahead::NONE && st != crate::texture::ahead::LISTED
+                })
+            {
+                if let Some(checked) = initial_checked {
+                    queue_ops.push(crate::descriptor::host::TextureQueueOp::Recheck {
+                        index,
+                        write,
+                        due: frame + RECHECK_FRAMES[0],
+                        checked,
+                    });
+                }
+                continue;
+            }
             let tabled = crate::texture::is_staged(resource);
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
@@ -4483,9 +4646,9 @@ impl State {
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                let already_shown_same = !baking && !changed_in_place && !shows_other && !late && was_made_from;
+                let already_shown_same = !baking && !changed_in_place && !deferred_recheck && !shows_other && !late && was_made_from;
                 match memory {
-                    Some((at, len)) => schedule_recheck(&mut pass_cache, &mut queue_ops, at, len, already_shown_same, false),
+                    Some((at, len)) => schedule_recheck(&mut pass_cache, &mut queue_ops, at, len, already_shown_same, false, false),
                     None => queue_ops.push(crate::descriptor::host::TextureQueueOp::Done {
                         index,
                         write,
@@ -4565,6 +4728,9 @@ impl State {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .mark_dirty(frame, host_id);
+                if !baking && on_time > 0 {
+                    tex_gate.mark_non_bake_scanned(frame, host_id);
+                }
                 return;
             }
             let (bytes, whole, raw_memory) = if tabled {
@@ -4601,7 +4767,9 @@ impl State {
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             crate::phase2_prof::inc(crate::phase2_prof::c::HT_UPLOADED);
             match memory {
-                Some((at, len)) => schedule_recheck(&mut pass_cache, &mut queue_ops, at, len, false, true),
+                Some((at, len)) => {
+                    schedule_recheck(&mut pass_cache, &mut queue_ops, at, len, false, true, ahead.is_some())
+                }
                 None => queue_ops.push(crate::descriptor::host::TextureQueueOp::Done {
                     index,
                     write,
@@ -4610,6 +4778,30 @@ impl State {
             }
         }
         host.commit_texture_queue_ops(&queue_ops);
+        if !baking && on_time > 0 {
+            let full_bytes_cap = if catchup
+                && (on_time >= TEXTURE_CATCHUP_THRESHOLD || fresh_due >= EARLY_CATCHUP_FRESH_THRESHOLD)
+            {
+                per_frame.saturating_mul(3)
+            } else {
+                per_frame
+            };
+            if is_early_pass
+                && !served
+                && budget_truncated
+                && fresh_due > 0
+                && remaining_ms.is_none()
+                && SPENT.load(Ordering::Relaxed) < full_bytes_cap
+            {
+                let frame_cap_ms = explicit_span_ms
+                    .unwrap_or_else(|| adaptive_non_bake_stage_ms(current_frame_ms, limited_ram));
+                let used_ms = began.elapsed().as_millis() as u64;
+                let rem_ms = frame_cap_ms.saturating_sub(used_ms);
+                tex_gate.mark_non_bake_remaining(frame, host_id, rem_ms);
+            } else {
+                tex_gate.mark_non_bake_scanned(frame, host_id);
+            }
+        }
         let (writes_after, noted_after) = host.texture_news();
         if baking && served {
             BAKE_SERVED.store(writes_after + 1, Ordering::Relaxed);
@@ -8060,10 +8252,12 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BAKE_TEXTURE_STAGE_MS, CleanPassOutcome, CleanTexturePassTracker, DEFAULT_TEXTURE_STAGE_MS,
-        HeapTextureBudgetInput, HeapTexturePassCache, TEXTURE_CATCHUP_THRESHOLD,
+        AHEAD_DEFER_FP_FRESH_THRESHOLD, BAKE_TEXTURE_STAGE_MS, CleanPassOutcome,
+        CleanTexturePassTracker, DEFAULT_TEXTURE_STAGE_MS, DEFERRED_RECHECK_FINGERPRINT,
+        EARLY_CATCHUP_FRESH_THRESHOLD, HeapTextureBudgetInput, HeapTexturePassCache,
+        LOW_FPS_FRAME_MS_THRESHOLD, LOW_FPS_TEXTURE_STAGE_MS, TEXTURE_CATCHUP_THRESHOLD,
         heap_texture_pass_budget, next_recheck_after_unchanged, next_texture_recheck,
-        recheck_schedule_plan, staging_budget_per_frame,
+        recheck_schedule_plan, should_defer_ahead_fingerprint, staging_budget_per_frame,
     };
 
     #[test]
@@ -8452,9 +8646,13 @@ mod tests {
             explicit_span_ms: None,
             catchup: true,
             on_time: TEXTURE_CATCHUP_THRESHOLD - 1,
+            fresh_due: 0,
+            frame_time_ms: 16,
+            limited_host_ram: false,
             baking: false,
             pass_budget: None,
             spent_bytes: 0,
+            remaining_ms: None,
         });
         assert_eq!(normal, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame));
         assert!(normal.0 <= Duration::from_millis(32));
@@ -8465,9 +8663,13 @@ mod tests {
             explicit_span_ms: None,
             catchup: true,
             on_time: TEXTURE_CATCHUP_THRESHOLD,
+            fresh_due: 0,
+            frame_time_ms: 16,
+            limited_host_ram: false,
             baking: false,
             pass_budget: None,
             spent_bytes: 0,
+            remaining_ms: None,
         });
         assert_eq!(
             non_bake_catchup,
@@ -8481,9 +8683,13 @@ mod tests {
             explicit_span_ms: None,
             catchup: false,
             on_time: 4096,
+            fresh_due: 1024,
+            frame_time_ms: 100,
+            limited_host_ram: false,
             baking: false,
             pass_budget: None,
             spent_bytes: 0,
+            remaining_ms: None,
         });
         assert_eq!(catchup_off, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame));
 
@@ -8494,9 +8700,13 @@ mod tests {
                 explicit_span_ms: Some(explicit),
                 catchup: true,
                 on_time: 512,
+                fresh_due: 0,
+                frame_time_ms: 16,
+                limited_host_ram: false,
                 baking: false,
                 pass_budget: None,
                 spent_bytes: 0,
+                remaining_ms: None,
             });
             assert_eq!(plain, (Duration::from_millis(explicit), per_frame));
 
@@ -8505,9 +8715,13 @@ mod tests {
                 explicit_span_ms: Some(explicit),
                 catchup: true,
                 on_time: 2048,
+                fresh_due: 0,
+                frame_time_ms: 16,
+                limited_host_ram: false,
                 baking: false,
                 pass_budget: None,
                 spent_bytes: 0,
+                remaining_ms: None,
             });
             assert_eq!(burst, (Duration::from_millis(explicit), per_frame * 3));
         }
@@ -8518,9 +8732,13 @@ mod tests {
             explicit_span_ms: None,
             catchup: true,
             on_time: 512,
+            fresh_due: 0,
+            frame_time_ms: 16,
+            limited_host_ram: false,
             baking: true,
             pass_budget: None,
             spent_bytes: 0,
+            remaining_ms: None,
         });
         assert_eq!(bake_plain, (Duration::from_millis(BAKE_TEXTURE_STAGE_MS), per_frame));
 
@@ -8529,9 +8747,13 @@ mod tests {
             explicit_span_ms: None,
             catchup: true,
             on_time: 2048,
+            fresh_due: 0,
+            frame_time_ms: 16,
+            limited_host_ram: false,
             baking: true,
             pass_budget: None,
             spent_bytes: 0,
+            remaining_ms: None,
         });
         assert_eq!(
             bake_catchup,
@@ -8543,21 +8765,29 @@ mod tests {
             explicit_span_ms: Some(100),
             catchup: true,
             on_time: 2048,
+            fresh_due: 0,
+            frame_time_ms: 16,
+            limited_host_ram: false,
             baking: true,
             pass_budget: None,
             spent_bytes: 0,
+            remaining_ms: None,
         });
         assert_eq!(bake_explicit, (Duration::from_millis(300), per_frame * 3));
 
-        // 5. early_textures 显式 pass_budget 保持最高优先级（含烘焙 1500 ms / 2 GiB 与首绘 12 ms / 64 MiB）。
+        // 5. early_textures 显式 pass_budget：烘焙与纯僵尸帧保持原值；真实 fresh 积压 (>=256) 时升级防饿死。
         let early_bake = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: Some(16),
             catchup: true,
             on_time: 4096,
+            fresh_due: 1024,
+            frame_time_ms: 100,
+            limited_host_ram: false,
             baking: true,
             pass_budget: Some((1500, 2 << 30, true)),
             spent_bytes: 32 * MIB,
+            remaining_ms: None,
         });
         assert_eq!(early_bake, (Duration::from_millis(1500), (2 << 30) + 32 * MIB));
 
@@ -8566,11 +8796,78 @@ mod tests {
             explicit_span_ms: Some(100),
             catchup: true,
             on_time: 4096,
+            fresh_due: 0,
+            frame_time_ms: 16,
+            limited_host_ram: false,
             baking: false,
             pass_budget: Some((12, 64 * MIB, false)),
             spent_bytes: 10 * MIB,
+            remaining_ms: None,
         });
         assert_eq!(early_first, (Duration::from_millis(12), 74 * MIB));
+
+        // 5b. 真实 fresh >= 256 突发时：非受限内存正常帧升级至 24 ms，低帧率 (>=60 ms) 放宽至 32 ms；
+        //     16 GB 受限内存（limited_host_ram = true）即便低帧率也严守 <= 24 ms！
+        let early_surge_60fps = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: None,
+            catchup: true,
+            on_time: EARLY_CATCHUP_FRESH_THRESHOLD,
+            fresh_due: EARLY_CATCHUP_FRESH_THRESHOLD,
+            frame_time_ms: 16,
+            limited_host_ram: false,
+            baking: false,
+            pass_budget: Some((12, 64 * MIB, false)),
+            spent_bytes: 0,
+            remaining_ms: None,
+        });
+        assert_eq!(early_surge_60fps, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame * 3));
+
+        let early_surge_low_fps = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: None,
+            catchup: true,
+            on_time: 600,
+            fresh_due: EARLY_CATCHUP_FRESH_THRESHOLD,
+            frame_time_ms: LOW_FPS_FRAME_MS_THRESHOLD,
+            limited_host_ram: false,
+            baking: false,
+            pass_budget: Some((12, 64 * MIB, false)),
+            spent_bytes: 0,
+            remaining_ms: None,
+        });
+        assert_eq!(early_surge_low_fps, (Duration::from_millis(LOW_FPS_TEXTURE_STAGE_MS), per_frame * 3));
+
+        let early_surge_16gb = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: None,
+            catchup: true,
+            on_time: 600,
+            fresh_due: EARLY_CATCHUP_FRESH_THRESHOLD,
+            frame_time_ms: 120,
+            limited_host_ram: true,
+            baking: false,
+            pass_budget: Some((12, 64 * MIB, false)),
+            spent_bytes: 0,
+            remaining_ms: None,
+        });
+        assert_eq!(early_surge_16gb, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame * 3));
+
+        // 5c. 续跑通道 `remaining_ms` 严格钳位 `heap_buffers` 耗时，防止超额。
+        let continued = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: None,
+            catchup: true,
+            on_time: 600,
+            fresh_due: EARLY_CATCHUP_FRESH_THRESHOLD,
+            frame_time_ms: 100,
+            limited_host_ram: false,
+            baking: false,
+            pass_budget: None,
+            spent_bytes: 32 * MIB,
+            remaining_ms: Some(11),
+        });
+        assert_eq!(continued, (Duration::from_millis(11), per_frame * 3));
 
         // 6. 极端大值使用饱和乘法不溢出。
         let saturated = heap_texture_pass_budget(HeapTextureBudgetInput {
@@ -8578,9 +8875,13 @@ mod tests {
             explicit_span_ms: Some(u64::MAX),
             catchup: true,
             on_time: 2048,
+            fresh_due: 2048,
+            frame_time_ms: 100,
+            limited_host_ram: false,
             baking: true,
             pass_budget: None,
             spent_bytes: 0,
+            remaining_ms: None,
         });
         assert_eq!(saturated, (Duration::from_millis(u64::MAX), u64::MAX));
     }
@@ -8725,6 +9026,72 @@ mod tests {
         assert!(gate.enter(20, 0x100, false).is_none());
         let gb = gate.enter(20, 0x100, true).expect("baking always enters");
         drop(gb);
+    }
+
+    #[test]
+    fn heap_tex_gate_allows_single_bounded_continuation_and_prevents_double_scan() {
+        let gate = super::HeapTexGate::new();
+
+        // 1. early_textures 截断且存在剩余毫秒预算：移交 `Remaining(12)` 给同帧 `heap_buffers`。
+        let mut early = gate.enter(30, 0x100, false).expect("early enters");
+        assert_eq!(early.remaining_ms(), None);
+        early.mark_non_bake_remaining(30, 0x100, 12);
+        drop(early);
+
+        // 2. 同帧 `heap_buffers` 获批单次续跑并拿到 `Some(12)`；即便中途提前释放不显式标记，
+        //    析构也无条件转为 `Done`，阻止第 3 次重扫。
+        let cont = gate.enter(30, 0x100, false).expect("bounded continuation enters");
+        assert_eq!(cont.remaining_ms(), Some(12));
+        // 续跑执行期间并发线程仍被非阻塞拦截。
+        assert!(gate.enter(30, 0x100, false).is_none());
+        drop(cont);
+        assert!(gate.enter(30, 0x100, false).is_none(), "third non-bake scan in same frame must be blocked");
+
+        // 3. 若 `rem_ms == 0`，直接转为 `Done`，零双扫。
+        let mut g0 = gate.enter(31, 0x100, false).expect("frame 31 enters");
+        g0.mark_non_bake_remaining(31, 0x100, 0);
+        drop(g0);
+        assert!(gate.enter(31, 0x100, false).is_none());
+
+        // 4. 续跑内再次调用 `mark_non_bake_remaining` 仍强制落为 `Done`，杜绝链式无限续跑。
+        let mut g1 = gate.enter(32, 0x100, false).expect("frame 32 early");
+        g1.mark_non_bake_remaining(32, 0x100, 10);
+        drop(g1);
+        let mut g2 = gate.enter(32, 0x100, false).expect("frame 32 continuation");
+        assert_eq!(g2.remaining_ms(), Some(10));
+        g2.mark_non_bake_remaining(32, 0x100, 5);
+        drop(g2);
+        assert!(gate.enter(32, 0x100, false).is_none());
+    }
+
+    #[test]
+    fn deferred_ahead_fingerprint_policy_and_sentinel_invariants() {
+        // 哨兵值必须为非零偶数，绝不与 `0`（无复查）或真实奇数 `texture::fingerprint()` 碰撞。
+        assert_ne!(DEFERRED_RECHECK_FINGERPRINT, 0);
+        assert_eq!(DEFERRED_RECHECK_FINGERPRINT & 1, 0);
+
+        // 仅在 `ahead && same_check_on && !baking && !changed_in_place && !aliased && fresh_due >= 512` 时延迟。
+        assert!(should_defer_ahead_fingerprint(
+            true,
+            AHEAD_DEFER_FP_FRESH_THRESHOLD,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_defer_ahead_fingerprint(
+            true,
+            AHEAD_DEFER_FP_FRESH_THRESHOLD - 1,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_defer_ahead_fingerprint(true, 1024, false, false, false, false));
+        assert!(!should_defer_ahead_fingerprint(false, 1024, false, false, false, true));
+        assert!(!should_defer_ahead_fingerprint(true, 1024, true, false, false, true));
+        assert!(!should_defer_ahead_fingerprint(true, 1024, false, true, false, true));
+        assert!(!should_defer_ahead_fingerprint(true, 1024, false, false, true, true));
     }
 
     #[test]

@@ -1295,6 +1295,22 @@ pub(crate) struct DueSlot {
     pub(crate) since: (u64, bool, u64),
 }
 
+/// 长期未映射僵尸槽的连续未命中阈值（`looks >= 4 && mapped == 0 && checked.fingerprint == 0`）。
+pub(crate) const ZOMBIE_LOOKS_THRESHOLD: u8 = 4;
+/// 存在 `fresh`/`partly` 积压时，单轮允许轮询的僵尸槽上限（严格按 `by_due` 到期先后 FIFO）。
+pub(crate) const ZOMBIE_POLL_QUOTA_WITH_FRESH: usize = 256;
+/// 长期未映射僵尸槽的退避下限/上限帧数，以及按槽位散列打散的掩码（`index % 32`）。
+pub(crate) const ZOMBIE_BACKOFF_MIN_FRAMES: u64 = 64;
+pub(crate) const ZOMBIE_BACKOFF_MAX_FRAMES: u64 = 256;
+const ZOMBIE_STAGGER_MASK: u64 = 31;
+
+/// 根据近期帧耗（ms）计算长期未映射僵尸槽的退避上限帧数（约 6 s，钳位至 `[64, 256]` 帧），
+/// 避免低帧率（`8–12 fps`）场景退避坍缩至 `2–4` 帧触发万级同步唤醒。
+#[inline]
+pub(crate) fn zombie_look_cap(frame_time_ms: u64) -> u64 {
+    (6000 / frame_time_ms.max(1)).clamp(ZOMBIE_BACKOFF_MIN_FRAMES, ZOMBIE_BACKOFF_MAX_FRAMES)
+}
+
 /// `heap_textures` 循环内收集的队列状态变更，循环结束后在单次 `self.textures.lock()` 内批量提交。
 #[derive(Clone, Copy)]
 pub(crate) enum TextureQueueOp {
@@ -1308,6 +1324,7 @@ pub(crate) enum TextureQueueOp {
         write: u64,
         frame: u64,
         most: u64,
+        zombie_most: u64,
     },
     Recheck {
         index: u32,
@@ -1354,9 +1371,17 @@ impl Queued {
     }
 }
 
-/// Slots due of a [`TextureQueue`], of those looked at before and of the
-/// others: each carries its write frame and full [`DueSlot`] snapshot.
-type Due = [Vec<(u64, DueSlot)>; 2];
+/// 到期纹理槽的三级分桶快照：
+/// - 桶 1（最高优先）：`partly`（`mapped > 0`）+ `fresh`（`looks == 0 && mapped == 0`）；
+/// - 桶 2（次优先）：`recent`（`0 < looks < 4` 短期重试或 `checked.fingerprint != 0` 定期复查）；
+/// - 桶 3（最低优先）：`zombie`（`looks >= 4 && mapped == 0 && checked.fingerprint == 0`，保持 `by_due` FIFO 序）。
+#[derive(Default)]
+struct DueBuckets {
+    partly: Vec<(u64, DueSlot)>,
+    fresh: Vec<(u64, DueSlot)>,
+    recent: Vec<(u64, DueSlot)>,
+    zombie: Vec<DueSlot>,
+}
 
 impl TextureQueue {
     #[inline]
@@ -1446,21 +1471,28 @@ impl TextureQueue {
 
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        let (due, _) = self.all_due_and_census(frame, max > 0);
+        let (due, _, _) = self.all_due_and_census(frame, max > 0);
         Self::in_order(due, max).into_iter().map(|d| (d.index, d.write)).collect()
     }
 
-    /// 按 `by_due.range(..=(frame, u32::MAX))` 仅扫描到期槽（O(due)），同时在 O(due) 内产出精确 `census`。
-    fn all_due_and_census(&self, frame: u64, collect: bool) -> (Due, [u64; 5]) {
-        let mut due = Due::default();
+    /// 按 `by_due.range(..=(frame, u32::MAX))` 仅扫描到期槽（O(due)），产出三级分桶、精确 `census`
+    /// 与真实积压数 `fresh_due`（`partly + fresh`）。
+    fn all_due_and_census(&self, frame: u64, collect: bool) -> (DueBuckets, [u64; 5], usize) {
+        let mut due = DueBuckets::default();
         let mut due_count = 0u64;
         let mut max_wait = 0u64;
+        let mut fresh_due = 0usize;
         for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
             let Some(w) = self.slots.get(&index) else {
                 continue;
             };
             due_count += 1;
             max_wait = max_wait.max(frame.saturating_sub(w.written));
+            let is_partly = w.mapped > 0;
+            let is_fresh = !is_partly && w.looks == 0;
+            if is_partly || is_fresh {
+                fresh_due += 1;
+            }
             if collect {
                 let item = DueSlot {
                     index,
@@ -1469,7 +1501,15 @@ impl TextureQueue {
                     mapped: w.mapped,
                     since: (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away),
                 };
-                due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, item));
+                if is_partly {
+                    due.partly.push((w.written, item));
+                } else if is_fresh {
+                    due.fresh.push((w.written, item));
+                } else if w.looks < ZOMBIE_LOOKS_THRESHOLD || w.checked.fingerprint != 0 {
+                    due.recent.push((w.written, item));
+                } else {
+                    due.zombie.push(item);
+                }
             }
         }
         let census = [
@@ -1479,45 +1519,52 @@ impl TextureQueue {
             self.partly_count,
             max_wait,
         ];
-        (due, census)
+        (due, census, fresh_due)
     }
 
-    /// What [`TextureQueue::due`] says of `due` (with nothing held: some
-    /// ten thousand slots are sorted).
-    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<DueSlot> {
-        let newest_first = |a: &(u64, DueSlot), b: &(u64, DueSlot)| b.1.write.cmp(&a.1.write);
-        again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<DueSlot> = Vec::with_capacity(max.min(again.len() + fresh.len()));
-        let (mut a_new, mut a_old) = (0, again.len());
-        let (mut f_new, mut f_old) = (0, fresh.len());
-        let mut a_take_new = true;
-        let mut f_take_new = true;
-        while order.len() < max && (a_new < a_old || f_new < f_old) {
-            if a_new < a_old {
-                let item = if a_take_new {
-                    let v = again[a_new];
-                    a_new += 1;
+    /// 按三级严格优先队列组装单轮到期列表：
+    /// 1. 桶 1：`partly` -> `fresh`（同桶内按写序号新旧交替，杜绝单端饥饿）；
+    /// 2. 桶 2：`recent`（短期重试与定期复查，同桶内新旧交替）；
+    /// 3. 桶 3：`zombie`（长期未映射僵尸槽，保持 `by_due` 到期 FIFO 序；存在 `fresh`/`partly` 积压时
+    ///    限额 `<= ZOMBIE_POLL_QUOTA_WITH_FRESH`，空闲时不受限，零丢弃、零饥饿）。
+    fn in_order(due: DueBuckets, max: usize) -> Vec<DueSlot> {
+        if max == 0 {
+            return Vec::new();
+        }
+        let has_fresh = !due.partly.is_empty() || !due.fresh.is_empty();
+        let total = due.partly.len() + due.fresh.len() + due.recent.len() + due.zombie.len();
+        let mut order: Vec<DueSlot> = Vec::with_capacity(max.min(total));
+        let push_alternating = |mut items: Vec<(u64, DueSlot)>, order: &mut Vec<DueSlot>| {
+            if order.len() >= max || items.is_empty() {
+                return;
+            }
+            items.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.write));
+            let (mut hi, mut lo) = (0usize, items.len());
+            let mut take_new = true;
+            while order.len() < max && hi < lo {
+                let item = if take_new {
+                    let v = items[hi];
+                    hi += 1;
                     v
                 } else {
-                    a_old -= 1;
-                    again[a_old]
+                    lo -= 1;
+                    items[lo]
                 };
-                a_take_new = !a_take_new;
+                take_new = !take_new;
                 order.push(item.1);
             }
-            if order.len() < max && f_new < f_old {
-                let item = if f_take_new {
-                    let v = fresh[f_new];
-                    f_new += 1;
-                    v
-                } else {
-                    f_old -= 1;
-                    fresh[f_old]
-                };
-                f_take_new = !f_take_new;
-                order.push(item.1);
-            }
+        };
+        push_alternating(due.partly, &mut order);
+        push_alternating(due.fresh, &mut order);
+        push_alternating(due.recent, &mut order);
+        if order.len() < max && !due.zombie.is_empty() {
+            let remaining = max - order.len();
+            let limit = if has_fresh {
+                remaining.min(ZOMBIE_POLL_QUOTA_WITH_FRESH)
+            } else {
+                remaining
+            };
+            order.extend(due.zombie.into_iter().take(limit));
         }
         order
     }
@@ -1529,14 +1576,31 @@ impl TextureQueue {
         }
     }
 
-    /// Nothing to upload at slot `index` now: looked at again after 1, 2,
-    /// 4, ... frames, at most `most`.
-    fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
+    /// Nothing to upload at slot `index` now:
+    /// - 短期未映射（`looks < 4`）或部分已映射（`mapped > 0`）沿用 `most`（`VICTORY_TEXTURE_LOOK_MS`）快退避；
+    /// - 长期未映射僵尸槽（`looks >= 4 && mapped == 0`）升级至 `zombie_most`（`64..=256` 帧）并叠加
+    ///   `index % 32` 错峰，避免低帧率下万级僵尸槽同帧集中惊群。
+    fn later_with_cap(&mut self, index: u32, write: u64, frame: u64, most: u64, zombie_most: u64) {
         self.update_same(index, write, |w| {
-            w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
+            if w.mapped == 0 {
+                w.checked = TextureRecheck::default();
+            }
+            let wait = if w.mapped > 0 || w.looks < ZOMBIE_LOOKS_THRESHOLD {
+                (1u64 << w.looks.min(16)).min(most.max(1))
+            } else {
+                let cap = zombie_most.clamp(ZOMBIE_BACKOFF_MIN_FRAMES, ZOMBIE_BACKOFF_MAX_FRAMES);
+                let base = (1u64 << w.looks.saturating_add(2).min(16)).clamp(ZOMBIE_BACKOFF_MIN_FRAMES, cap);
+                base.saturating_add(u64::from(index) & ZOMBIE_STAGGER_MASK)
+            };
+            w.due = frame.saturating_add(wait);
             w.looks = w.looks.saturating_add(1);
             w.away = crate::host::now_ms();
         });
+    }
+
+    #[cfg(test)]
+    fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
+        self.later_with_cap(index, write, frame, most, ZOMBIE_BACKOFF_MIN_FRAMES);
     }
 
     /// The card has no room for the host copy slot `index` needs: it is
@@ -1590,8 +1654,8 @@ impl TextureQueue {
                     Some((frame, mapped)) => self.partly(index, write, frame, mapped),
                     None => self.done(index, write),
                 },
-                TextureQueueOp::Later { index, write, frame, most } => {
-                    self.later(index, write, frame, most);
+                TextureQueueOp::Later { index, write, frame, most, zombie_most } => {
+                    self.later_with_cap(index, write, frame, most, zombie_most);
                 }
                 TextureQueueOp::Recheck { index, write, due, checked } => {
                     self.recheck(index, write, due, checked);
@@ -2379,13 +2443,14 @@ impl HostHeap {
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
-    /// with its write number and snapshot metadata, plus O(due) queue counts.
-    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<DueSlot>, [u64; 5]) {
-        let (due, census) = {
+    /// with its write number and snapshot metadata, plus O(due) queue counts
+    /// and the real `partly + fresh` backlog count (`fresh_due`).
+    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<DueSlot>, [u64; 5], usize) {
+        let (due, census, fresh_due) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             textures.all_due_and_census(frame, max > 0)
         };
-        (TextureQueue::in_order(due, max), census)
+        (TextureQueue::in_order(due, max), census, fresh_due)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -7787,8 +7852,10 @@ mod tests {
             q.later(17, w17, frame, 4);
             assert!(!q.due(frame + wait - 1, 100).iter().any(|d| d.0 == 17));
             frame += wait;
-            // Due again, and ahead of every slot never looked at.
-            assert_eq!(q.due(frame, 100)[0].0, 17);
+            // 三级优先队列下，未映射重试槽位让位于桶 1（fresh/partly），但在到期集合尾部仍按期轮询。
+            let now = q.due(frame, 100);
+            assert_eq!(now.len(), 9);
+            assert_eq!(now.last().unwrap().0, 17);
         }
         assert_eq!(q.census(9)[2], 1);
         q.done(17, w17);
@@ -7912,7 +7979,13 @@ mod tests {
 
         let due5 = q.due(5, 100);
         let ops = vec![
-            TextureQueueOp::Later { index: due5[0].0, write: due5[0].1, frame: 5, most: 16 },
+            TextureQueueOp::Later {
+                index: due5[0].0,
+                write: due5[0].1,
+                frame: 5,
+                most: 16,
+                zombie_most: ZOMBIE_BACKOFF_MIN_FRAMES,
+            },
             TextureQueueOp::Done { index: due5[1].0, write: due5[1].1, again: Some((7, 4096)) },
             TextureQueueOp::Recheck {
                 index: due5[2].0,
@@ -7951,6 +8024,198 @@ mod tests {
         }
         check_invariants(&q, 100);
         assert_eq!(q.census(100), [0, 0, 0, 0, 0]);
+    }
+
+    /// 验证长期未映射僵尸槽的分级退避、`index % 32` 错峰、低帧率保护、
+    /// `looks < 4` / `partly` 快退避保留，以及 `changed()`/`written()` 立即回桶 1。
+    #[test]
+    fn texture_queue_zombie_backoff_staggers_and_preserves_fast_recent_and_partly_retries() {
+        // 1. 低帧率（100 ms/f = 10 fps）钳位至 64 帧（6.4 s+），60 fps（16 ms/f）上限 256 帧（~4.1 s+）。
+        assert_eq!(zombie_look_cap(100), 64);
+        assert_eq!(zombie_look_cap(125), 64);
+        assert_eq!(zombie_look_cap(50), 120);
+        assert_eq!(zombie_look_cap(16), 256);
+        assert_eq!(zombie_look_cap(0), 256);
+
+        // 2. 低帧率（100 ms/f，most = 3，zombie_most = 64）下：
+        //    looks = 0..4 保留 350 ms 快退避（1, 2, 3, 3），looks >= 4 升级为 64 + (index % 32)。
+        let mut q = TextureQueue::default();
+        q.written(35, 10, 10, false); // 35 % 32 == 3
+        q.written(47, 10, 10, false); // 47 % 32 == 15
+        let w35 = q.due(10, 16).iter().find(|d| d.0 == 35).unwrap().1;
+        let w47 = q.due(10, 16).iter().find(|d| d.0 == 47).unwrap().1;
+
+        let mut frame = 10u64;
+        for expected_wait in [1u64, 2, 3, 3] {
+            q.later_with_cap(35, w35, frame, 3, zombie_look_cap(100));
+            q.later_with_cap(47, w47, frame, 3, zombie_look_cap(100));
+            assert!(!q.due(frame + expected_wait - 1, 16).iter().any(|d| d.0 == 35));
+            frame += expected_wait;
+            assert!(q.due(frame, 16).iter().any(|d| d.0 == 35));
+            assert!(q.due(frame, 16).iter().any(|d| d.0 == 47));
+        }
+        // 第 5 次（looks == 4）：升级僵尸退避并按 `index % 32` 错峰，打破同帧惊群。
+        q.later_with_cap(35, w35, frame, 3, zombie_look_cap(100));
+        q.later_with_cap(47, w47, frame, 3, zombie_look_cap(100));
+        assert_eq!(q.slots[&35].due, frame + 64 + (35 % 32));
+        assert_eq!(q.slots[&47].due, frame + 64 + (47 % 32));
+        assert_ne!(q.slots[&35].due, q.slots[&47].due);
+
+        // 3. 高帧率（16 ms/f，zombie_most = 256）下，looks = 4, 5, 6 顺滑爬升 64 -> 128 -> 256 + stagger。
+        q.written(64, 100, 100, false); // 64 % 32 == 0
+        let w64 = q.due(100, 16).iter().find(|d| d.0 == 64).unwrap().1;
+        let mut f60 = 100u64;
+        for expected_wait in [1u64, 2, 4, 8] {
+            q.later_with_cap(64, w64, f60, 21, zombie_look_cap(16));
+            assert_eq!(q.slots[&64].due, f60 + expected_wait);
+            f60 += expected_wait;
+        }
+        for expected_wait in [64u64, 128, 256, 256] {
+            q.later_with_cap(64, w64, f60, 21, zombie_look_cap(16));
+            assert_eq!(q.slots[&64].due, f60 + expected_wait);
+            f60 += expected_wait;
+        }
+
+        // 4. `partly`（mapped > 0）即使连续多次 `later_with_cap` 也始终保留 `most` 快退避，不落入僵尸桶。
+        q.written(80, 200, 200, false);
+        let w80 = q.due(200, 16).iter().find(|d| d.0 == 80).unwrap().1;
+        q.partly(80, w80, 200, 4096);
+        let mut fp = 200u64;
+        for expected_wait in [1u64, 2, 3, 3, 3, 3] {
+            q.later_with_cap(80, w80, fp, 3, zombie_look_cap(100));
+            assert_eq!(q.slots[&80].due, fp + expected_wait);
+            fp += expected_wait;
+        }
+
+        // 5. 已上传槽位被换出（`mapped == 0` 后 `later_with_cap`）必须清空旧 `checked` 指纹，避免长期锁在桶 2。
+        q.written(90, 300, 300, false);
+        let w90 = q.due(300, 16).iter().find(|d| d.0 == 90).unwrap().1;
+        q.recheck(
+            90,
+            w90,
+            304,
+            TextureRecheck {
+                address: 0x4000,
+                bytes: 0x1000,
+                fingerprint: 11,
+                unchanged_looks: 0,
+                uploaded: 300,
+                changed_in_place: false,
+            },
+        );
+        q.later_with_cap(90, w90, 304, 3, 64);
+        assert_eq!(q.slots[&90].checked.fingerprint, 0);
+
+        // 6. 僵尸槽（原定第 86 帧到期）收到内存重映射/改写通知（`changed`）后立即提前到期、清零 `looks` 并回升桶 1。
+        assert!(q.slots[&35].due > 25);
+        q.changed(35, 25, 25);
+        assert_eq!(q.slots[&35].looks, 0);
+        assert_eq!(q.slots[&35].due, 25);
+        let (due_25, _, fresh_25) = q.all_due_and_census(25, true);
+        assert_eq!(fresh_25, 1);
+        assert_eq!(TextureQueue::in_order(due_25, 16)[0].index, 35);
+    }
+
+    /// 验证三级严格优先队列顺序（partly -> fresh -> recent/recheck -> zombie）、
+    /// 有 `fresh`/`partly` 积压时僵尸槽限额 `<= 256` 且 FIFO 公平推进，以及空闲时全量释放僵尸槽。
+    #[test]
+    fn texture_queue_three_bucket_priority_and_zombie_quota() {
+        let mut q = TextureQueue::default();
+
+        // 构造 600 个长期僵尸槽（索引 1000..1600，按递增 due 排列用于验证 FIFO 顺序）。
+        for i in 0..600u32 {
+            let idx = 1000 + i;
+            q.written(idx, 1, 1, false);
+            let w = q.slots[&idx].write;
+            for step in 0..4u64 {
+                q.later_with_cap(idx, w, 1 + step, 1, 64);
+            }
+            // 将到期帧手工规范为 50 + i 对应的错峰分布，验证 `by_due` FIFO。
+            let target_due = 50 + u64::from(i);
+            q.update_same(idx, w, |slot| {
+                slot.due = target_due;
+            });
+        }
+
+        // 桶 2：2 个短期重试槽（looks = 1, 2）与 2 个定期复查槽（checked.fingerprint != 0）。
+        for idx in [200u32, 201] {
+            q.written(idx, 10, 10, false);
+            let w = q.slots[&idx].write;
+            q.later_with_cap(idx, w, 10, 4, 64);
+        }
+        for idx in [300u32, 301] {
+            q.written(idx, 10, 10, false);
+            let w = q.slots[&idx].write;
+            q.recheck(
+                idx,
+                w,
+                20,
+                TextureRecheck {
+                    address: u64::from(idx) << 12,
+                    bytes: 4096,
+                    fingerprint: 99,
+                    unchanged_looks: 1,
+                    uploaded: 10,
+                    changed_in_place: false,
+                },
+            );
+        }
+
+        // 桶 1：3 个 fresh 槽与 2 个 partly 槽。
+        for idx in [10u32, 11, 12] {
+            q.written(idx, 20, 20, false);
+        }
+        for idx in [1u32, 2] {
+            q.written(idx, 20, 20, false);
+            let w = q.slots[&idx].write;
+            q.partly(idx, w, 20, 8192);
+        }
+
+        // 在 frame = 1000（所有 609 个槽位均到期）拉取 max = 4096：
+        let (due_buckets, census, fresh_due) = q.all_due_and_census(1000, true);
+        assert_eq!(census[0], 609);
+        assert_eq!(census[1], 609);
+        assert_eq!(fresh_due, 5); // 2 partly + 3 fresh
+        let ordered = TextureQueue::in_order(due_buckets, 4096);
+        let indices: Vec<u32> = ordered.iter().map(|d| d.index).collect();
+
+        // 总长度必须为 2 (partly) + 3 (fresh) + 4 (recent/recheck) + 256 (zombie quota) = 265。
+        assert_eq!(indices.len(), 2 + 3 + 4 + ZOMBIE_POLL_QUOTA_WITH_FRESH);
+
+        // 严格顺序检验：前 2 位为 partly，次 3 位为 fresh，再 4 位为 recent/recheck，尾 256 位为 FIFO 僵尸。
+        let mut p = indices[0..2].to_vec();
+        p.sort_unstable();
+        assert_eq!(p, [1, 2]);
+        let mut f = indices[2..5].to_vec();
+        f.sort_unstable();
+        assert_eq!(f, [10, 11, 12]);
+        let mut r = indices[5..9].to_vec();
+        r.sort_unstable();
+        assert_eq!(r, [200, 201, 300, 301]);
+        let z_first: Vec<u32> = (1000..1000 + ZOMBIE_POLL_QUOTA_WITH_FRESH as u32).collect();
+        assert_eq!(&indices[9..], &z_first[..]);
+
+        // 对首轮取出的 256 个僵尸推迟后，下一轮 FIFO 必须紧接 1256..1512（零饥饿）。
+        for d in &ordered[9..] {
+            q.later_with_cap(d.index, d.write, 1000, 3, 64);
+        }
+        let (due_next, _, fresh_next) = q.all_due_and_census(1000, true);
+        assert_eq!(fresh_next, 5);
+        let ordered_next = TextureQueue::in_order(due_next, 4096);
+        let z_second: Vec<u32> = (1000 + ZOMBIE_POLL_QUOTA_WITH_FRESH as u32
+            ..1000 + (ZOMBIE_POLL_QUOTA_WITH_FRESH as u32) * 2)
+            .collect();
+        let got_second: Vec<u32> = ordered_next[9..].iter().map(|d| d.index).collect();
+        assert_eq!(got_second, z_second);
+
+        // 移除全部桶 1（partly + fresh）后进入空闲态：剩余 344 个到期僵尸全部不受 256 限额约束。
+        for idx in [1u32, 2, 10, 11, 12] {
+            q.remove(idx);
+        }
+        let (due_idle, _, fresh_idle) = q.all_due_and_census(1000, true);
+        assert_eq!(fresh_idle, 0);
+        let ordered_idle = TextureQueue::in_order(due_idle, 4096);
+        assert_eq!(ordered_idle.len(), 4 + (600 - ZOMBIE_POLL_QUOTA_WITH_FRESH));
     }
 
     /// Textures of which only the smallest levels are held, packed into

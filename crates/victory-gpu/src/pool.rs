@@ -591,8 +591,22 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(self.block_size)).count();
+            let mut empty = 0usize;
+            let mut ripe_free_bytes = 0u64;
+            for b in self.blocks.iter().flatten() {
+                if b.free.whole(self.block_size) {
+                    empty += 1;
+                }
+                if ripe.is(b) {
+                    ripe_free_bytes = ripe_free_bytes.saturating_add(b.free_bytes);
+                }
+            }
+            // 已有整空块且现有熟块空洞总量已覆盖 `ahead * block_size` 时停止继续预建空堆，
+            // 避免显存刚退出高压滞回就在数 GiB 可复用空洞上连建多块 64 MiB 空堆引发乒乓。
+            let ahead_target = (ripe.ahead as u64).saturating_mul(self.block_size);
+            let need_ahead = empty == 0 || ripe_free_bytes < ahead_target;
             if empty < ripe.ahead
+                && need_ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
                 self.add(memory, ripe.started);
@@ -2691,5 +2705,84 @@ void main() {
         TEST_STAGING_SPARES.store(0, Ordering::Relaxed);
         staging_pool.rested(30 + STAGING_REST);
         assert_eq!(staging_pool.blocks(), 0);
+    }
+
+    #[test]
+    fn take_ripe_skips_ahead_growth_when_ripe_holes_cover_target() {
+        const MIB: u64 = 1 << 20;
+        static TEST_SPARES: AtomicUsize = AtomicUsize::new(SPARE_KEPT);
+        let mut pool: Pool<u32> = Pool::with_block_size(BLOCK, SPARE_KEPT, REST, &TEST_SPARES);
+        let made = std::cell::Cell::new(0u32);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+
+        // 构造 8 块熟块（made=0），每块仅占 8 MiB、留 56 MiB 空洞（总熟空闲 448 MiB >= 6 * 64 MiB），且 `empty == 0`。
+        let mut kept = Vec::new();
+        for _ in 0..8 {
+            let (a, _, _) = pool.take(28 * MIB, 65536, 0, make).unwrap();
+            let (b, _, _) = pool.take(28 * MIB, 65536, 0, make).unwrap();
+            let (k, _, _) = pool.take(8 * MIB, 65536, 0, make).unwrap();
+            pool.give(a, 0);
+            pool.give(b, 0);
+            kept.push(k);
+        }
+        pool.rested(REST);
+        assert_eq!(made.get(), 8);
+        assert_eq!(pool.blocks(), 8);
+        assert_eq!(pool.reusable_bytes(REST), 8 * 56 * MIB);
+
+        // `empty == 0` 时仅补 1 块整空堆以保底大纹理与 `UNRIPE` 安全。
+        let ripe_six = Ripe { started: 10, finished: 10, ahead: 6 };
+        let (first, _, _) = pool.take_ripe(4 * MIB, 65536, REST, ripe_six, make).unwrap();
+        kept.push(first);
+        assert_eq!(made.get(), 9);
+        assert_eq!(pool.blocks(), 9);
+
+        // 此后 `empty == 1` 且熟块空闲总量仍远超 `6 * 64 MiB`，连续分配不再继续 `grow` 扩空堆。
+        for _ in 0..10 {
+            let (p, _, _) = pool.take_ripe(4 * MIB, 65536, REST, ripe_six, make).unwrap();
+            kept.push(p);
+        }
+        assert_eq!(made.get(), 9);
+        assert_eq!(pool.blocks(), 9);
+
+        // 校验熟块空闲不足时（且未成熟空块不计入熟块空闲）仍照常预建空堆；待该空块成熟覆盖目标后立即停扩。
+        let mut tight: Pool<u32> = Pool::with_block_size(BLOCK, SPARE_KEPT, REST, &TEST_SPARES);
+        let made2 = std::cell::Cell::new(0u32);
+        let make2 = || {
+            made2.set(made2.get() + 1);
+            Some(made2.get())
+        };
+        let mut kept2 = Vec::new();
+        for _ in 0..3 {
+            let (a, _, _) = tight.take(28 * MIB, 65536, 0, make2).unwrap();
+            let (b, _, _) = tight.take(28 * MIB, 65536, 0, make2).unwrap();
+            let (k, _, _) = tight.take(8 * MIB, 65536, 0, make2).unwrap();
+            tight.give(a, 0);
+            tight.give(b, 0);
+            kept2.push(k);
+        }
+        tight.rested(REST);
+        assert_eq!(made2.get(), 3);
+        // 加入 1 块未成熟空堆（made=5），此时总空闲 232 MiB >= 192 MiB，但熟空闲仅 168 MiB < 192 MiB。
+        tight.add(99, 5);
+        let (p1, _, _) = tight
+            .take_ripe(4 * MIB, 65536, REST, Ripe { started: 6, finished: 4, ahead: 3 }, make2)
+            .unwrap();
+        kept2.push(p1);
+        assert_eq!(made2.get(), 4);
+        assert_eq!(tight.blocks(), 5);
+
+        // 提交 5 完成后块 99 变为熟块（熟空闲 224 MiB >= 192 MiB，empty=2 < ahead=3），不再触发扩容。
+        let (p2, _, _) = tight
+            .take_ripe(4 * MIB, 65536, REST, Ripe { started: 7, finished: 5, ahead: 3 }, make2)
+            .unwrap();
+        kept2.push(p2);
+        assert_eq!(made2.get(), 4);
+        assert_eq!(tight.blocks(), 5);
+        assert_eq!(kept.len(), 19);
+        assert_eq!(kept2.len(), 5);
     }
 }

@@ -338,51 +338,126 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    title_memory_views_batch(&[(at, len, section, offset)]);
+}
+
+/// 批量登记运行时已映射的物理页视图 `(at, len, section, offset)`：
+/// 单次持有 `VIEWS.write()` 登记全部视图与页索引，并在同一遍内直接收集别名页与需验护栏页，
+/// 消除逐页重复加放 `VIEWS.write()` / `VIEWS.read()` 与 `GUARDS.write()` 锁风暴。
+pub fn title_memory_views_batch(views_in: &[(usize, usize, usize, u64)]) {
+    if views_in.is_empty() {
+        return;
+    }
+    let guard_on = crate::watch::view_guard();
+    let mut aliased_pages: Vec<usize> = Vec::new();
+    let mut guard_pages: Vec<usize> = if guard_on { Vec::with_capacity(views_in.len()) } else { Vec::new() };
     {
         let mut v = views_mut();
-        v.views.insert(at, (len, section, offset));
-        for k in 0..len.div_ceil(K64) {
-            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
-            shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            v.pages_twice += usize::from(twice);
+        for &(at, len, section, offset) in views_in {
+            v.views.insert(at, (len, section, offset));
+            for k in 0..len.div_ceil(K64) {
+                let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
+                shown.push(at + k * K64);
+                let len = shown.len();
+                if len <= crate::watch::MANY_VIEWS {
+                    if len >= 2 {
+                        aliased_pages.extend(shown.iter().copied());
+                    }
+                    if guard_on {
+                        guard_pages.extend(shown.iter().copied());
+                    }
+                }
+                v.pages_twice += usize::from(len == 2);
+            }
         }
     }
+    let aliased_runs = coalesce_k64_pages(aliased_pages);
+    let guard_runs = coalesce_k64_pages(guard_pages);
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
+    crate::watch::views_mapped_batch(&aliased_runs, &guard_runs);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
+#[cfg(test)]
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views_mut();
-    if v.views.is_empty() {
-        return;
+    let _ = views_gone_batch(&[(at, len)], false);
+}
+
+/// 批量移除与 `ranges` 重叠的全部视图，并在同一次 `VIEWS.write()` 遍历中按需返回被移除页的剩余别名地址
+/// （去重升序），替代原先先 `shown_elsewhere(VIEWS.read)` 再 `views_gone(VIEWS.write)` 的双锁双遍遍历。
+pub(crate) fn views_gone_batch(ranges: &[(usize, usize)], collect_aliases: bool) -> Vec<usize> {
+    if ranges.is_empty() {
+        return Vec::new();
     }
-    let end = at.saturating_add(len);
-    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
-    let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
-    for base in gone {
-        let Some((bytes, section, offset)) = v.views.remove(&base) else {
-            continue;
-        };
-        for k in 0..bytes.div_ceil(K64) {
-            let key = (section, offset + (k * K64) as u64);
-            if let Some(pages) = v.pages.get_mut(&key) {
-                let page = base + k * K64;
-                let before = pages.len();
-                pages.retain(|&shown| shown != page);
-                let after = pages.len();
-                if after == 0 {
-                    v.pages.remove(&key);
+    let mut aliases: Vec<usize> = Vec::new();
+    {
+        let mut v = views_mut();
+        if v.views.is_empty() {
+            return Vec::new();
+        }
+        let need_alias = collect_aliases && v.pages_twice > 0;
+        for &(at, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let end = at.saturating_add(len);
+            let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
+            let rest_start = at.saturating_add(1);
+            let mut gone: Vec<usize> = first.into_iter().collect();
+            if rest_start < end {
+                gone.extend(v.views.range(rest_start..end).map(|(base, _)| *base));
+            }
+            for base in gone {
+                let Some((bytes, section, offset)) = v.views.remove(&base) else {
+                    continue;
+                };
+                for k in 0..bytes.div_ceil(K64) {
+                    let key = (section, offset + (k * K64) as u64);
+                    if let Some(pages) = v.pages.get_mut(&key) {
+                        let page = base + k * K64;
+                        let before = pages.len();
+                        pages.retain(|&shown| shown != page);
+                        let after = pages.len();
+                        if need_alias && (2..=crate::watch::MANY_VIEWS).contains(&before) {
+                            aliases.extend(pages.iter().copied());
+                        }
+                        if after == 0 {
+                            v.pages.remove(&key);
+                        }
+                        v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+                    }
                 }
-                v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
             }
         }
     }
+    if aliases.len() > 1 {
+        aliases.sort_unstable();
+        aliases.dedup();
+    }
+    aliases
+}
+
+/// 将一批 64 KiB 页首址去重排序并合并为连续 `(start, bytes)` 区间。
+fn coalesce_k64_pages(mut pages: Vec<usize>) -> Vec<(usize, usize)> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
+    for page in pages {
+        match runs.last_mut() {
+            Some((first, bytes)) if first.saturating_add(*bytes) == page => {
+                *bytes = bytes.saturating_add(K64);
+            }
+            _ => runs.push((page, K64)),
+        }
+    }
+    runs
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other
@@ -421,40 +496,6 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
         return Vec::new();
     }
     v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
-}
-
-/// The title views that show any of the physical bytes `[offset, offset +
-/// len)` of `section`, as `(address, bytes)` ranges in address order; not
-/// those of a page shown in very many views (`MANY_VIEWS`).
-pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(usize, usize)> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let v = views();
-    let end = offset.saturating_add(len as u64);
-    let mut pages: Vec<usize> = Vec::new();
-    let mut at = offset - offset % K64 as u64;
-    while at < end {
-        if let Some(shown) = v.pages.get(&(section, at))
-            && shown.len() <= crate::watch::MANY_VIEWS
-        {
-            pages.extend(shown.iter().copied());
-        }
-        match at.checked_add(K64 as u64) {
-            Some(next) => at = next,
-            None => break,
-        }
-    }
-    pages.sort_unstable();
-    pages.dedup();
-    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
-    for page in pages {
-        match runs.last_mut() {
-            Some((first, bytes)) if *first + *bytes == page => *bytes += K64,
-            _ => runs.push((page, K64)),
-        }
-    }
-    runs
 }
 
 /// How many bytes of `[at, at + len)` views of physical pages show; `None`
@@ -1521,5 +1562,52 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn views_gone_batch_returns_remaining_aliases_in_one_pass() {
+        let sec = 0x55AA_1001usize;
+        let a = 0x6_1000_0000usize;
+        let b = 0x6_2000_0000usize;
+        let c = 0x6_3000_0000usize;
+        // 批量登记两组互为别名的视图：a(2页) 与 b(1页，共享第0页) 及 c(1页，共享第1页)。
+        title_memory_views_batch(&[
+            (a, 2 * K64, sec, 0),
+            (b, K64, sec, 0),
+            (c, K64, sec, K64 as u64),
+        ]);
+        assert_eq!(cover(a, 2 * K64), Cover::Run(sec, 0));
+        assert_eq!(shown_elsewhere(a, a + 2 * K64), vec![(a, vec![b]), (a + K64, vec![c])]);
+
+        // 零长范围应安全跳过且不破坏现有视图。
+        assert!(views_gone_batch(&[(a, 0)], true).is_empty());
+        assert_eq!(cover(a, 2 * K64), Cover::Run(sec, 0));
+
+        // 单趟移除 a：应直接返回剩余别名 [b, c]（升序去重），且后续不再有别名。
+        let aliases = views_gone_batch(&[(a, 2 * K64)], true);
+        assert_eq!(aliases, vec![b, c]);
+        assert_eq!(cover(a, 2 * K64), Cover::None);
+        assert!(shown_elsewhere(b, b + K64).is_empty());
+
+        // 再批量移除 b 与 c（此时各只剩单视图，应无别名返回）。
+        assert!(views_gone_batch(&[(b, K64), (c, K64)], true).is_empty());
+        assert_eq!(cover(b, K64), Cover::None);
+        assert_eq!(cover(c, K64), Cover::None);
+    }
+
+    #[test]
+    fn title_memory_views_batch_skips_aliases_above_many_views() {
+        let sec = 0x55AA_1002usize;
+        let base = 0x6_4000_0000usize;
+        let total = crate::watch::MANY_VIEWS + 2;
+        let batch: Vec<(usize, usize, usize, u64)> = (0..total).map(|k| (base + k * K64, K64, sec, 0)).collect();
+        title_memory_views_batch(&batch);
+        assert_eq!(cover(base, total * K64), Cover::Scattered);
+        // 超出 MANY_VIEWS 的共享页在单趟移除前两条时不得返回别名洪峰。
+        assert!(views_gone_batch(&[(base, K64)], true).is_empty());
+        assert!(views_gone_batch(&[(base + K64, K64)], true).is_empty());
+        // 清理剩余视图（此时剩余数量 == MANY_VIEWS）。
+        let _ = views_gone_batch(&[(base + 2 * K64, (total - 2) * K64)], false);
+        assert_eq!(cover(base, total * K64), Cover::None);
     }
 }

@@ -681,6 +681,21 @@ impl Shown {
         }
         out
     }
+
+    /// 零分配判断某物理切片当前是否仍被任一客体虚拟视图映射。
+    fn is_shown(&self, slice: &Slice) -> bool {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        if self
+            .pages
+            .get(&(section, slice.index))
+            .is_some_and(|v| !v.is_empty())
+        {
+            return true;
+        }
+        self.long
+            .iter()
+            .any(|&(_, len, of, index)| of == section && (index..index + len / PAGE).contains(&slice.index))
+    }
 }
 
 /// See [`pages_written`].
@@ -1005,6 +1020,36 @@ fn create_physical_section(size: usize) -> Option<(HANDLE, Option<(std::fs::File
 /// them with `<< 4` (128 GiB of pages at most).
 const FRAMES: usize = PAGE >> 12;
 
+/// 将待 `MEM_RESET` 的 `(section_window_base, page_index)` 按 `(base, index)` 排序去重，
+/// 合并同一窗口内连续页为 `(addr, byte_len)` 区间，绝不跨越不同 `MapViewOfFile` 映射边界。
+fn coalesce_section_page_runs(pages: &mut [(usize, usize)], page_size: usize) -> Vec<(usize, usize)> {
+    if pages.is_empty() || page_size == 0 {
+        return Vec::new();
+    }
+    pages.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut last_base = 0usize;
+    let mut last_end_index = 0usize;
+    for &(base, index) in pages.iter() {
+        if let Some(last) = runs.last_mut()
+            && base == last_base
+        {
+            if index < last_end_index {
+                continue;
+            }
+            if index == last_end_index {
+                last.1 = last.1.saturating_add(page_size);
+                last_end_index = index.saturating_add(1);
+                continue;
+            }
+        }
+        runs.push((base.saturating_add(index.saturating_mul(page_size)), page_size));
+        last_base = base;
+        last_end_index = index.saturating_add(1);
+    }
+    runs
+}
+
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
     if pages.is_null() {
@@ -1016,29 +1061,31 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
-    if !gone.is_empty() {
-        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
-        for slice in &gone {
-            if slice.section.backing.is_none()
-                && !on_wine()
-                && let Some(&base) = slice.section.window.get()
-                && base != 0
-                && shown.at(slice).is_empty()
-                && (slice.section.committed[slice.index / 64].load(Ordering::Acquire)
-                    >> (slice.index % 64)
-                    & 1)
-                    != 0
-            {
-                // SAFETY: removed from `table.pages` and not present in `SHOWN`;
-                // resetting allows Windows to discard RAM pages without pagefile I/O.
-                unsafe {
-                    VirtualAlloc(
-                        (base + slice.index * PAGE) as *const c_void,
-                        PAGE,
-                        MEM_RESET,
-                        PAGE_READWRITE,
-                    );
+    if !gone.is_empty() && !on_wine() {
+        let mut reset_pages: Vec<(usize, usize)> = Vec::new();
+        {
+            let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+            for slice in &gone {
+                if slice.section.backing.is_none()
+                    && let Some(&base) = slice.section.window.get()
+                    && base != 0
+                    && (slice.section.committed[slice.index / 64].load(Ordering::Acquire)
+                        >> (slice.index % 64)
+                        & 1)
+                        != 0
+                    && !shown.is_shown(slice)
+                {
+                    reset_pages.push((base, slice.index));
                 }
+            }
+        }
+        // 已释放 `SHOWN.read()`，不再阻断并发 `unmap`/`map`/`CopyPageMappingsBatchX` 的 `SHOWN.write()`；
+        // `gone` 持有 `Arc<Section>` 保活各 `Section::window`，且页号已从 `PAGES` 移出绝不会被重分配。
+        for (addr, len) in coalesce_section_page_runs(&mut reset_pages, PAGE) {
+            // SAFETY: 已从 `table.pages` 移除、未在 `SHOWN` 中，`gone` 保活窗口且区间严格位于同一窗口内；
+            // `MEM_RESET` 允许系统免落盘回收物理页。
+            unsafe {
+                VirtualAlloc(addr as *const c_void, len, MEM_RESET, PAGE_READWRITE);
             }
         }
     }
@@ -1674,15 +1721,39 @@ pub extern "system" fn XMemMapPhysicalPages(
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
     let Some(pages) = pages else {
-        let mut physical = physical();
-        if let Some(costed) = &mut costed {
-            costed.waited = costed.started.elapsed().as_nanos() as u64;
+        // 大范围解映射按 `GROUP`（64 页）分块让出 `PHYSICAL` 与 `MAPPING.write()`，
+        // 避免切区批量卸载期间长期饿死标题渲染线程的 `CopyPageMappingsBatchX`；
+        // 若某多页视图横跨分块右边界，则顺延至该视图末尾（上限 `total_end`）避免无谓拆分再卸载。
+        let total_end = base + n * PAGE;
+        let aligned = base.is_multiple_of(PAGE);
+        let mut offset = 0usize;
+        let mut first_chunk = true;
+        while offset < n {
+            let chunk_pages = (n - offset).min(GROUP);
+            let chunk_base = base + offset * PAGE;
+            let mut end = chunk_base + chunk_pages * PAGE;
+            let mut physical = physical();
+            if first_chunk {
+                if let Some(costed) = &mut costed {
+                    costed.waited = costed.started.elapsed().as_nanos() as u64;
+                }
+                first_chunk = false;
+            }
+            if has_view_in(&physical, chunk_base, end - chunk_base) {
+                if aligned
+                    && end < total_end
+                    && let Some((&vbase, &(vlen, _))) = physical.views.range(..end).next_back()
+                    && vbase + vlen > end
+                {
+                    end = (vbase + vlen).min(total_end);
+                }
+                let _changing = victory_gpu::title_memory_remapping();
+                unmap(&mut physical, chunk_base, end - chunk_base);
+                offset = (end - base) / PAGE;
+            } else {
+                offset += chunk_pages;
+            }
         }
-        if !has_view_in(&physical, base, n * PAGE) {
-            return address;
-        }
-        let _changing = victory_gpu::title_memory_remapping();
-        unmap(&mut physical, base, n * PAGE);
         return address;
     };
     let slices: Vec<Option<Slice>> = {
@@ -1783,63 +1854,67 @@ pub extern "system" fn XMemMapPhysicalPages(
         return address;
     }
 
-    let mut physical = physical();
-    if let Some(costed) = &mut costed {
-        costed.waited = costed.started.elapsed().as_nanos() as u64;
-    }
-    if skip_same
-        && runs
-            .iter()
-            .all(|(off, run, first)| run_already_mapped(&physical, base + off * PAGE, *run, first))
-    {
-        MAP_SAME.fetch_add(n as u64, Ordering::Relaxed);
-        return address;
-    }
-
-    let _changing = victory_gpu::title_memory_remapping();
-    let mut pending_singles: Vec<Op> = Vec::new();
-    let flush_singles = |physical: &mut Physical, pending: &mut Vec<Op>| -> bool {
-        if pending.is_empty() {
-            return true;
+    // 混合长段按每窗约 `GROUP`（64）页分批持锁（单段超 `GROUP` 时整段保留单视图以守住 Port 1），
+    // 在窗口间释放 `PHYSICAL` 与 `MAPPING.write()`，消除大跨度流式映射对主线程的锁饥饿。
+    let mut run_idx = 0usize;
+    let mut first_lock = true;
+    while run_idx < runs.len() {
+        let start_idx = run_idx;
+        let mut window_pages = 0usize;
+        while run_idx < runs.len() && (window_pages == 0 || window_pages + runs[run_idx].1 <= GROUP) {
+            window_pages += runs[run_idx].1;
+            run_idx += 1;
         }
-        let all = std::mem::take(pending);
-        let mut idx = 0;
-        while idx < all.len() {
-            let take = (all.len() - idx).min(GROUP);
-            let chunk: Vec<Op> = all[idx..idx + take]
+        let window = &runs[start_idx..run_idx];
+        let mut physical = physical();
+        if first_lock {
+            if let Some(costed) = &mut costed {
+                costed.waited = costed.started.elapsed().as_nanos() as u64;
+            }
+            first_lock = false;
+        }
+        if skip_same
+            && window
                 .iter()
-                .map(|op| Op::new(op.at, op.slice.clone()))
-                .collect();
+                .all(|(off, run, first)| run_already_mapped(&physical, base + off * PAGE, *run, first))
+        {
+            MAP_SAME.fetch_add(window_pages as u64, Ordering::Relaxed);
+            continue;
+        }
+
+        let _changing = victory_gpu::title_memory_remapping();
+        let mut pending_singles: Vec<Op> = Vec::new();
+        let flush_singles = |physical: &mut Physical, pending: &mut Vec<Op>| -> bool {
+            if pending.is_empty() {
+                return true;
+            }
+            let chunk = std::mem::take(pending);
             let c_base = chunk[0].at;
             let c_end = chunk[chunk.len() - 1].at + PAGE;
-            if !apply_single_page_ops(physical, c_base, c_end, chunk) {
-                return false;
-            }
-            idx += take;
-        }
-        true
-    };
+            apply_single_page_ops(physical, c_base, c_end, chunk)
+        };
 
-    for (off, run, first) in runs {
-        let r_base = base + off * PAGE;
-        if run == 1 {
-            pending_singles.push(Op::new(r_base, Some(first)));
-            continue;
+        for (off, run, first) in window {
+            let r_base = base + off * PAGE;
+            if *run == 1 {
+                pending_singles.push(Op::new(r_base, Some(first.clone())));
+                continue;
+            }
+            if !flush_singles(&mut physical, &mut pending_singles) {
+                return std::ptr::null_mut();
+            }
+            if skip_same && run_already_mapped(&physical, r_base, *run, first) {
+                MAP_SAME.fetch_add(*run as u64, Ordering::Relaxed);
+                continue;
+            }
+            unmap(&mut physical, r_base, *run * PAGE);
+            if !map(&mut physical, r_base, *run * PAGE, first.clone()) {
+                return std::ptr::null_mut();
+            }
         }
         if !flush_singles(&mut physical, &mut pending_singles) {
             return std::ptr::null_mut();
         }
-        if skip_same && run_already_mapped(&physical, r_base, run, &first) {
-            MAP_SAME.fetch_add(run as u64, Ordering::Relaxed);
-            continue;
-        }
-        unmap(&mut physical, r_base, run * PAGE);
-        if !map(&mut physical, r_base, run * PAGE, first) {
-            return std::ptr::null_mut();
-        }
-    }
-    if !flush_singles(&mut physical, &mut pending_singles) {
-        return std::ptr::null_mut();
     }
     address
 }
@@ -2130,19 +2205,20 @@ impl Drop for Busy {
     }
 }
 
-/// A page of address space to unmap and, with a slice, map anew.
+/// A view of address space to unmap and, with a slice, map anew.
 struct Op {
     at: usize,
+    len: usize,
     slice: Option<Slice>,
-    /// A view of this page alone is there, to be unmapped.
+    /// A view of this range is there, to be unmapped.
     had: bool,
-    /// The placeholder is the page's own (or will be, after the unmapping).
+    /// The placeholder is this range's own (or will be, after the unmapping).
     own: bool,
 }
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false }
+        Op { at, len: PAGE, slice, had: false, own: false }
     }
 
     /// The system calls; whether the host did as asked.
@@ -2163,12 +2239,12 @@ impl Op {
         let Some(slice) = &self.slice else {
             return true;
         };
-        show(self.at, PAGE, slice, self.own)
+        show(self.at, self.len, slice, self.own)
     }
 }
 
 /// 将一批等长页起始地址按升序去重并合并为连续 `(start, len)` 区间，
-/// 用于批量调用 `title_memory_unmapping` / `title_memory_remapped`，压缩 `GUARDS` 独占写锁次数。
+/// 用于批量调用 `title_memory_unmapping_batch` / `title_memory_remapped_batch`，压缩 `GUARDS` 独占写锁次数。
 fn coalesce_page_runs(pages: &mut [usize], page_size: usize) -> Vec<(usize, usize)> {
     if pages.is_empty() || page_size == 0 {
         return Vec::new();
@@ -2189,6 +2265,32 @@ fn coalesce_page_runs(pages: &mut [usize], page_size: usize) -> Vec<(usize, usiz
         runs.push((at, page_size));
     }
     runs
+}
+
+/// 将任意长度的 `(start, len)` 区间按起址排序并合并重叠/相邻区间，供多页视图批卸载使用。
+fn coalesce_ranges(ranges: &mut [(usize, usize)]) -> Vec<(usize, usize)> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for &(start, len) in ranges.iter() {
+        if len == 0 {
+            continue;
+        }
+        let end = start.saturating_add(len);
+        if let Some(last) = merged.last_mut() {
+            let last_end = last.0.saturating_add(last.1);
+            if start <= last_end {
+                if end > last_end {
+                    last.1 = end - last.0;
+                }
+                continue;
+            }
+        }
+        merged.push((start, len));
+    }
+    merged
 }
 
 /// Does `ops`, each of another page, side by side: first what is noted of
@@ -2214,6 +2316,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             return true;
         }
     }
+    let mut to_forget: Vec<(usize, usize, Slice)> = Vec::new();
     let mut unmapping_pages: Vec<usize> = Vec::new();
     for op in &mut ops {
         let there = physical
@@ -2225,7 +2328,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match there {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    shown_mut().forget(op.at, size, &slice);
+                    to_forget.push((op.at, size, slice));
                 }
                 unmapping_pages.push(op.at);
                 physical.holes.remove(&op.at);
@@ -2249,37 +2352,53 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             op.own = true;
         }
     }
-    for (start, len) in coalesce_page_runs(&mut unmapping_pages, PAGE) {
-        victory_gpu::title_memory_unmapping(start, len);
+    // 整批单次持 `SHOWN.write()` 遗忘全部待卸载页（严守 `PHYSICAL -> SHOWN` 锁序并先于 GPU 回调释放）。
+    if !to_forget.is_empty() {
+        let mut shown = shown_mut();
+        for (at, size, slice) in &to_forget {
+            shown.forget(*at, *size, slice);
+        }
+    }
+    let unmap_runs = coalesce_page_runs(&mut unmapping_pages, PAGE);
+    if !unmap_runs.is_empty() {
+        victory_gpu::title_memory_unmapping_batch(&unmap_runs);
     }
     let done = pool::all(ops);
     let mut ok = true;
     let mut remapped_pages: Vec<usize> = Vec::new();
-    let mut mapped_views: Vec<(usize, usize, u64)> = Vec::new();
-    for (op, done) in done {
-        match op.slice {
-            Some(slice) if done => {
-                // As in `map`: 先登记 `shown_mut`，再通知 `title_memory_remapped`，最后逐页登记 `title_memory_view`。
-                shown_mut().note(op.at, PAGE, &slice);
-                remapped_pages.push(op.at);
-                mapped_views.push((
-                    op.at,
-                    slice.section.handle as usize,
-                    (slice.index * PAGE) as u64,
-                ));
-                physical.views.insert(op.at, (PAGE, slice));
+    let mut mapped_views: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let has_mapped = done.iter().any(|(op, is_done)| *is_done && op.slice.is_some());
+    {
+        // 整批单次持 `SHOWN.write()` 登记所有新映射页，完成后立即释放再触发 GPU 侧批通知。
+        let mut shown = has_mapped.then(shown_mut);
+        for (op, done) in done {
+            match op.slice {
+                Some(slice) if done => {
+                    if let Some(shown) = shown.as_mut() {
+                        shown.note(op.at, op.len, &slice);
+                    }
+                    remapped_pages.push(op.at);
+                    mapped_views.push((
+                        op.at,
+                        op.len,
+                        slice.section.handle as usize,
+                        (slice.index * PAGE) as u64,
+                    ));
+                    physical.views.insert(op.at, (op.len, slice));
+                }
+                None if op.had && done => {
+                    physical.holes.insert(op.at, op.len);
+                }
+                _ => ok &= done,
             }
-            None if op.had && done => {
-                physical.holes.insert(op.at, PAGE);
-            }
-            _ => ok &= done,
         }
     }
-    for (start, len) in coalesce_page_runs(&mut remapped_pages, PAGE) {
-        victory_gpu::title_memory_remapped(start, len);
+    let remap_runs = coalesce_page_runs(&mut remapped_pages, PAGE);
+    if !remap_runs.is_empty() {
+        victory_gpu::title_memory_remapped_batch(&remap_runs);
     }
-    for (at, section, offset) in mapped_views {
-        victory_gpu::title_memory_view(at, PAGE, section, offset);
+    if !mapped_views.is_empty() {
+        victory_gpu::title_memory_views_batch(&mapped_views);
     }
     ok
 }
@@ -2399,7 +2518,13 @@ mod pool {
             .ops
             .iter()
             .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own };
+                let op = Op {
+                    at: op.at,
+                    len: op.len,
+                    slice: op.slice.clone(),
+                    had: op.had,
+                    own: op.own,
+                };
                 (op, done.load(Ordering::Acquire))
             })
             .collect()
@@ -2612,60 +2737,58 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if hit.is_empty() {
         return;
     }
-    // Unmap interior whole single-page views in parallel via `pool::all` when
-    // multi-threaded mapping is active, leaving multi-page / boundary views to
-    // the single-syscall path below.
-    let parallel = side_by_side() > 1 && hit.len() >= 3;
-    let mut single_ops: Vec<Op> = Vec::new();
-    let mut single_unmapping: Vec<usize> = Vec::new();
-    let mut rest: Vec<usize> = Vec::new();
+    // 将所有完全落入 `[base, end)` 内的整块视图（无论单页还是多页）全部纳入单次 `shown_mut()`、
+    // 批量 `title_memory_unmapping_batch` 与 `pool::all` 并行卸载，仅将至多 2 块跨边界视图留给拆分路径。
+    let mut interior_ops: Vec<Op> = Vec::new();
+    let mut to_forget: Vec<(usize, usize, Slice)> = Vec::new();
+    let mut unmapping_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut boundary: Vec<usize> = Vec::new();
     for at in hit {
-        if parallel
-            && at >= base
+        if at >= base
             && let Some(&(size, _)) = physical.views.get(&at)
-            && size == PAGE
             && at + size <= end
         {
             if let Some((size, slice)) = physical.views.remove(&at) {
-                shown_mut().forget(at, size, &slice);
+                to_forget.push((at, size, slice));
             }
-            single_unmapping.push(at);
+            unmapping_ranges.push((at, size));
             physical.holes.remove(&at);
-            single_ops.push(Op {
+            interior_ops.push(Op {
                 at,
+                len: size,
                 slice: None,
                 had: true,
                 own: lean(),
             });
         } else {
-            rest.push(at);
+            boundary.push(at);
         }
     }
-    for (start, len) in coalesce_page_runs(&mut single_unmapping, PAGE) {
-        victory_gpu::title_memory_unmapping(start, len);
+    if !to_forget.is_empty() {
+        let mut shown = shown_mut();
+        for (at, size, slice) in &to_forget {
+            shown.forget(*at, *size, slice);
+        }
     }
-    if !single_ops.is_empty() {
-        let mut idx = 0;
-        while idx < single_ops.len() {
-            let take = (single_ops.len() - idx).min(GROUP);
-            let batch: Vec<Op> = single_ops[idx..idx + take]
-                .iter()
-                .map(|op| Op {
-                    at: op.at,
-                    slice: None,
-                    had: true,
-                    own: op.own,
-                })
-                .collect();
+    let unmap_runs = coalesce_ranges(&mut unmapping_ranges);
+    if !unmap_runs.is_empty() {
+        victory_gpu::title_memory_unmapping_batch(&unmap_runs);
+    }
+    if !interior_ops.is_empty() {
+        let mut iter = interior_ops.into_iter();
+        loop {
+            let batch: Vec<Op> = iter.by_ref().take(GROUP).collect();
+            if batch.is_empty() {
+                break;
+            }
             for (op, done) in pool::all(batch) {
                 if done {
-                    physical.holes.insert(op.at, PAGE);
+                    physical.holes.insert(op.at, op.len);
                 }
             }
-            idx += take;
         }
     }
-    for at in rest {
+    for at in boundary {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
@@ -3717,6 +3840,137 @@ mod tests {
         // 6. 清理并验证重复解映射仍然幂等。
         assert!(map_aliases(&[(a as u64, 0, (2 * N * PAGE) as u64)]));
         assert!(map_aliases(&[(a as u64, 0, (2 * N * PAGE) as u64)]));
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn shown_is_shown_and_coalesce_section_page_runs() {
+        // 1. 验证 `coalesce_section_page_runs` 同窗口合并连续页且绝不跨不同窗口基址桥接。
+        assert_eq!(coalesce_section_page_runs(&mut [], PAGE), vec![]);
+        let win_a = 0x1000_0000usize;
+        let win_b = win_a + 4 * PAGE; // 刻意紧邻 win_a 末尾，验证绝不跨窗口合并
+        let mut items = vec![
+            (win_a, 3),
+            (win_a, 1),
+            (win_a, 2),
+            (win_a, 2), // 重复页应去重
+            (win_b, 0),
+            (win_b, 1),
+            (win_a, 5),
+        ];
+        assert_eq!(
+            coalesce_section_page_runs(&mut items, PAGE),
+            vec![
+                (win_a + PAGE, 3 * PAGE),
+                (win_a + 5 * PAGE, PAGE),
+                (win_b, 2 * PAGE),
+            ]
+        );
+
+        // 2. 验证 `coalesce_ranges` 合并相邻/重叠的不等长区间并跳过零长项。
+        let mut ranges = vec![
+            (0x30_0000, 4 * PAGE),
+            (0x20_0000, 0),
+            (0x20_0000, 2 * PAGE),
+            (0x20_0000 + 2 * PAGE, 3 * PAGE),
+            (0x30_0000 + PAGE, 5 * PAGE),
+        ];
+        assert_eq!(
+            coalesce_ranges(&mut ranges),
+            vec![
+                (0x20_0000, 5 * PAGE),
+                (0x30_0000, 6 * PAGE),
+            ]
+        );
+
+        // 3. 验证 `Shown::is_shown` 在短视图（<= SHORT）与长视图（> SHORT）上与 `!shown.at(slice).is_empty()` 严格一致。
+        let n = SHORT + 4;
+        let pages = allocate(n);
+        let (s0, s_mid, s_end) = {
+            let table = page_table();
+            (
+                table.pages.get(&pages[0]).cloned().unwrap(),
+                table.pages.get(&pages[2]).cloned().unwrap(),
+                table.pages.get(&pages[n - 1]).cloned().unwrap(),
+            )
+        };
+        let mut shown = Shown::default();
+        assert!(!shown.is_shown(&s0));
+        // 短视图：映射 3 页 [0..3)
+        shown.note(0x5000_0000, 3 * PAGE, &s0);
+        assert!(shown.is_shown(&s0));
+        assert!(shown.is_shown(&s_mid));
+        assert!(!shown.is_shown(&s_end));
+        assert_eq!(shown.is_shown(&s_mid), !shown.at(&s_mid).is_empty());
+        shown.forget(0x5000_0000, 3 * PAGE, &s0);
+        assert!(!shown.is_shown(&s0));
+        assert!(!shown.is_shown(&s_mid));
+        // 长视图：映射 > SHORT 页 [0..n)
+        shown.note(0x6000_0000, n * PAGE, &s0);
+        assert!(shown.is_shown(&s0));
+        assert!(shown.is_shown(&s_mid));
+        assert!(shown.is_shown(&s_end));
+        assert_eq!(shown.is_shown(&s_end), !shown.at(&s_end).is_empty());
+        shown.forget(0x6000_0000, n * PAGE, &s0);
+        assert!(!shown.is_shown(&s0));
+        assert!(!shown.is_shown(&s_end));
+        assert_eq!(XMemFreePhysicalPages(n, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn unmap_batches_interior_multipage_views_and_chunked_null_unmap() {
+        const N: usize = 140; // 跨越 2 个 GROUP=64 分块，同时覆盖内部多页视图与左右边界拆分
+        let pages = allocate(N);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            N * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(base, 0);
+        let at = |k: usize| (base + k * PAGE) as *mut c_void;
+
+        // 构造多种视图混合布局：
+        // [0..16), [16..32), [32..48), [48..60) 多页视图；
+        // [60..76) 横跨首个 GROUP=64 边界的多页视图；
+        // [76..92) 逆序离散单页视图；
+        // [92..128) 多个内部多页视图；
+        // [128..140) 右边界多页视图。
+        for &(off, len) in &[(0, 16), (16, 16), (32, 16), (48, 12), (60, 16), (92, 18), (110, 18), (128, 12)] {
+            assert_eq!(XMemMapPhysicalPages(at(off), len, pages[off..].as_ptr()), at(off));
+        }
+        let rev_pages: Vec<usize> = (76..92).rev().map(|i| pages[i]).collect();
+        assert_eq!(XMemMapPhysicalPages(at(76), 16, rev_pages.as_ptr()), at(76));
+        for i in 0..N {
+            // SAFETY: 第 i 页已映射可读写。
+            unsafe { *at(i).cast::<u8>() = (i as u8).wrapping_mul(5).wrapping_add(7) };
+        }
+
+        // 批量分块解映射 [4..132)（共 128 页 = 2*GROUP），同时拆分左右边界 [0..16) / [128..140) 并整块卸载全部内部多页+单页视图。
+        assert_eq!(XMemMapPhysicalPages(at(4), 128, std::ptr::null()), at(4));
+
+        // 1. 未解映射的左右边界剩余段必须保持原字节完好可读。
+        for i in (0..4).chain(132..N) {
+            assert_eq!(query(at(i)).host.State, MEM_COMMIT, "boundary page {i} should stay mapped");
+            // SAFETY: 边界保留页仍处于映射提交状态。
+            assert_eq!(
+                unsafe { *at(i).cast::<u8>() },
+                (i as u8).wrapping_mul(5).wrapping_add(7)
+            );
+        }
+        // 2. 内部 [4..132) 必须全部回到占位符且从 `PHYSICAL.views` 移除。
+        for i in 4..132 {
+            assert_eq!(query(at(i)).host.State, MEM_RESERVE, "interior page {i} should be unmapped");
+        }
+        {
+            let phys = physical();
+            assert!(!has_view_in(&phys, base + 4 * PAGE, 128 * PAGE));
+        }
+
+        // 3. 清理剩余两端并经无锁合并 `MEM_RESET` 路径释放全部物理页。
+        assert_eq!(XMemMapPhysicalPages(at(0), 4, std::ptr::null()), at(0));
+        assert_eq!(XMemMapPhysicalPages(at(132), N - 132, std::ptr::null()), at(132));
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 }

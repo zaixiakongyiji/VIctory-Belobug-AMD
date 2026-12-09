@@ -20,7 +20,7 @@
 //! ([`cover`]): a write through any of them faults, opens them all and takes
 //! clean and bit from all of them ([`open`]). A view mapped anew of a page
 //! that is guarded elsewhere has the others looked at again
-//! ([`views_mapped`]). What we write ourselves is told at one address and
+//! ([`views_mapped_batch`]). What we write ourselves is told at one address and
 //! counts at all ([`writing`], [`landed_beside`], [`wrote`]). Not so for a
 //! page shown in more than [`MANY_VIEWS`] places (what the title shows where
 //! it has nothing). `VICTORY_VIEW_GUARD=0`: each address for itself, as
@@ -972,13 +972,45 @@ fn invalidate_watched_res_pages(first: usize, last: usize) {
 
 /// 按客体字节区间 `[at, at + len)` 失效重叠的 `WATCHED_RES` 项；`len == 0` 视作释放 `at` 所在整块保留区。
 fn invalidate_watched_res(at: usize, len: usize) {
-    let first = at / PAGE;
-    let last = if len == 0 {
-        first.saturating_add(1)
-    } else {
-        at.saturating_add(len).div_ceil(PAGE).max(first.saturating_add(1))
+    invalidate_watched_res_batch(&[(at, len)]);
+}
+
+/// 批量失效与多段客体区间重叠的 `WATCHED_RES` 缓存项，整批仅递增一次代数、最多获取一次读/写锁。
+fn invalidate_watched_res_batch(runs: &[(usize, usize)]) {
+    if runs.is_empty() {
+        return;
+    }
+    WATCHED_RES_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut page_runs: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for &(at, len) in runs {
+        let first = at / PAGE;
+        let last = if len == 0 {
+            first.saturating_add(1)
+        } else {
+            at.saturating_add(len).div_ceil(PAGE).max(first.saturating_add(1))
+        };
+        if first < last {
+            page_runs.push((first, last));
+        }
+    }
+    if page_runs.is_empty() {
+        return;
+    }
+    let has_overlap = {
+        let cache = WATCHED_RES.read().unwrap_or_else(|e| e.into_inner());
+        if cache.is_empty() {
+            return;
+        }
+        page_runs.iter().any(|&(first, last)| {
+            let idx = cache.partition_point(|r| r.last <= first);
+            cache.get(idx).is_some_and(|r| r.first < last)
+        })
     };
-    invalidate_watched_res_pages(first, last);
+    if !has_overlap {
+        return;
+    }
+    let mut cache = WATCHED_RES.write().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|r| !page_runs.iter().any(|&(first, last)| r.first < last && r.last > first));
 }
 
 /// 零副作用只读探测 `page` 所在保留区是否启用了 `MEM_WRITE_WATCH`：
@@ -2398,6 +2430,7 @@ impl Bits {
 
     /// Whether a bit of `[first, last)` is set.
     fn any(&self, first: usize, last: usize) -> bool {
+        let last = last.min(Bits::PIECES * Bits::WORDS * 64).max(first);
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -2580,7 +2613,7 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         let given = if g.aliased.contains(block) {
             // (The views as the table has them now, as `open` looks them up;
             // a view mapped after this opens what is guarded of the page
-            // again, holding the lock alone: `views_mapped`.)
+            // again, holding the lock alone: `views_mapped_batch`.)
             let mut now: Vec<usize> = crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect();
             now.push(block);
             now.sort_unstable();
@@ -3632,7 +3665,7 @@ pub(crate) const MANY_VIEWS: usize = 64;
 
 /// Whether all the views of a guarded page are guarded together
 /// (`VICTORY_VIEW_GUARD`).
-fn view_guard() -> bool {
+pub(crate) fn view_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_GUARD").is_none_or(|v| v != "0"))
 }
@@ -3834,7 +3867,18 @@ fn holes_once() -> u64 {
 /// What the runtime maps, unmaps or commits at `[at, at + len)`: the answers
 /// for holes there no longer stand.
 fn forget_holes(at: usize, len: usize) {
-    forget_holes_in(&mut HOLES_ASKED.lock().unwrap_or_else(|e| e.into_inner()), at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    forget_holes_batch(&[(at, len)]);
+}
+
+/// 批量遗忘 `runs` 覆盖的空洞缓存条目，整批仅锁一次 `HOLES_ASKED`。
+fn forget_holes_batch(runs: &[(usize, usize)]) {
+    if runs.is_empty() {
+        return;
+    }
+    let mut holes = HOLES_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    for &(at, len) in runs {
+        forget_holes_in(&mut holes, at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    }
 }
 
 /// Takes the holes overlapping blocks `[first, last)` out of `holes`.
@@ -4133,27 +4177,24 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     crate::descriptor::host::page_written(at, len);
 }
 
-/// The runtime mapped a view of the physical bytes `[offset, offset + len)`
-/// of `section` (`crate::inplace::title_memory_view`): the view is
-/// writable, so the same bytes guarded at another view must be checked
-/// again - and are, the pages noted written, which also has the next check
-/// guard the new view ([`cover`]).
-pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
-    let ranges = crate::inplace::views_of_section(section, offset, len);
+/// 批量处理运行时新映射视图（由 `crate::inplace::title_memory_views_batch` 在单次 `VIEWS.write()` 中收集区间后调用）：
+/// 对别名区间通知置放贴图刷新，并仅在命中 `PROTECTED` 块时单次持 `GUARDS.write()` 批量解护栏。
+pub(crate) fn views_mapped_batch(aliased_ranges: &[(usize, usize)], guard_ranges: &[(usize, usize)]) {
     // If these physical pages are aliased across multiple virtual views, notify
     // placed texture slots at every alias so textures filled via a temporary
     // write-alias mapping re-upload immediately instead of staying black/stale.
-    if ranges.len() >= 2 {
-        for &(at, n) in &ranges {
-            crate::descriptor::host::remapped(at, n);
-        }
+    for &(at, n) in aliased_ranges {
+        crate::descriptor::host::remapped(at, n);
     }
-    if !view_guard() {
+    if !view_guard() || guard_ranges.is_empty() {
         return;
     }
     // (A block is noted in `PROTECTED` ahead of the look at its page's views
     // that did not find this one yet.)
-    if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
+    if !guard_ranges
+        .iter()
+        .any(|&(at, n)| n != 0 && PROTECTED.any(at / BLOCK, at.saturating_add(n).div_ceil(BLOCK)))
+    {
         return;
     }
     // All of them, once one is guarded: another may have been made clean
@@ -4161,8 +4202,17 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
     let g = guards();
-    let blocks: Vec<usize> =
-        ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
+    let mut blocks: Vec<usize> = Vec::new();
+    for &(at, n) in guard_ranges {
+        if n == 0 {
+            continue;
+        }
+        blocks.extend(g.protected.range(at / BLOCK..at.saturating_add(n).div_ceil(BLOCK)));
+    }
+    if blocks.len() > 1 {
+        blocks.sort_unstable();
+        blocks.dedup();
+    }
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
     unguard(&g, &blocks);
@@ -4171,7 +4221,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// The runtime is about to unmap a view of which it maps a part again at
 /// once ([`title_memory_unmapping`] of all of it comes next): the title's
 /// threads may write through that part before we are told of it
-/// ([`views_mapped`]). What is guarded of its pages at other views is opened,
+/// ([`views_mapped_batch`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
@@ -4431,12 +4481,29 @@ fn bump_remap_epoch() {
 }
 
 pub fn title_memory_remapped(at: usize, len: usize) {
-    invalidate_watched_res(at, len);
+    title_memory_remapped_batch(&[(at, len)]);
+}
+
+/// 批量通知运行时已完成多段客体内存重映射：整批仅递增一次 `REMAP_EPOCH`、单次扫/锁
+/// `WATCHED_RES` / `HOLES_ASKED` / `inplace::VIEWS`，且无受影响块时完全跳过 `GUARDS.write()`。
+pub fn title_memory_remapped_batch(runs: &[(usize, usize)]) {
+    if runs.is_empty() {
+        return;
+    }
+    invalidate_watched_res_batch(runs);
     bump_remap_epoch();
-    crate::host::card_steps::invalidate_mapped_range(at, len);
-    forget_holes(at, len);
-    crate::texback::remapped(at, len);
-    open(&title_memory_changed(at, len), at, at.saturating_add(len));
+    for &(at, len) in runs {
+        crate::host::card_steps::invalidate_mapped_range(at, len);
+    }
+    forget_holes_batch(runs);
+    for &(at, len) in runs {
+        crate::texback::remapped(at, len);
+    }
+    if let Some(g) = title_memory_changed_batch(runs, false) {
+        for &(at, len) in runs {
+            open(&g, at, at.saturating_add(len));
+        }
+    }
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4445,27 +4512,53 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
-    invalidate_watched_res(at, len);
-    bump_remap_epoch();
-    crate::host::card_steps::invalidate_mapped_range(at, len);
-    forget_holes(at, len);
-    crate::texback::remapped(at, len);
-    forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let mut g = title_memory_changed(at, len);
-    if CHANGING.get().0 && len != 0 {
-        CHANGING.set((true, true));
-        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-        match g.changing.last_mut() {
-            Some(before) if before.1 == first => before.1 = last,
-            _ => g.changing.push((first, last)),
-        }
+    title_memory_unmapping_batch(&[(at, len)]);
+}
+
+/// 批量通知运行时即将解映射多段客体内存：压缩 `WATCHED_RES` / `HOLES_ASKED` / `inplace::VIEWS`
+/// 及 `GUARDS.write()` 次数至整批至多一次；非 `CHANGING` 且无受影响块时完全跳过 `GUARDS.write()`。
+pub fn title_memory_unmapping_batch(runs: &[(usize, usize)]) {
+    if runs.is_empty() {
+        return;
     }
-    let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
-    for block in blocks {
-        g.protected.remove(block);
-        g.clean.remove(block);
-        PUBLISHED.clear(block);
-        PROTECTED.clear(block);
+    invalidate_watched_res_batch(runs);
+    bump_remap_epoch();
+    for &(at, len) in runs {
+        crate::host::card_steps::invalidate_mapped_range(at, len);
+    }
+    forget_holes_batch(runs);
+    for &(at, len) in runs {
+        crate::texback::remapped(at, len);
+        forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    }
+    if let Some(mut g) = title_memory_changed_batch(runs, true) {
+        if CHANGING.get().0 {
+            for &(at, len) in runs {
+                if len == 0 {
+                    continue;
+                }
+                CHANGING.set((true, true));
+                let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+                match g.changing.last_mut() {
+                    Some(before) if before.1 == first => before.1 = last,
+                    _ => g.changing.push((first, last)),
+                }
+            }
+        }
+        for &(at, len) in runs {
+            let first = at / BLOCK;
+            let last = at.saturating_add(len).div_ceil(BLOCK);
+            if first >= last {
+                continue;
+            }
+            let blocks: Vec<usize> = g.protected.range(first..last).collect();
+            for block in blocks {
+                g.protected.remove(block);
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                PROTECTED.clear(block);
+            }
+        }
     }
 }
 
@@ -4543,41 +4636,85 @@ fn forget_views(first: usize, last: usize) {
     }
 }
 
-/// Tells what keeps track of what title memory shows; the guards, with no
-/// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+/// 在 `GUARDS` 共享读锁下预检 `runs` 是否存在任何需要独占 `GUARDS.write()` 清理或记录的状态。
+/// 只要存在正在持 `BUSY` 变更的并发共享线程、或命中 `PROTECTED`/`protected`/`clean`/`aliased`/`absent`/`foreign`、
+/// 或 `need_changing && CHANGING` 为真，均返回 `true` 升至独占写锁，绝不漏清。
+fn needs_guards_write(runs: &[(usize, usize)], need_changing: bool) -> bool {
+    if need_changing && CHANGING.get().0 && runs.iter().any(|&(_, len)| len != 0) {
+        return true;
+    }
+    let g = guards_shared();
+    runs.iter().any(|&(at, len)| {
+        let first = at / BLOCK;
+        let last = at.saturating_add(len).div_ceil(BLOCK);
+        if first >= last {
+            return false;
+        }
+        BUSY.any(first, last)
+            || PROTECTED.any(first, last)
+            || g.protected.0.any(first, last)
+            || g.clean.0.any(first, last)
+            || g.aliased.0.any(first, last)
+            || g.absent.0.any(first, last)
+            || g.foreign.range(first..last).next().is_some()
+    })
+}
+
+/// 批量通知贴图/就地视图缓存客体内存映射已变化；若无须变更 `GUARDS` 则跳过独占写锁返回 `None`。
+fn title_memory_changed_batch(
+    runs: &[(usize, usize)],
+    need_changing: bool,
+) -> Option<std::sync::RwLockWriteGuard<'static, Guards>> {
     // A placed texture there arrives, goes or changes with no descriptor
     // written. Also notify any other virtual views sharing the same physical
-    // pages BEFORE `views_gone` removes this mapping (fixes temporary write-alias
-    // uploads leaving placed sand/asphalt/vehicle textures black for 500-3800 frames).
-    crate::descriptor::host::remapped(at, len);
-    if len != 0 {
-        for other in elsewhere(at, len).into_iter().flat_map(|(_, others)| others) {
-            crate::descriptor::host::remapped(other, BLOCK);
-        }
+    // pages in the same single-pass `views_gone_batch` removal.
+    for &(at, len) in runs {
+        crate::descriptor::host::remapped(at, len);
     }
-    // The views the runtime told us of there are no longer what it shows.
-    crate::inplace::views_gone(at, len);
+    let aliases = crate::inplace::views_gone_batch(runs, view_guard());
+    for other in aliases {
+        crate::descriptor::host::remapped(other, BLOCK);
+    }
     // And nothing stays in place over it.
-    crate::inplace::title_memory_freeing(at, len);
+    for &(at, len) in runs {
+        crate::inplace::title_memory_freeing(at, len);
+    }
+    if !needs_guards_write(runs, need_changing) {
+        return None;
+    }
+    #[cfg(test)]
+    TEST_CHANGED_GUARDS_WRITES.with(|c| c.set(c.get() + 1));
     let mut g = guards();
-    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
-    let absent: Vec<usize> = g.absent.range(range.clone()).collect();
-    for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
-            PUBLISHED.clear(block);
+    for &(at, len) in runs {
+        let first = at / BLOCK;
+        let last = at.saturating_add(len).div_ceil(BLOCK);
+        if first >= last {
+            continue;
+        }
+        let range = first..last;
+        let absent: Vec<usize> = g.absent.range(range.clone()).collect();
+        for block in absent {
+            g.absent.remove(block);
+            if g.held.remove(block) {
+                PUBLISHED.clear(block);
+            }
+        }
+        let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
+        for block in foreign {
+            g.foreign.remove(&block);
+        }
+        let aliased: Vec<usize> = g.aliased.range(range).collect();
+        for block in aliased {
+            g.aliased.remove(block);
         }
     }
-    let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
-    for block in foreign {
-        g.foreign.remove(&block);
-    }
-    let aliased: Vec<usize> = g.aliased.range(range).collect();
-    for block in aliased {
-        g.aliased.remove(block);
-    }
-    g
+    Some(g)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 单测核验 `title_memory_changed_batch` 实际进入 `GUARDS.write()` 的次数（线程局部，零并行干扰）。
+    static TEST_CHANGED_GUARDS_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -6173,6 +6310,128 @@ mod tests {
         let top = usize::MAX - 16;
         writing(top, PAGE);
         title_memory_remapped(top, usize::MAX);
+        title_memory_remapped_batch(&[(top, usize::MAX)]);
+        title_memory_unmapping_batch(&[]);
+        title_memory_remapped_batch(&[]);
+    }
+
+    #[test]
+    fn title_memory_batch_skips_guards_write_when_unaffected_and_clears_protected_absent_foreign() {
+        let writes = || TEST_CHANGED_GUARDS_WRITES.with(std::cell::Cell::get);
+        let clean = 0x6_8000_0000usize;
+        let clean_runs = [(clean, BLOCK), (clean + 2 * BLOCK, BLOCK)];
+        assert!(!needs_guards_write(&clean_runs, false));
+        assert!(!needs_guards_write(&clean_runs, true));
+
+        // 无受影响区间调用批接口应直接走快径完成，0 次进入 `GUARDS.write()`。
+        let before = writes();
+        title_memory_remapped_batch(&clean_runs);
+        title_memory_unmapping_batch(&clean_runs);
+        assert_eq!(writes(), before, "unaffected batch must skip GUARDS.write()");
+
+        // `CHANGING` 激活时：`unmapping` 必须升写锁登记 `g.changing`，`remapped` 仍可走快径跳过。
+        {
+            let _changing = title_memory_remapping();
+            assert!(needs_guards_write(&[(clean, BLOCK)], true));
+            assert!(!needs_guards_write(&[(clean, BLOCK)], false));
+            let w0 = writes();
+            title_memory_remapped_batch(&clean_runs);
+            assert_eq!(writes(), w0, "remapped batch does not write g.changing");
+            title_memory_unmapping_batch(&[(clean, BLOCK), (clean + BLOCK, BLOCK)]);
+            assert_eq!(writes(), w0 + 1, "unmapping batch takes GUARDS.write() once for all runs");
+            assert!(
+                GUARDS
+                    .read()
+                    .unwrap()
+                    .changing
+                    .iter()
+                    .any(|&(a, b)| a <= clean / BLOCK && b >= clean / BLOCK + 2)
+            );
+        }
+        assert!(
+            !GUARDS
+                .read()
+                .unwrap()
+                .changing
+                .iter()
+                .any(|&(a, b)| a <= clean / BLOCK && b >= clean / BLOCK + 2)
+        );
+
+        // `absent` + `held` + `PUBLISHED` 命中时不得跳过写锁，批通知后须全部清除。
+        let abs_blk = 0x6_8100_0000usize / BLOCK;
+        {
+            let g = guards();
+            g.absent.insert(abs_blk);
+            g.held.insert(abs_blk);
+            PUBLISHED.set(abs_blk);
+        }
+        assert!(needs_guards_write(&[(abs_blk * BLOCK, BLOCK)], false));
+        let w_abs = writes();
+        title_memory_remapped_batch(&[(abs_blk * BLOCK, BLOCK)]);
+        assert_eq!(writes(), w_abs + 1);
+        {
+            let g = GUARDS.read().unwrap();
+            assert!(!g.absent.contains(abs_blk));
+            assert!(!g.held.contains(abs_blk));
+            assert!(!PUBLISHED.any(abs_blk, abs_blk + 1));
+        }
+
+        // `foreign` 命中时不得跳过写锁，批解映射后须清除。
+        let for_blk = 0x6_8200_0000usize / BLOCK;
+        {
+            let mut g = guards();
+            g.foreign.insert(for_blk);
+        }
+        assert!(needs_guards_write(&[(for_blk * BLOCK, BLOCK)], true));
+        let w_for = writes();
+        title_memory_unmapping_batch(&[(for_blk * BLOCK, BLOCK)]);
+        assert_eq!(writes(), w_for + 1);
+        assert!(!GUARDS.read().unwrap().foreign.contains(&for_blk));
+
+        // 真实受护栏视图命中 `protected` 时不得跳过写锁，2 段区间仅取 1 次写锁并全部恢复可写。
+        let (section, one, two) = two_views(2 * BLOCK);
+        assert_eq!(guard(one, one + 2 * BLOCK), Some(vec![one / PAGE, (one + BLOCK) / PAGE]));
+        assert!(!writable(one) && !writable(one + BLOCK));
+        assert!(needs_guards_write(&[(one, BLOCK), (one + BLOCK, BLOCK)], false));
+        let w_prot = writes();
+        title_memory_remapped_batch(&[(one, BLOCK), (one + BLOCK, BLOCK)]);
+        assert_eq!(writes(), w_prot + 1);
+        assert!(writable(one) && writable(one + BLOCK));
+        drop_views(section, &[one, two], 2 * BLOCK);
+    }
+
+    #[test]
+    fn title_memory_views_batch_unguards_aliased_protected_views() {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        const SIZE: usize = 2 * BLOCK;
+        // SAFETY: fresh pagefile section mapped twice for alias guard verification.
+        let (section, one, two) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+            let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+            assert_ne!(one, 0);
+            assert_ne!(two, 0);
+            (section as usize, one, two)
+        };
+        crate::inplace::title_memory_view(one, SIZE, section, 0);
+        assert_eq!(guard(one, one + SIZE), Some(vec![one / PAGE, (one + BLOCK) / PAGE]));
+        assert!(!writable(one) && !writable(one + BLOCK));
+        // 批量登记指向同一物理段的新别名视图 `two`：必须单次解开已护栏的 `one` 两块。
+        crate::inplace::title_memory_views_batch(&[
+            (two, BLOCK, section, 0),
+            (two + BLOCK, BLOCK, section, BLOCK as u64),
+        ]);
+        assert!(writable(one) && writable(one + BLOCK));
+        drop_views(section, &[one, two], SIZE);
     }
 }
 

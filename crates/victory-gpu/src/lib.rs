@@ -143,11 +143,15 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use inplace::{
+    title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view,
+    title_memory_views_batch,
+};
 pub use wc::title_memory_protection;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write, writing_with_aliases as kernel_wrote_plain,
+    title_memory_remapped_batch, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+    title_memory_unmapping_batch, title_memory_written, writing as kernel_will_write,
+    writing_with_aliases as kernel_wrote_plain,
 };

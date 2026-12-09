@@ -2994,10 +2994,14 @@ impl HostHeap {
         self.quick_is(index, 0);
         self.made.set(index, key);
         self.clear_null_kind(index);
-        let src_handle = views.slot_handle(made.at);
+        let src_handle = if made.main_null_cbv {
+            static_null_cbv().unwrap_or_else(|| views.slot_handle(made.at))
+        } else {
+            views.slot_handle(made.at)
+        };
         if let Some(host) = host() {
             crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
-            // SAFETY: `self.cpu(index)` 为标题堆有效槽位，`src_handle` 为当前线程非着色器可见 `ListViews` 槽位。
+            // SAFETY: `self.cpu(index)` 为标题堆有效槽位，`src_handle` 为当前线程非着色器可见 `ListViews`/`StaticNulls` 槽位。
             unsafe {
                 host.device.CopyDescriptorsSimple(
                     1,
@@ -3515,9 +3519,14 @@ impl HostHeap {
             ptr: heap_start + i as usize * heap_step,
         };
         let emit_batch_and_keep =
-            |at: u32, twin_ok: bool, kept_ref: Option<&ID3D12Resource>, batch: &mut CopyBatch| {
+            |at: u32, main_null_cbv: bool, twin_ok: bool, kept_ref: Option<&ID3D12Resource>, batch: &mut CopyBatch| {
                 self.clear_null_kind(index);
-                batch.push_main(self, index, slot_h(at));
+                let main_src = if main_null_cbv {
+                    static_null_cbv().unwrap_or_else(|| slot_h(at))
+                } else {
+                    slot_h(at)
+                };
+                batch.push_main(self, index, main_src);
                 if twin_ok && twins {
                     batch.push_twin(self, self.raw + index, slot_h(at + 1));
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3621,7 +3630,7 @@ impl HostHeap {
                         };
                     }
                 }
-                emit_batch_and_keep(existing.at, existing.twin, existing.kept.as_ref(), batch);
+                emit_batch_and_keep(existing.at, existing.main_null_cbv, existing.twin, existing.kept.as_ref(), batch);
                 let need_resolved = calc_need_resolved(&existing.listed);
                 let resolved = (need_resolved || need_static).then(|| existing.resolved.clone());
                 let static_meta = need_static.then_some((existing.epoch, existing.mip_deferred));
@@ -3713,11 +3722,10 @@ impl HostHeap {
                 return ListedOutcome::Fallback;
             };
             let gpu = shadow.gpu(address);
-            let cbv_size = if gpu.is_multiple_of(256) {
-                constant_bytes(size).min(((width - offset) & !255) as u32)
-            } else {
-                0
-            };
+            let cbv_size = direct_cbv_main_size(gpu, offset, width, size);
+            let has_static_null_cbv = static_null_cbv().is_some();
+            let create_main_cbv = should_create_listed_main_cbv(cbv_size, has_static_null_cbv);
+            let main_null_cbv = cbv_size == 0 && has_static_null_cbv;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -3732,7 +3740,11 @@ impl HostHeap {
                 },
             };
             // SAFETY: `h_main`/`h_twin` 位于本线程非着色器可见 `ListViews` 堆，`shadow.buffer` 存活。
-            crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_CBV);
+            // `cbv_size == 0`（非 256B 对齐）时免调 `CreateConstantBufferView`，由 `CopyBatch` 复用预烘焙 `static_null_cbv`；
+            // `cbv_size > 0` 时保留真实 CBV 创建以兼容 `victory-shader/src/emit/lower.rs:7754,7778-7787` 混合源 PHI 回退读。
+            if create_main_cbv {
+                crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_CBV);
+            }
             crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_SRV);
             unsafe {
                 if cbv_size > 0 {
@@ -3741,7 +3753,7 @@ impl HostHeap {
                         SizeInBytes: cbv_size,
                     };
                     host.device.CreateConstantBufferView(Some(&cbv), h_main);
-                } else {
+                } else if create_main_cbv {
                     let null_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
                     host.device.CreateConstantBufferView(Some(&null_cbv), h_main);
                 }
@@ -3762,7 +3774,7 @@ impl HostHeap {
                 tabled: None,
             };
             let view_epoch = ListViewEpoch::Buffer { address, epochs: buf_epochs };
-            emit_batch_and_keep(at, true, kept.as_ref(), batch);
+            emit_batch_and_keep(at, main_null_cbv, true, kept.as_ref(), batch);
             let out_resolved = (calc_need_resolved(&listed) || need_static).then(|| resolved.clone());
             let static_meta = need_static.then_some((view_epoch, false));
             commit_slot(views);
@@ -3771,6 +3783,7 @@ impl HostHeap {
                 ListView {
                     at,
                     twin: true,
+                    main_null_cbv,
                     kept,
                     epoch: view_epoch,
                     resolved,
@@ -3860,7 +3873,7 @@ impl HostHeap {
         } else {
             false
         };
-        emit_batch_and_keep(at, twin, kept.as_ref(), batch);
+        emit_batch_and_keep(at, false, twin, kept.as_ref(), batch);
         let out_resolved = (calc_need_resolved(&listed) || need_static).then(|| resolved.clone());
         let static_meta = need_static.then_some((view_epoch, mip_deferred));
         commit_slot(views);
@@ -3869,6 +3882,7 @@ impl HostHeap {
             ListView {
                 at,
                 twin,
+                main_null_cbv: false,
                 kept,
                 epoch: view_epoch,
                 resolved,
@@ -6179,6 +6193,24 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// 计算 direct CBV 主槽的有效 256B 对齐字节数；未 256B 对齐或尾部不足 256B 时返回 `0`。
+#[inline]
+fn direct_cbv_main_size(gpu: u64, offset: u64, width: u64, size: u32) -> u32 {
+    if gpu.is_multiple_of(256) && offset < width {
+        u64::from(constant_bytes(size)).min((width - offset) & !255) as u32
+    } else {
+        0
+    }
+}
+
+/// 判定 `make_listed_slot` 是否仍需对主槽调用 `CreateConstantBufferView`：
+/// - `cbv_size > 0`（256B 对齐）时必须创建真实 CBV，保护混合源 PHI 回退 `cbufferLoadLegacy` 读主槽路径；
+/// - `cbv_size == 0`（非 256B 对齐）且预烘焙 `static_null_cbv` 可用时跳过 `CreateConstantBufferView`，由 `CopyBatch` 复用静态空 CBV。
+#[inline]
+fn should_create_listed_main_cbv(cbv_size: u32, has_static_null_cbv: bool) -> bool {
+    cbv_size > 0 || !has_static_null_cbv
+}
+
 /// Renderer port 5 ([`crate::port_cbv`]): the constant buffer of `size` bytes
 /// at `gpu` of `buffer` as a constant buffer view at `at` where it can be (on
 /// 256 bytes; else a null one) and a raw view of its bytes at `twin`, which
@@ -6197,19 +6229,30 @@ fn constant_twinned(
         return false;
     };
     let room = width - offset;
-    let cbv = if gpu.is_multiple_of(256) && room >= 256 {
-        D3D12_CONSTANT_BUFFER_VIEW_DESC {
-            BufferLocation: gpu,
-            SizeInBytes: constant_bytes(size).min((room & !255) as u32),
-        }
-    } else {
-        D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
-    };
+    let cbv_size = direct_cbv_main_size(gpu, offset, width, size);
     let bytes = u64::from(constant_bytes(size)).min(room) & !3;
     // SAFETY: slots of our heaps; the ranges lie in the live buffer.
-    crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_CBV);
     unsafe {
-        host.device.CreateConstantBufferView(Some(&cbv), at);
+        if cbv_size > 0 {
+            crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_CBV);
+            let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: gpu,
+                SizeInBytes: cbv_size,
+            };
+            host.device.CreateConstantBufferView(Some(&cbv), at);
+        } else if let Some(null_cbv) = static_null_cbv() {
+            crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
+            host.device.CopyDescriptorsSimple(
+                1,
+                at,
+                null_cbv,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        } else {
+            crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_CBV);
+            let null_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            host.device.CreateConstantBufferView(Some(&null_cbv), at);
+        }
         if let Some(twin) = twin {
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
@@ -8779,6 +8822,7 @@ mod tests {
                         last_frame: u64| ListView {
             at,
             twin: cbv_direct != 0,
+            main_null_cbv: false,
             kept: None,
             epoch: ListViewEpoch::None,
             resolved,
@@ -8941,6 +8985,7 @@ mod tests {
         let mk_entry = |at: u32, cbv_direct: u8, last_frame: u64| ListView {
             at,
             twin: cbv_direct != 0,
+            main_null_cbv: false,
             kept: None,
             epoch: ListViewEpoch::None,
             resolved: ResolvedTarget::None,
@@ -9080,13 +9125,30 @@ mod tests {
         assert_eq!(heap.null_kind_of(0), NULL_TEX2D_SRV);
         assert_eq!(heap.null_kind_of(15), NULL_TEX2D_SRV);
 
-        // `StaticNulls` 三种预烘焙空视图均存在且句柄互异。
+        // `StaticNulls` 四种预烘焙空视图（含 `null_cbv`）均存在且句柄互异。
         let h_tex = static_null_tex2d_srv().expect("static tex2d srv");
         let h_buf = static_null_buffer_srv().expect("static buffer srv");
         let h_uav = static_null_buffer_uav().expect("static buffer uav");
+        let h_cbv = static_null_cbv().expect("static null cbv");
         assert_ne!(h_tex.ptr, h_buf.ptr);
         assert_ne!(h_tex.ptr, h_uav.ptr);
+        assert_ne!(h_tex.ptr, h_cbv.ptr);
         assert_ne!(h_buf.ptr, h_uav.ptr);
+        assert_ne!(h_buf.ptr, h_cbv.ptr);
+        assert_ne!(h_uav.ptr, h_cbv.ptr);
+
+        // 校验 direct CBV 主槽 256B 对齐判定与静态空 CBV 跳检不变量：
+        // - 非 256B 对齐或尾部不足 256B -> `cbv_size == 0`，存在 `static_null_cbv` 时跳过 `CreateConstantBufferView`；
+        // - 256B 对齐且尾部 >= 256B -> `cbv_size > 0`，必须保留真实 CBV 创建以兼容混合源 PHI 回退读。
+        assert_eq!(direct_cbv_main_size(0x1000_0010, 0x10, 4096, 256), 0);
+        assert_eq!(direct_cbv_main_size(0x1000_0100, 0x100, 0x180, 256), 0);
+        assert_eq!(direct_cbv_main_size(0x1000_0100, 0x100, 4096, 64), 256);
+        assert_eq!(direct_cbv_main_size(0x1000_0000, 0, 4096, 512), 512);
+        assert_eq!(direct_cbv_main_size(0x1000_0000, 0, 1u64 << 32, 512), 512);
+        assert!(!should_create_listed_main_cbv(0, true));
+        assert!(should_create_listed_main_cbv(0, false));
+        assert!(should_create_listed_main_cbv(256, true));
+        assert!(should_create_listed_main_cbv(256, false));
 
         // 构造真实可读客体内存用于 `for_draw=true` 真实缓冲视图物化。
         let mut backing = vec![0x5Au8; 4096];
@@ -9429,12 +9491,13 @@ fn classify_static_null(view: &View) -> Option<u8> {
     }
 }
 
-/// 全局预烘焙只读非着色器可见空描述符堆（消除 `make_null`/`clear_twin`/`mirror_chunk` 热路径重复 `Create*View`）。
+/// 全局预烘焙只读非着色器可见空描述符堆（消除 `make_null`/`clear_twin`/`mirror_chunk`/`make_listed_slot` 热路径重复 `Create*View`）。
 struct StaticNulls {
     _heap: ID3D12DescriptorHeap,
     tex2d_srv: D3D12_CPU_DESCRIPTOR_HANDLE,
     raw_buf_srv: D3D12_CPU_DESCRIPTOR_HANDLE,
     buf_uav: D3D12_CPU_DESCRIPTOR_HANDLE,
+    null_cbv: D3D12_CPU_DESCRIPTOR_HANDLE,
 }
 
 // SAFETY: 只读非着色器可见 CPU 描述符堆，一次性创建后内容不可变，跨线程拷贝源安全。
@@ -9453,7 +9516,7 @@ fn static_nulls() -> Option<&'static StaticNulls> {
         host.device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 3,
+                NumDescriptors: 4,
                 ..Default::default()
             })
             .ok()?
@@ -9466,10 +9529,14 @@ fn static_nulls() -> Option<&'static StaticNulls> {
     let tex2d_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start };
     let raw_buf_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step };
     let buf_uav = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step * 2 };
+    let null_cbv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step * 3 };
     null_view(tex2d_srv);
     null_buffer_view(raw_buf_srv);
     null_buffer_uav(buf_uav);
-    let _ = STATIC_NULLS.set(StaticNulls { _heap: heap, tex2d_srv, raw_buf_srv, buf_uav });
+    let empty_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+    // SAFETY: `null_cbv` 位于刚创建的 4 槽只读 CPU 堆。
+    unsafe { host.device.CreateConstantBufferView(Some(&empty_cbv), null_cbv) };
+    let _ = STATIC_NULLS.set(StaticNulls { _heap: heap, tex2d_srv, raw_buf_srv, buf_uav, null_cbv });
     STATIC_NULLS.get()
 }
 
@@ -9486,6 +9553,11 @@ fn static_null_buffer_srv() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
 #[inline]
 fn static_null_buffer_uav() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     static_nulls().map(|n| n.buf_uav)
+}
+
+#[inline]
+fn static_null_cbv() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    static_nulls().map(|n| n.null_cbv)
 }
 
 #[inline]
@@ -9721,6 +9793,8 @@ struct ListView {
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
+    /// `cbv_size == 0` 的 direct CBV 主槽复用预烘焙 `static_null_cbv`，无需在 `ListViews` 堆中写入 `h_main`。
+    main_null_cbv: bool,
     kept: Kept,
     epoch: ListViewEpoch,
     resolved: ResolvedTarget,

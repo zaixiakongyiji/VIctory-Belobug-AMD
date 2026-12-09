@@ -1983,6 +1983,8 @@ struct HeapTexGateState {
 struct HeapTexGate {
     state: std::sync::Mutex<HeapTexGateState>,
     done: std::sync::Condvar,
+    /// 若当前帧存在待 `heap_buffers` 承接的单次 `Remaining` 续跑，记录该帧号供无锁快判；否则 `u64::MAX`。
+    remaining_frame: AtomicU64,
 }
 
 struct HeapTexGuard<'a> {
@@ -1999,7 +2001,13 @@ impl HeapTexGate {
                 non_bake_frame: None,
             }),
             done: std::sync::Condvar::new(),
+            remaining_frame: AtomicU64::new(u64::MAX),
         }
+    }
+
+    #[inline]
+    fn has_remaining_for(&self, frame: u64) -> bool {
+        self.remaining_frame.load(Ordering::Acquire) == frame
     }
 
     fn enter(&self, frame: u64, host_id: usize, baking: bool) -> Option<HeapTexGuard<'_>> {
@@ -2018,6 +2026,7 @@ impl HeapTexGate {
             Some((f, h, NonBakeGateState::Done)) if f == frame && h == host_id => None,
             Some((f, h, NonBakeGateState::Remaining(rem))) if f == frame && h == host_id => {
                 st.running = true;
+                self.remaining_frame.store(u64::MAX, Ordering::Release);
                 // 续跑通道释放时无条件锁定为 `Done`，确保单帧至多一次有界续跑。
                 Some(HeapTexGuard {
                     gate: self,
@@ -2061,12 +2070,72 @@ impl Drop for HeapTexGuard<'_> {
         st.running = false;
         if let Some(k) = self.mark_non_bake {
             st.non_bake_frame = Some(k);
+            match k.2 {
+                NonBakeGateState::Remaining(_) => {
+                    self.gate.remaining_frame.store(k.0, Ordering::Release);
+                }
+                NonBakeGateState::Done => {
+                    self.gate.remaining_frame.store(u64::MAX, Ordering::Release);
+                }
+            }
         }
         self.gate.done.notify_all();
     }
 }
 
 static HEAP_TEX_GATE: HeapTexGate = HeapTexGate::new();
+
+/// 非 `VICTORY_SWEEP_PER_HEAP` 模式下全堆共享的 `heap_buffer_pass` 帧认领槽；
+/// `early_textures` 提前预热与 `heap_buffers` 共享同一原子槽，确保单帧至多派发一次。
+static HEAP_BUFFERS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+/// 最近出现 `SLOT_STRIDES` 着色器请求的帧号，防止纯菜单/2D 帧提前触发无谓 `hbp_work`。
+static LAST_STRIDES_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+fn claim_heap_buffers_frame(slot: &AtomicU64, frame: u64) -> bool {
+    slot.load(Ordering::Relaxed) != frame && slot.swap(frame, Ordering::Relaxed) != frame
+}
+
+/// 判定是否应在 `early_textures` 入口提前异步发起 `hbp_work`：
+/// 仅当 `aside` 开启、最近 2 帧内存在 `SLOT_STRIDES` 活跃使用且本帧/本堆尚未被认领时返回 `true`。
+#[inline]
+fn should_prekick_heap_buffers(
+    aside_on: bool,
+    frame: u64,
+    last_strides_frame: u64,
+    already_claimed: bool,
+) -> bool {
+    aside_on
+        && !already_claimed
+        && last_strides_frame != u64::MAX
+        && frame.saturating_sub(last_strides_frame) <= 2
+}
+
+/// `HT_BOOKKEEP`（`bk`）偶发逼近/超出单帧时间预算时，对存在真实 `fresh`/`partly` 积压的非烘焙帧保留的
+/// 最小上传保底，同时以 `MAX_FRESH_FLOOR_SCANNED` 封顶超时扫描槽数防止全未映射/`same` 队列拖尾。
+const MIN_FRESH_UPLOAD_FLOOR: usize = 4;
+const MAX_FRESH_FLOOR_SCANNED: usize = 16;
+
+#[inline]
+fn heap_tex_loop_budget_exceeded(
+    spent_bytes: u64,
+    bytes_at_most: u64,
+    elapsed: std::time::Duration,
+    span: std::time::Duration,
+    fresh_due: usize,
+    uploaded_in_pass: usize,
+    scanned_over_budget: usize,
+) -> bool {
+    if spent_bytes >= bytes_at_most {
+        return true;
+    }
+    if elapsed <= span {
+        return false;
+    }
+    fresh_due == 0
+        || uploaded_in_pass >= MIN_FRESH_UPLOAD_FLOOR
+        || scanned_over_budget >= MAX_FRESH_FLOOR_SCANNED
+}
 
 /// 非烘焙态同步 `heap_textures` 默认单轮时间预算（毫秒），避免在 `VICTORY_THIN` 线程制造数百毫秒卡顿。
 const DEFAULT_TEXTURE_STAGE_MS: u64 = 24;
@@ -3958,6 +4027,34 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
+    /// 向 `victory-aside` 异步发起本帧 `heap_buffer_pass` 并绑定至 `list`；
+    /// 由 `early_textures`（提前与纹理上传及前段绘制重叠隐藏 `aside_wt`）与 `heap_buffers` 共享。
+    fn kick_heap_buffers_aside(
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        gpu: u64,
+        frame: u64,
+        per_heap: bool,
+    ) {
+        if let Some(buffer) = host.strides_buffer() {
+            list.keep(buffer);
+        }
+        let _p2_ab = crate::phase2_prof::span(crate::phase2_prof::t::HB_ASIDE_BEGIN);
+        let at = std::ptr::from_ref(heap) as usize;
+        list.refreshes_coming(move || {
+            crate::descriptor::with_heap(at, |heap| {
+                // The list retains the original stride buffer. A newly
+                // allocated heap at the same CPU address has another one.
+                heap.host()
+                    .filter(|h| !per_heap || h.strides_gpu() == Some(gpu))
+                    .map(|h| heap_buffer_pass(heap, h, frame))
+            })
+            .flatten()
+            .unwrap_or_default()
+        });
+    }
+
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
         let _p2_hb = crate::phase2_prof::span(crate::phase2_prof::t::HB_STATE_TOTAL);
         let heap = self
@@ -3987,29 +4084,24 @@ impl State {
         // frame (2026-11-24, run 11).
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
-        let last = if per_heap { &host.buffer_frame } else { &FRAME };
-        if last.swap(frame, Ordering::Relaxed) == frame {
-            crate::phase2_prof::inc(crate::phase2_prof::c::HB_EARLY_RET);
+        if LAST_STRIDES_FRAME.load(Ordering::Relaxed) != frame {
+            LAST_STRIDES_FRAME.store(frame, Ordering::Relaxed);
+        }
+        let last = if per_heap { &host.buffer_frame } else { &HEAP_BUFFERS_FRAME };
+        if !claim_heap_buffers_frame(last, frame) {
+            if HEAP_TEX_GATE.has_remaining_for(frame) {
+                let _p2_ht = crate::phase2_prof::span(crate::phase2_prof::t::HB_TEXTURES);
+                self.heap_textures(list, heap, host);
+            } else {
+                crate::phase2_prof::inc(crate::phase2_prof::c::HB_EARLY_RET);
+            }
             return Some(gpu);
         }
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
-            let _p2_ab = crate::phase2_prof::span(crate::phase2_prof::t::HB_ASIDE_BEGIN);
-            let at = std::ptr::from_ref(heap) as usize;
-            list.refreshes_coming(move || {
-                crate::descriptor::with_heap(at, |heap| {
-                    // The list retains the original stride buffer. A newly
-                    // allocated heap at the same CPU address has another one.
-                    heap.host()
-                        .filter(|h| !per_heap || h.strides_gpu() == Some(gpu))
-                        .map(|h| heap_buffer_pass(heap, h, frame))
-                })
-                    .flatten()
-                    .unwrap_or_default()
-            });
+            Self::kick_heap_buffers_aside(list, heap, host, gpu, frame, per_heap);
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
                 shadow.refresh(list, from, to - from);
@@ -4094,6 +4186,26 @@ impl State {
                 uploaded_so_far = HEAP_TEXTURES.load(Ordering::Relaxed),
                 "a draw of the title's decoration bake: textures picked by index are uploaded first (VICTORY_BAKE_TEXTURES_MS=0: not)"
             );
+        }
+        // 在首绘制已绑定可见描述符堆且近期活跃使用 `SLOT_STRIDES` 时，于 `heap_textures` 之前提前向
+        // `victory-aside` 发起本帧唯一一次 `hbp_work`，令其与 `early_textures` 及前段绘制充分重叠以压低 `aside_wt`。
+        if first
+            && let Some(gpu) = host.strides_gpu()
+        {
+            let per_heap = sweep_per_heap();
+            let claim_slot = if per_heap { &host.buffer_frame } else { &HEAP_BUFFERS_FRAME };
+            if should_prekick_heap_buffers(
+                crate::host::aside::on(),
+                frame,
+                LAST_STRIDES_FRAME.load(Ordering::Relaxed),
+                claim_slot.load(Ordering::Relaxed) == frame,
+            ) && claim_heap_buffers_frame(claim_slot, frame)
+            {
+                let kick_started = std::time::Instant::now();
+                Self::kick_heap_buffers_aside(list, heap, host, gpu, frame, per_heap);
+                HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
+                HEAP_BUFFER_MICROS.fetch_add(kick_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
         }
         let began = std::time::Instant::now();
         PASS_BUDGET.set(Some((budget.0, budget.1, bake)));
@@ -4205,6 +4317,9 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
         }
+        // 将 `began` 提前至 `HT_BOOKKEEP`（`texture_slots_due` 扫队）之前，使切区 `8–11 ms` `bk`
+        // 严格纳入单轮循环时间上限与 `HEAP_TEX_GATE` 剩余预算统计。
+        let began = std::time::Instant::now();
         let _p2_ht_bk = crate::phase2_prof::span(crate::phase2_prof::t::HT_BOOKKEEP);
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
@@ -4394,20 +4509,33 @@ impl State {
         drop(_p2_ht_bk);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::HT_SLOTS_SCANNED, due.len() as u64);
         let _p2_ht_up = crate::phase2_prof::span(crate::phase2_prof::t::HT_LOOP_UPLOAD);
-        let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
         let mut budget_truncated = false;
+        let mut uploaded_in_pass = 0usize;
+        let mut scanned_over_budget = 0usize;
         let same_check_on = texture_same_enabled();
         let mut pass_cache = HeapTexturePassCache::default();
         let mut queue_ops: Vec<crate::descriptor::host::TextureQueueOp> = Vec::with_capacity(due.len().min(512));
         for item in due {
             let (index, write, initial_checked, initial_mapped, item_since) =
                 (item.index, item.write, item.checked, item.mapped, item.since);
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            let elapsed = began.elapsed();
+            if heap_tex_loop_budget_exceeded(
+                SPENT.load(Ordering::Relaxed),
+                bytes_at_most,
+                elapsed,
+                span,
+                if baking { 0 } else { fresh_due },
+                uploaded_in_pass,
+                scanned_over_budget,
+            ) {
                 served = false;
                 budget_truncated = true;
                 break;
+            }
+            if elapsed > span {
+                scanned_over_budget += 1;
             }
             let mut again_in = RECHECK_FRAMES[0];
             let mut changed_in_place = false;
@@ -4888,6 +5016,7 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            uploaded_in_pass += 1;
             crate::phase2_prof::inc(crate::phase2_prof::c::HT_UPLOADED);
             match memory {
                 Some((at, len)) => {
@@ -8960,18 +9089,23 @@ mod tests {
         let gate = super::HeapTexGate::new();
 
         // 1. early_textures 截断且存在剩余毫秒预算：移交 `Remaining(12)` 给同帧 `heap_buffers`。
+        assert!(!gate.has_remaining_for(30));
         let mut early = gate.enter(30, 0x100, false).expect("early enters");
         assert_eq!(early.remaining_ms(), None);
         early.mark_non_bake_remaining(30, 0x100, 12);
         drop(early);
+        assert!(gate.has_remaining_for(30));
+        assert!(!gate.has_remaining_for(31));
 
         // 2. 同帧 `heap_buffers` 获批单次续跑并拿到 `Some(12)`；即便中途提前释放不显式标记，
         //    析构也无条件转为 `Done`，阻止第 3 次重扫。
         let cont = gate.enter(30, 0x100, false).expect("bounded continuation enters");
         assert_eq!(cont.remaining_ms(), Some(12));
+        assert!(!gate.has_remaining_for(30));
         // 续跑执行期间并发线程仍被非阻塞拦截。
         assert!(gate.enter(30, 0x100, false).is_none());
         drop(cont);
+        assert!(!gate.has_remaining_for(30));
         assert!(gate.enter(30, 0x100, false).is_none(), "third non-bake scan in same frame must be blocked");
 
         // 3. 若 `rem_ms == 0`，直接转为 `Done`，零双扫。
@@ -9249,6 +9383,85 @@ mod tests {
         assert!(detached.dynamic.is_empty());
         assert_eq!(state.srv_readable.as_ref().unwrap().as_ptr(), srv_rd_ptr);
         assert_eq!(state.direct_srv.as_ref().unwrap().as_ptr(), direct_srv_ptr);
+    }
+
+    #[test]
+    fn heap_tex_bk_budget_and_fresh_floor_prevent_overrun_and_starvation() {
+        use super::{
+            MAX_FRESH_FLOOR_SCANNED, MIN_FRESH_UPLOAD_FLOOR, heap_tex_loop_budget_exceeded,
+        };
+        use std::time::Duration;
+
+        let span = Duration::from_millis(24);
+        let cap_bytes = 64 << 20;
+
+        // 1. 预算内永不截断；字节触顶立即截断（即便是 `fresh_due > 0` 也不突破显存/staging 上限）。
+        assert!(!heap_tex_loop_budget_exceeded(0, cap_bytes, Duration::from_millis(24), span, 0, 0, 0));
+        assert!(heap_tex_loop_budget_exceeded(cap_bytes, cap_bytes, Duration::from_millis(1), span, 100, 0, 0));
+
+        // 2. `bk` 导致 `elapsed > span` 且无 `fresh_due`：立即截断，零超支。
+        assert!(heap_tex_loop_budget_exceeded(0, cap_bytes, Duration::from_millis(25), span, 0, 0, 0));
+
+        // 3. `bk` 导致 `elapsed > span` 但存在 `fresh_due > 0`：放行至 `MIN_FRESH_UPLOAD_FLOOR` 保底，绝不彻底饿死。
+        assert!(!heap_tex_loop_budget_exceeded(
+            0,
+            cap_bytes,
+            Duration::from_millis(25),
+            span,
+            64,
+            MIN_FRESH_UPLOAD_FLOOR - 1,
+            MIN_FRESH_UPLOAD_FLOOR - 1,
+        ));
+        assert!(heap_tex_loop_budget_exceeded(
+            0,
+            cap_bytes,
+            Duration::from_millis(25),
+            span,
+            64,
+            MIN_FRESH_UPLOAD_FLOOR,
+            MIN_FRESH_UPLOAD_FLOOR,
+        ));
+
+        // 4. 若前置全是未映射/`same` 槽未产生实际上传，达 `MAX_FRESH_FLOOR_SCANNED` 立即封顶防拖尾。
+        assert!(!heap_tex_loop_budget_exceeded(
+            0,
+            cap_bytes,
+            Duration::from_millis(25),
+            span,
+            64,
+            0,
+            MAX_FRESH_FLOOR_SCANNED - 1,
+        ));
+        assert!(heap_tex_loop_budget_exceeded(
+            0,
+            cap_bytes,
+            Duration::from_millis(25),
+            span,
+            64,
+            0,
+            MAX_FRESH_FLOOR_SCANNED,
+        ));
+    }
+
+    #[test]
+    fn early_heap_buffers_prekick_claims_once_per_frame_and_skips_inactive_frames() {
+        use super::{claim_heap_buffers_frame, should_prekick_heap_buffers};
+        use std::sync::atomic::AtomicU64;
+
+        // 1. 仅 `aside_on && !already_claimed && 最近 2 帧存在 SLOT_STRIDES` 时允许提前派发。
+        assert!(!should_prekick_heap_buffers(false, 100, 99, false));
+        assert!(!should_prekick_heap_buffers(true, 100, u64::MAX, false));
+        assert!(!should_prekick_heap_buffers(true, 100, 97, false));
+        assert!(!should_prekick_heap_buffers(true, 100, 99, true));
+        assert!(should_prekick_heap_buffers(true, 100, 99, false));
+        assert!(should_prekick_heap_buffers(true, 100, 98, false));
+
+        // 2. 原子帧认领槽保证同帧 `early_textures` 与 `heap_buffers` 间至多派发一次，下帧自动放行。
+        let slot = AtomicU64::new(u64::MAX);
+        assert!(claim_heap_buffers_frame(&slot, 100));
+        assert!(!claim_heap_buffers_frame(&slot, 100));
+        assert!(claim_heap_buffers_frame(&slot, 101));
+        assert!(!claim_heap_buffers_frame(&slot, 101));
     }
 }
 

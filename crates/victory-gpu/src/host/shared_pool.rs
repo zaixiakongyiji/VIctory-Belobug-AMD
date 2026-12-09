@@ -40,10 +40,10 @@ const SMALL_BUCKET_MAX_ABUNDANT: usize = 256;
 const SMALL_RESERVE_BYTES: u64 = 8 << 20;
 /// 充裕内存档位（`budget >= 256 MiB`）为小桶保底预留的字节数。
 const SMALL_RESERVE_ABUNDANT: u64 = 32 << 20;
-/// 充裕内存无压力态总池预算（640 MiB）：覆盖切区 `184–499 MB` 突发 + 16/32 MiB 大桶复用且保持严格有界。
-const BUDGET_ABUNDANT: u64 = 640 << 20;
-/// 充裕内存档位 `16/32 MiB` 超大桶合计上限（192 MiB），保证至少留出 `416 MiB` 保护 `128 KiB..=8 MiB` 热点段。
-const HUGE_CAP_ABUNDANT: u64 = 192 << 20;
+/// 充裕内存无压力态总池预算（1024 MiB）：覆盖切区 `184–499 MB` 突发 + 16/32 MiB 大桶复用且保持严格有界。
+const BUDGET_ABUNDANT: u64 = 1024 << 20;
+/// 充裕内存档位 `16/32 MiB` 超大桶合计上限（256 MiB），保证至少留出 `736 MiB` 保护 `128 KiB..=8 MiB` 热点段。
+const HUGE_CAP_ABUNDANT: u64 = 256 << 20;
 /// 16 GB RAM 受限主机周期性空闲水位淘汰间隔（毫秒）。
 const TRIM_EVERY_MS: u64 = 10_000;
 /// 充裕内存主机周期性空闲水位淘汰间隔（毫秒，180 s 跨越常见过场/菜单避免回归大世界时误清零温热缓冲池）。
@@ -225,7 +225,7 @@ impl<T> PoolCore<T> {
         budget.saturating_sub(reserve.min(budget))
     }
 
-    /// 超大桶（`16/32 MiB`）联合上限：充裕内存档限为 `192 MiB` 保护 `1–8 MiB` 热点段；16 GB 档与 `large_cap` 一致。
+    /// 超大桶（`16/32 MiB`）联合上限：充裕内存档限为 `256 MiB` 保护 `1–8 MiB` 热点段；16 GB 档与 `large_cap` 一致。
     #[inline]
     fn huge_cap(budget: u64) -> u64 {
         let large_cap = Self::large_cap(budget);
@@ -695,6 +695,51 @@ pub(super) fn give_ready(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64)
         pool.give_ready(entry, alloc_size, finished, budget, small_max, max_bucket, &mut dropped);
     }
     drop(dropped);
+}
+
+/// 延迟回池 RAII 包装：当 `Shadow::drop` 时因 `list.keep`/描述符槽位仍在 `RETIRED` 队列中
+/// 导致 `references(&buffer) > 1`，挂入 `RETIRED` 尾分片等待 `bury_lag` 次提交后再析构；
+/// 若析构时已降为独占（`references == 1`）则经 [`give_ready`] 直接归还 `ready` 桶，
+/// 若仍被外部持有则安全放弃并直接释放，绝不递归重入 `RETIRED`。
+pub(super) struct DeferredSharedReturn {
+    buffer: Option<ID3D12Resource>,
+    data: usize,
+    alloc_size: u64,
+}
+
+// SAFETY: D3D12 资源为自由线程安全；持久映射指针随 `buffer` 生命周期有效，仅在独占回池后由新持有者读写。
+unsafe impl Send for DeferredSharedReturn {}
+
+impl DeferredSharedReturn {
+    /// 仅当 `alloc_size` 在当前内存档位可池化分桶内且当前预算非零时构造守卫；否则返回 `None` 直接释放。
+    pub(super) fn new(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64) -> Option<Self> {
+        let limited = crate::residency::limited_host_ram();
+        let max_bucket = max_bucket_for(limited);
+        if alloc_size == 0
+            || data.is_null()
+            || bucket_idx_for(alloc_size, max_bucket).is_none()
+            || shared_pool_budget() == 0
+        {
+            return None;
+        }
+        Some(Self {
+            buffer: Some(buffer),
+            data: data as usize,
+            alloc_size,
+        })
+    }
+}
+
+impl Drop for DeferredSharedReturn {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take()
+            && self.alloc_size > 0
+            && self.data != 0
+            && references(&buffer) == 1
+        {
+            give_ready(buffer, self.data as *mut u8, self.alloc_size);
+        }
+    }
 }
 
 /// 立即按 `budget` 收缩共享缓冲池（`emergency_reclaim` / `shared_tight` 传 `0` 主动排空）。
@@ -1328,6 +1373,14 @@ mod tests {
 
     #[test]
     fn budget_policy_respects_tight_ram_and_pressure_tiers() {
+        assert_eq!(BUDGET_ABUNDANT, 1024 << 20);
+        assert_eq!(HUGE_CAP_ABUNDANT, 256 << 20);
+        assert_eq!(PoolCore::<u32>::large_cap(BUDGET_ABUNDANT), 992 << 20);
+        assert_eq!(PoolCore::<u32>::huge_cap(BUDGET_ABUNDANT), 256 << 20);
+        assert_eq!(
+            PoolCore::<u32>::large_cap(BUDGET_ABUNDANT) - PoolCore::<u32>::huge_cap(BUDGET_ABUNDANT),
+            736 << 20
+        );
         assert_eq!(budget_for(true, false, false, false, 0, false), 0);
         assert_eq!(budget_for(false, true, false, false, 0, false), 0);
         assert_eq!(budget_for(false, false, true, false, 0, false), 0);
@@ -1367,31 +1420,31 @@ mod tests {
         assert_eq!(pool.huge_bytes(), 0);
         assert_eq!(pool.take(BUCKETS, 20, budget, SMALL_BUCKET_MAX_ABUNDANT, |_| true, &mut dropped), None);
 
-        // 3. 写入 52 个 4 MiB（208 MiB）+ 26 个 8 MiB（208 MiB）= 416 MiB 切区热点中大桶并晋升。
-        for i in 0..52u32 {
+        // 3. 写入 92 个 4 MiB（368 MiB）+ 46 个 8 MiB（368 MiB）= 736 MiB 切区热点中大桶并晋升。
+        for i in 0..92u32 {
             pool.give(100 + i, 4 << 20, 20, 20, budget, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
         }
-        for i in 0..26u32 {
+        for i in 0..46u32 {
             pool.give(200 + i, 8 << 20, 20, 20, budget, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
         }
         pool.promote(20, budget, SMALL_BUCKET_MAX_ABUNDANT, &mut dropped);
         assert!(dropped.is_empty());
-        assert_eq!(pool.ready[b4m].len(), 52);
-        assert_eq!(pool.ready[b8m].len(), 26);
-        assert_eq!(pool.ready_large_bytes, 416 << 20);
+        assert_eq!(pool.ready[b4m].len(), 92);
+        assert_eq!(pool.ready[b8m].len(), 46);
+        assert_eq!(pool.ready_large_bytes, 736 << 20);
 
-        // 4. 连续灌入 8 个 32 MiB（256 MiB > HUGE_CAP_ABUNDANT 192 MiB）：
-        // 超大桶严格受限于 6 个（192 MiB），只淘汰最老的 2 个 32 MiB，绝不挤占 416 MiB 的 4/8 MiB 热点桶。
-        for i in 0..8u32 {
+        // 4. 连续灌入 10 个 32 MiB（320 MiB > HUGE_CAP_ABUNDANT 256 MiB）：
+        // 超大桶严格受限于 8 个（256 MiB），只淘汰最老的 2 个 32 MiB，绝不挤占 736 MiB 的 4/8 MiB 热点桶。
+        for i in 0..10u32 {
             pool.give(300 + i, 32 << 20, 20, 20, budget, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
             pool.promote(20, budget, SMALL_BUCKET_MAX_ABUNDANT, &mut dropped);
         }
         assert_eq!(dropped, vec![300, 301]);
-        assert_eq!(pool.ready[b32m].len(), 6);
+        assert_eq!(pool.ready[b32m].len(), 8);
         assert_eq!(pool.ready_huge_bytes, HUGE_CAP_ABUNDANT);
-        assert_eq!(pool.ready[b4m].len(), 52);
-        assert_eq!(pool.ready[b8m].len(), 26);
-        assert_eq!(pool.ready_large_bytes, 608 << 20);
+        assert_eq!(pool.ready[b4m].len(), 92);
+        assert_eq!(pool.ready[b8m].len(), 46);
+        assert_eq!(pool.ready_large_bytes, 992 << 20);
 
         // 5. 压力收缩至 32 MiB（large_cap = 24 MiB）：立即清掉全部 32 MiB 条目，且后续 32 MiB 归还不会误逐已有 4 MiB。
         dropped.clear();
@@ -1491,11 +1544,11 @@ mod tests {
         pool.give_ready(3, 32 << 20, 100, 64 << 20, SMALL_BUCKET_MAX_COUNT, MAX_BUCKET_LIMITED, &mut dropped);
         assert_eq!(dropped, vec![3]);
         dropped.clear();
-        for i in 0..7u32 {
+        for i in 0..9u32 {
             pool.give_ready(10 + i, 32 << 20, 100, budget, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
         }
         assert_eq!(dropped, vec![10]);
-        assert_eq!(pool.ready[b32m].len(), 6);
+        assert_eq!(pool.ready[b32m].len(), 8);
         assert_eq!(pool.ready_huge_bytes, HUGE_CAP_ABUNDANT);
         dropped.clear();
         pool.give_ready(99, 256, 100, 0, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
@@ -1531,5 +1584,64 @@ mod tests {
         assert!(dropped.contains(&301) && dropped.contains(&302) && dropped.contains(&303));
         assert!(uav.ready[b_budget].is_empty());
         assert_eq!(uav.ready_indirect_bytes, 0);
+    }
+
+    #[test]
+    fn deferred_shared_return_reuses_after_external_drop_and_abandons_when_still_referenced() {
+        const TEST_SIZE: u64 = 16 << 10;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if shared_pool_budget() == 0 {
+            return;
+        }
+        let max_bucket = max_bucket_for(crate::residency::limited_host_ram());
+        let bucket = bucket_idx_for(TEST_SIZE, max_bucket).unwrap();
+
+        // 1. 非法尺寸/空指针/超上限分桶直接返回 `None`（不进 `RETIRED` 队列）。
+        let (buf_chk, data_chk) = host.shared_buffer(TEST_SIZE).unwrap();
+        assert!(DeferredSharedReturn::new(buf_chk.clone(), std::ptr::null_mut(), TEST_SIZE).is_none());
+        assert!(DeferredSharedReturn::new(buf_chk.clone(), data_chk, 0).is_none());
+        assert!(DeferredSharedReturn::new(buf_chk.clone(), data_chk, 64 << 20).is_none());
+        assert_eq!(references(&buf_chk), 1);
+        drop(buf_chk);
+
+        // 2. 外部引用先释放 -> `DeferredSharedReturn::drop` 见 `references == 1` 自动经 `give_ready` 回池并立即可取。
+        let (buf1, data1) = host.shared_buffer(TEST_SIZE).unwrap();
+        let ext1 = buf1.clone();
+        assert_eq!(references(&buf1), 2);
+        let guard1 = DeferredSharedReturn::new(buf1, data1, TEST_SIZE).expect("16 KiB must be poolable");
+        drop(ext1);
+        drop(guard1);
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                pool.ready[bucket].iter().any(|e| e.data == data1 as usize),
+                "deferred shared buffer must land in ready bucket immediately once external ref drops"
+            );
+        }
+        let (reused_buf, reused_data, reused_alloc) = take(host, TEST_SIZE).unwrap();
+        assert_eq!(reused_data, data1);
+        assert_eq!(reused_alloc, TEST_SIZE);
+        drop(reused_buf);
+
+        // 3. 外部引用仍存活 -> `DeferredSharedReturn::drop` 见 `references > 1` 安全放弃，不回池也不递归重入 `RETIRED`。
+        let (buf2, data2) = host.shared_buffer(TEST_SIZE).unwrap();
+        let ext2 = buf2.clone();
+        let guard2 = DeferredSharedReturn::new(buf2, data2, TEST_SIZE).expect("16 KiB must be poolable");
+        drop(guard2);
+        assert_eq!(
+            references(&ext2),
+            1,
+            "still-referenced buffer must be abandoned cleanly without pooling or re-retiring"
+        );
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !pool.ready[bucket].iter().any(|e| e.data == data2 as usize),
+                "abandoned non-exclusive buffer must not enter pool"
+            );
+        }
+        drop(ext2);
     }
 }

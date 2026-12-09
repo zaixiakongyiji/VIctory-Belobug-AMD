@@ -1081,6 +1081,25 @@ pub(crate) fn return_shared_buffer(buffer: ID3D12Resource, data: *mut u8, alloc_
     shared_pool::give(buffer, data, alloc_size);
 }
 
+/// `references > 1` 时挂入 `RETIRED` 尾分片，待 `bury_lag` 后独占再经 `give_ready` 回池。
+pub(crate) fn defer_return_shared_buffer(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64) {
+    let Some(deferred) = shared_pool::DeferredSharedReturn::new(buffer, data, alloc_size) else {
+        return;
+    };
+    flush_retired_tls();
+    let started = STARTED.load(Ordering::Acquire) + crate::queue::queued();
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(deferred);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIRED[RETIRED.len() - 1]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((started, Retired::Any(Box::new(deferred))));
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.

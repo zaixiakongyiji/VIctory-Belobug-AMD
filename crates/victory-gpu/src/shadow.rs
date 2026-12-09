@@ -3717,23 +3717,30 @@ impl Drop for Shadow {
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
-            // 若卡侧副本持有池化分配的 CPU 共享暂存缓冲且独占，析构时归还至 GPU fence 门控池。
+            // 若卡侧副本持有池化分配的 CPU 共享暂存缓冲，析构时独占则立即归还，仍有外部引用则延迟尝试回池。
             if card.cpu_shared_alloc > 0
                 && !self.data.is_null()
                 && let CardCpu::Gpu(ref cpu_buf) = card.cpu
-                && crate::host::references(cpu_buf) == 1
             {
-                crate::host::return_shared_buffer(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
+                if crate::host::references(cpu_buf) == 1 {
+                    crate::host::return_shared_buffer(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
+                } else {
+                    crate::host::defer_return_shared_buffer(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
+                }
             }
         }
-        // 仅当独占且属于非 card/非 BAR/非 in-place 池化共享缓冲时归还至 GPU fence 门控池。
+        // 仅当属于非 card/非 BAR/非 in-place 池化共享缓冲时归还至 GPU fence 门控池；
+        // 若 `references > 1`（如 `list.keep`/描述符槽位仍在 `RETIRED` 队列中），延迟至其释放后再尝试回池。
         if self.shared_alloc_size > 0
             && !self.mapped
             && self.card.is_none()
             && !self.data.is_null()
-            && crate::host::references(&self.buffer) == 1
         {
-            crate::host::return_shared_buffer(self.buffer.clone(), self.data, self.shared_alloc_size);
+            if crate::host::references(&self.buffer) == 1 {
+                crate::host::return_shared_buffer(self.buffer.clone(), self.data, self.shared_alloc_size);
+            } else {
+                crate::host::defer_return_shared_buffer(self.buffer.clone(), self.data, self.shared_alloc_size);
+            }
         }
     }
 }

@@ -56,7 +56,8 @@ $settings = @{
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_ALPHA = '1'; VICTORY_AMBIENT_REFLECT = '1.0'; VICTORY_AMBIENT_AIR = '1.5'
     VICTORY_FILE_PHYSICAL = '0'; VICTORY_RESIDENCY = '1'; VICTORY_SEGMENT_TIGHT = '92'
     VICTORY_SWEEP_ASYNC = '1'; VICTORY_LIBRARY = '1'; VICTORY_LIBRARY_STORE_LATER = '1'; VICTORY_LIBRARY_SAVE_S = '60'
-    VICTORY_SKIP_PIPELINES = '240cb516c1af0bc3'
+    # Skip RDNA4 driver compiler null-pointer crash shaders (240cb516c1af0bc3, c1eee35dbc50a9ef).
+    VICTORY_SKIP_PIPELINES = '240cb516c1af0bc3,c1eee35dbc50a9ef'
     # Keep compute wait at 5000ms (400ms late) so character/skinning compute pipelines never time out; use 4 workers on >=12T & >32GB RAM hosts, else 3.
     VICTORY_PIPELINE_WORKERS = $pipelineWorkers; VICTORY_SCREEN_WAIT_MS = '500'; VICTORY_COMPUTE_WAIT_MS = '5000'; VICTORY_COMPUTE_LATE_WAIT_MS = '400'
     # Cap regular graphics pipeline wait budget to 40ms/frame (leaves SCREEN=500ms and COMPUTE=5000ms/400ms untouched).

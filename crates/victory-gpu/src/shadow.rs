@@ -3262,9 +3262,113 @@ fn can_direct_avx2() -> bool {
     std::arch::is_x86_feature_detected!("avx2")
 }
 
+#[cfg(all(target_arch = "x86_64", test))]
+thread_local! {
+    /// 供单测统计本线程 `handle_direct_copy_read_fault` 经 `VirtualQuery` 整洞直跳的区域数与字节数。
+    static TEST_DIRECT_HOLE_SKIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_DIRECT_HOLE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// 供单测统计本线程 `handle_direct_copy_read_fault` 回退至 `copy_mapped` 的次数（纯空洞场景应为 0）。
+    static TEST_DIRECT_CMAP_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 在 `direct_copy_into_slice` 触发源读故障时，通过单次 `VirtualQuery` 跳过整段连续未提交/无读权限空洞：
+/// - 若 `fault_addr` 处于未提交区（`State != MEM_COMMIT`）或无读权限页（`Protect & PAGE_NOACCESS != 0`）且非 `PAGE_GUARD`，
+///   直接整段 `write_bytes(0, hole_len)` 填零并向后吞并相邻连续空洞（0 次 `copy_mapped`、0 次额外 VEH 异常）；
+/// - 若 128 B 展开加载或 32 B 对齐前缀从已提交页尾跨入相邻空洞（`tail < max_probe_len`），
+///   先拷贝该可读尾字节再立即跳过紧随空洞，杜绝二次 VEH 异常；
+/// - 若命中 `PAGE_GUARD`、并发重映射竞态或查询失败，安全回退 1 个 4 KiB 页交由 `copy_mapped` 兜底，
+///   完整保留 `PAGE_GUARD` 重武装语义并保证严格正向推进（返回字节数必满足 `1 <= n <= rem`）。
+///
+/// # Safety
+/// 调用方须保证已检测 `can_direct_avx2()`（VEH 已安装），`dst_at` 指向至少 `rem` 字节独占可写宿主内存且 `rem > 0`、`max_probe_len >= 1`。
+#[cfg(target_arch = "x86_64")]
+unsafe fn handle_direct_copy_read_fault(
+    dst_at: *mut u8,
+    fault_addr: usize,
+    rem: usize,
+    max_probe_len: usize,
+) -> usize {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+
+    let skip_contiguous_holes = |base_dst: *mut u8, base_addr: usize, limit: usize| -> usize {
+        let mut skipped = 0usize;
+        while skipped < limit {
+            let addr = base_addr.saturating_add(skipped);
+            // SAFETY: `VirtualQuery` 仅写入栈上结构体。
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let queried = unsafe { VirtualQuery(addr as *const _, &mut mbi, size_of_val(&mbi)) };
+            if queried != size_of_val(&mbi) {
+                break;
+            }
+            let is_guard = (mbi.Protect & PAGE_GUARD) != 0;
+            let is_unreadable_hole =
+                !is_guard && (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_NOACCESS) != 0);
+            if !is_unreadable_hole {
+                break;
+            }
+            let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+            let hole_len = region_end.saturating_sub(addr).min(limit - skipped);
+            if hole_len == 0 {
+                break;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::Unmapped, hole_len as u64);
+            #[cfg(test)]
+            {
+                TEST_DIRECT_HOLE_SKIPS.with(|c| c.set(c.get() + 1));
+                TEST_DIRECT_HOLE_BYTES.with(|c| c.set(c.get() + hole_len as u64));
+            }
+            // SAFETY: `skipped + hole_len <= limit`，`base_dst` 在 `[0, limit)` 内独占可写。
+            unsafe { base_dst.add(skipped).write_bytes(0, hole_len) };
+            skipped += hole_len;
+        }
+        skipped
+    };
+
+    // 1. 直接落入未提交空洞或 `PAGE_NOACCESS`（非 `PAGE_GUARD`）：整洞填零并吞并相邻空洞。
+    let skipped = skip_contiguous_holes(dst_at, fault_addr, rem);
+    if skipped > 0 {
+        return skipped;
+    }
+
+    // 2. 跨页探读越界（`fault_addr` 仍在可读已提交尾端，剩余 `< max_probe_len`）：先拷尾字节再直接跳过紧随空洞。
+    // SAFETY: `VirtualQuery` 仅写入栈上结构体。
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let queried = unsafe { VirtualQuery(fault_addr as *const _, &mut mbi, size_of_val(&mbi)) };
+    if queried == size_of_val(&mbi)
+        && mbi.State == MEM_COMMIT
+        && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+    {
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        let tail = region_end.saturating_sub(fault_addr);
+        if tail > 0
+            && tail < max_probe_len
+            && tail < rem
+            // SAFETY: `tail < rem`，`dst_at` 独占可写，读故障由 `safecopy` VEH 兜底。
+            && unsafe { crate::safecopy::copy(dst_at, fault_addr as *const u8, tail) }
+        {
+            // SAFETY: `tail < rem`。
+            let hole = skip_contiguous_holes(unsafe { dst_at.add(tail) }, fault_addr + tail, rem - tail);
+            return tail + hole;
+        }
+    }
+
+    // 3. `PAGE_GUARD`、竞态重映射或异常查询：安全回退 1 个 4 KiB 页交由 `copy_mapped` 处理。
+    let max_probe_end = fault_addr.saturating_add(max_probe_len.saturating_sub(1));
+    let fallback_end = ((max_probe_end / KERNEL_PAGE).saturating_add(1)).saturating_mul(KERNEL_PAGE);
+    let fallback_len = fallback_end.saturating_sub(fault_addr).min(rem).max(1);
+    #[cfg(test)]
+    TEST_DIRECT_CMAP_FALLBACKS.with(|c| c.set(c.get() + 1));
+    crate::host::copy_mapped(dst_at, fault_addr as *const u8, fallback_len, false);
+    fallback_len
+}
+
 /// 在常驻可读客体页上以 VEH 保护的 128 B 展开 AVX2 核直接拷贝至 `dst`（替代 `copy_mapped` / `rep movsb`）；
 /// `dst` 可为 WB `shared_buffer` / `CardCpu::Cpu` 或 WC `window_mapped`（`rem >= 128` 时对齐目标地址至 32 B 以满行合并写入）；
-/// 源页发生未提交空洞、`PAGE_NOACCESS` 或 `PAGE_GUARD` 读故障时精确返回已完成块数，仅将故障 4 KiB 页回退至 `copy_mapped`。
+/// 源页发生未提交空洞或 `PAGE_NOACCESS` 读故障时经 `VirtualQuery` 一次性整洞填零跳过（避免 4 KiB 逐页异常放大），
+/// 仅 `PAGE_GUARD` 或竞态重映射回退至 `copy_mapped`。
 ///
 /// # Safety
 /// 调用方须保证已检测 `can_direct_avx2()`（确保 VEH 已安装且 AVX2 可用），
@@ -3276,11 +3380,12 @@ unsafe fn direct_copy_into_slice(dst: *mut u8, src: usize, len: usize) {
         let rem = len - off;
         if rem < 32 {
             // SAFETY: `dst.add(off)` 拥有 `rem` 字节独占可写区间；源读故障由 `safecopy` VEH 截获。
-            if !unsafe { crate::safecopy::copy(dst.add(off), (src + off) as *const u8, rem) } {
-                // SAFETY: 同上。
-                crate::host::copy_mapped(unsafe { dst.add(off) }, (src + off) as *const u8, rem, false);
+            if unsafe { crate::safecopy::copy(dst.add(off), (src + off) as *const u8, rem) } {
+                break;
             }
-            break;
+            // SAFETY: `off + rem == len`，`dst.add(off)` 拥有 `rem > 0` 字节独占可写区间。
+            off += unsafe { handle_direct_copy_read_fault(dst.add(off), src + off, rem, rem) };
+            continue;
         }
         if rem >= 128 {
             let dst_misalign = (dst as usize).wrapping_add(off) & 31;
@@ -3290,19 +3395,8 @@ unsafe fn direct_copy_into_slice(dst: *mut u8, src: usize, len: usize) {
                 if unsafe { crate::safecopy::copy(dst.add(off), (src + off) as *const u8, head) } {
                     off += head;
                 } else {
-                    let fault_addr = src + off;
-                    let max_probe_end = fault_addr.saturating_add(head - 1);
-                    let fallback_end = ((max_probe_end / KERNEL_PAGE).saturating_add(1))
-                        .saturating_mul(KERNEL_PAGE);
-                    let fallback_len = fallback_end.saturating_sub(fault_addr).min(rem).max(1);
-                    // SAFETY: `off + fallback_len <= len`。
-                    crate::host::copy_mapped(
-                        unsafe { dst.add(off) },
-                        fault_addr as *const u8,
-                        fallback_len,
-                        false,
-                    );
-                    off += fallback_len;
+                    // SAFETY: `dst.add(off)` 拥有 `rem > 0` 字节独占可写区间，`head >= 1`。
+                    off += unsafe { handle_direct_copy_read_fault(dst.add(off), src + off, rem, head) };
                     continue;
                 }
             }
@@ -3316,19 +3410,8 @@ unsafe fn direct_copy_into_slice(dst: *mut u8, src: usize, len: usize) {
         };
         off += done_blocks * 32;
         if done_blocks < blocks {
-            let fault_addr = src + off;
-            let max_probe_end = fault_addr.saturating_add(127);
-            let fallback_end = ((max_probe_end / KERNEL_PAGE).saturating_add(1))
-                .saturating_mul(KERNEL_PAGE);
-            let fallback_len = fallback_end.saturating_sub(fault_addr).min(len - off).max(1);
-            // SAFETY: `off + fallback_len <= len`。
-            crate::host::copy_mapped(
-                unsafe { dst.add(off) },
-                fault_addr as *const u8,
-                fallback_len,
-                false,
-            );
-            off += fallback_len;
+            // SAFETY: `done_blocks < blocks` 保证 `len - off >= 32 > 0`。
+            off += unsafe { handle_direct_copy_read_fault(dst.add(off), src + off, len - off, 128) };
         }
     }
 }
@@ -9767,6 +9850,149 @@ mod sharded_buffer_tests {
             0
         );
         assert_ne!(info.Protect & PAGE_GUARD, 0, "PAGE_GUARD 触发 copy_into 回退后必须保持重新武装");
+
+        // SAFETY: 释放测试分配。
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn copy_into_avx2_skips_large_sparse_and_noaccess_holes_without_page_amplification() {
+        use super::{
+            KERNEL_PAGE, PAGE, Shadow, TEST_DIRECT_CMAP_FALLBACKS, TEST_DIRECT_HOLE_BYTES,
+            TEST_DIRECT_HOLE_SKIPS,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+            PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+
+        // 预留 1 MiB（16 * PAGE），构造包含 256 KiB 未提交空洞、256 KiB NOACCESS、4 KiB PAGE_GUARD、
+        // 以及紧邻的 128 KiB 未提交 + 128 KiB NOACCESS 双连空洞的稀疏布局：
+        //   [0..1P)   已提交 RW (64 KiB)
+        //   [1P..5P)  未提交 MEM_RESERVE (256 KiB = 64 个 4 KiB 页)
+        //   [5P..6P)  已提交 RW (64 KiB)
+        //   [6P..10P) 已提交 PAGE_NOACCESS (256 KiB = 64 个 4 KiB 页)
+        //   [10P..10P+4K) 已提交 PAGE_READWRITE | PAGE_GUARD (4 KiB)
+        //   [10P+4K..11P) 已提交 RW (60 KiB)
+        //   [11P..13P) 未提交 MEM_RESERVE (128 KiB)
+        //   [13P..15P) 已提交 PAGE_NOACCESS (128 KiB)
+        //   [15P..16P) 已提交 RW (64 KiB)
+        const TOTAL: usize = 16 * PAGE;
+        // SAFETY: 独立测试分配并在末尾释放。
+        let region = unsafe {
+            VirtualAlloc(std::ptr::null(), TOTAL, MEM_RESERVE, PAGE_READWRITE)
+        } as usize;
+        assert!(region != 0 && region.is_multiple_of(PAGE));
+
+        let commit = |byte_off: usize, byte_len: usize, protect: u32| {
+            // SAFETY: 在本测试 1 MiB 保留区内提交指定子段。
+            let p = unsafe {
+                VirtualAlloc((region + byte_off) as *const _, byte_len, MEM_COMMIT, protect)
+            };
+            assert!(!p.is_null());
+        };
+        commit(0, PAGE, PAGE_READWRITE);
+        commit(5 * PAGE, PAGE, PAGE_READWRITE);
+        commit(6 * PAGE, 4 * PAGE, PAGE_NOACCESS);
+        commit(10 * PAGE, PAGE, PAGE_READWRITE);
+        commit(13 * PAGE, 2 * PAGE, PAGE_NOACCESS);
+        commit(15 * PAGE, PAGE, PAGE_READWRITE);
+
+        let fill_committed = |byte_off: usize, byte_len: usize, seed: usize| {
+            for i in 0..byte_len {
+                // SAFETY: 已提交可读写的测试页区间。
+                unsafe {
+                    ((region + byte_off + i) as *mut u8)
+                        .write_volatile(((i.wrapping_mul(seed) ^ (i >> 3) ^ seed) & 0xff) as u8);
+                }
+            }
+        };
+        fill_committed(0, PAGE, 17);
+        fill_committed(5 * PAGE, PAGE, 31);
+        fill_committed(10 * PAGE + KERNEL_PAGE, PAGE - KERNEL_PAGE, 53);
+        fill_committed(15 * PAGE, PAGE, 71);
+
+        let mut old = 0u32;
+        // SAFETY: 将 `10 * PAGE` 首 4 KiB 设为 `PAGE_GUARD`。
+        assert_ne!(
+            unsafe {
+                VirtualProtect(
+                    (region + 10 * PAGE) as *const _,
+                    KERNEL_PAGE,
+                    PAGE_READWRITE | PAGE_GUARD,
+                    &mut old,
+                )
+            },
+            0
+        );
+
+        let mut ref_buf = vec![0xA5u8; TOTAL];
+        crate::host::copy_mapped(ref_buf.as_mut_ptr(), region as *const u8, TOTAL, false);
+
+        // 1. 整段 1 MiB 对齐直拷：逐字节等价 `copy_mapped`，768 KiB 空洞经 4 次区域跳过清零，
+        // 仅 1 个 `PAGE_GUARD` 页回退 `copy_mapped`（彻底杜绝 192 次 4 KiB 回退放大）。
+        TEST_DIRECT_HOLE_SKIPS.with(|c| c.set(0));
+        TEST_DIRECT_HOLE_BYTES.with(|c| c.set(0));
+        TEST_DIRECT_CMAP_FALLBACKS.with(|c| c.set(0));
+        let mut dst = vec![0x5Au8; TOTAL];
+        let shadow = Shadow::unbacked(region as u64, dst.as_mut_ptr(), TOTAL as u64, true);
+        let mut dirty = Vec::new();
+        assert_eq!(shadow.copy_into(region, region + TOTAL, &mut dirty), TOTAL);
+        assert_eq!(dirty, vec![(0, TOTAL)]);
+        assert_eq!(dst, ref_buf);
+        if super::can_direct_avx2() {
+            assert_eq!(
+                TEST_DIRECT_HOLE_BYTES.with(std::cell::Cell::get),
+                (12 * PAGE) as u64,
+                "全部 768 KiB 未提交与 NOACCESS 空洞须一次性整洞填零跳过"
+            );
+            assert_eq!(
+                TEST_DIRECT_HOLE_SKIPS.with(std::cell::Cell::get),
+                4,
+                "4 段独立空洞区域（256K+256K+128K+128K）仅应触发 4 次区域跳过，绝不按 4 KiB 放大"
+            );
+            assert_eq!(
+                TEST_DIRECT_CMAP_FALLBACKS.with(std::cell::Cell::get),
+                1,
+                "仅 4 KiB PAGE_GUARD 应回退 copy_mapped，空洞/NOACCESS 必须 0 回退"
+            );
+        }
+
+        // 2. 非对齐跨边界拷入（目标偏置 13 B + 源起于 256 KiB 未提交空洞前 64 B）：
+        // 验证 32 B 对齐剥离与 128 B 跨页尾字节拷完后立即整洞跳过 256 KiB，0 次 `copy_mapped` 回退。
+        let sub_off = PAGE - 64;
+        let sub_end = 5 * PAGE + 93;
+        let sub_len = sub_end - sub_off;
+        let mut dst_u = vec![0x7Cu8; TOTAL + 32];
+        // SAFETY: `13 + TOTAL <= dst_u.len()`。
+        let shadow_u = Shadow::unbacked(
+            region as u64,
+            unsafe { dst_u.as_mut_ptr().add(13) },
+            TOTAL as u64,
+            false,
+        );
+        TEST_DIRECT_HOLE_SKIPS.with(|c| c.set(0));
+        TEST_DIRECT_HOLE_BYTES.with(|c| c.set(0));
+        TEST_DIRECT_CMAP_FALLBACKS.with(|c| c.set(0));
+        dirty.clear();
+        assert_eq!(shadow_u.copy_into(region + sub_off, region + sub_end, &mut dirty), sub_len);
+        assert!(dirty.is_empty());
+        assert_eq!(&dst_u[13 + sub_off..13 + sub_end], &ref_buf[sub_off..sub_end]);
+        if super::can_direct_avx2() {
+            assert_eq!(TEST_DIRECT_HOLE_BYTES.with(std::cell::Cell::get), (4 * PAGE) as u64);
+            assert_eq!(TEST_DIRECT_HOLE_SKIPS.with(std::cell::Cell::get), 1);
+            assert_eq!(TEST_DIRECT_CMAP_FALLBACKS.with(std::cell::Cell::get), 0);
+        }
+
+        // 3. `PAGE_GUARD` 页在两次拷贝后必须仍处于重新武装状态。
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: 有效输出结构体指针。
+        assert_ne!(
+            unsafe { VirtualQuery((region + 10 * PAGE) as *const _, &mut info, size_of_val(&info)) },
+            0
+        );
+        assert_ne!(info.Protect & PAGE_GUARD, 0, "整洞跳过不得破坏或剥离 PAGE_GUARD 重武装状态");
 
         // SAFETY: 释放测试分配。
         unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };

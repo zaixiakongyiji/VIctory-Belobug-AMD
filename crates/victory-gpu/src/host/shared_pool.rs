@@ -1,8 +1,8 @@
-//! GPU fence 门控的 17 级分桶共享缓冲复用池（`D3D12_HEAP_TYPE_CUSTOM` / `WRITE_BACK` / `L0`）。
+//! GPU fence 门控的 18 级分桶共享缓冲复用池（`D3D12_HEAP_TYPE_CUSTOM` / `WRITE_BACK` / `L0`）。
 //!
-//! 专用于短命 `Shadow`（`exact`、`loose` 4 MiB 窗口、短命小 `BUFFERS`）与 `HostList::budget`
-//! 的 `Host::shared_buffer` 复用，消除稳态下 `CreateCommittedResource + Map` 引发的
-//! `d3d[alloc]` 尖刺，同时严格遵守 GPU fence 退役保护与 16 GB RAM / `VICTORY_SEGMENT_TIGHT`
+//! 专用于短命 `Shadow`（`exact`、`loose` 4 MiB 窗口、短命 `BUFFERS` 与切区 1–32 MiB 缓冲）与
+//! `HostList::budget` 的 `Host::shared_buffer` 复用，消除稳态与切区 `CreateCommittedResource + Map`
+//! 引发的 `d3d[alloc]` 尖刺，同时严格遵守 GPU fence 退役保护与 16 GB RAM / `VICTORY_SEGMENT_TIGHT`
 //! 内存压力主动排空不变量。
 
 use std::collections::VecDeque;
@@ -18,24 +18,46 @@ use super::{
 
 /// 最小池化分桶：256 B（覆盖 `exact` 与 `HostList::budget`）。
 pub(super) const MIN_BUCKET: u64 = 256;
-/// 最大池化分桶：16 MiB（超出直通原生分配，避免大堆常驻空闲内存）。
-pub(super) const MAX_BUCKET: u64 = 16 << 20;
-/// 2 的幂分桶总数：`2^8`（256 B）..=`2^24`（16 MiB）共 17 级。
-const BUCKETS: usize = 17;
+/// 16 GB RAM 受限主机最大池化分桶：16 MiB（维持原基线行为不变）。
+const MAX_BUCKET_LIMITED: u64 = 16 << 20;
+/// 充裕内存主机最大池化分桶：32 MiB（覆盖切区 16..=32 MiB 大共享缓冲复用）。
+const MAX_BUCKET_ABUNDANT: u64 = 32 << 20;
+/// 池表支持的最大分桶上限（供 `host.rs` `UPLOAD_POOL` 回流判界；`give` 内部仍按内存档位二次限界）。
+pub(super) const MAX_BUCKET: u64 = MAX_BUCKET_ABUNDANT;
+/// 2 的幂分桶总数：`2^8`（256 B）..=`2^25`（32 MiB）共 18 级。
+const BUCKETS: usize = 18;
 /// 小桶上限索引：`0..=8` 对应 `256 B..=64 KiB`。
 const SMALL_END: usize = 8;
+/// 中大桶上限索引：`9..=15` 对应 `128 KiB..=8 MiB`（核心切区 `1–8 MiB` shadow 热点段）。
+const MID_LARGE_END: usize = 15;
+/// 超大桶起始索引：`16..=17` 对应 `16 MiB` 与 `32 MiB`。
+const HUGE_START: usize = MID_LARGE_END + 1;
 /// 16 GB RAM 受限主机单个小桶最大缓存数量（9 个小桶全满亦 `< 8 MiB`）。
 const SMALL_BUCKET_MAX_COUNT: usize = 64;
 /// 充裕内存主机单个小桶最大缓存数量（接住 `shadow::exact` 瞬时突发，峰值 `< 32 MiB`）。
 const SMALL_BUCKET_MAX_ABUNDANT: usize = 256;
 /// 在总预算中为小桶（`exact` / 短命小缓冲）保底预留的基础字节数。
 const SMALL_RESERVE_BYTES: u64 = 8 << 20;
-/// 充裕内存 256 MiB 档位为小桶保底预留的字节数。
+/// 充裕内存档位（`budget >= 256 MiB`）为小桶保底预留的字节数。
 const SMALL_RESERVE_ABUNDANT: u64 = 32 << 20;
+/// 充裕内存无压力态总池预算（640 MiB）：覆盖切区 `184–499 MB` 突发 + 16/32 MiB 大桶复用且保持严格有界。
+const BUDGET_ABUNDANT: u64 = 640 << 20;
+/// 充裕内存档位 `16/32 MiB` 超大桶合计上限（192 MiB），保证至少留出 `416 MiB` 保护 `128 KiB..=8 MiB` 热点段。
+const HUGE_CAP_ABUNDANT: u64 = 192 << 20;
 /// 16 GB RAM 受限主机周期性空闲水位淘汰间隔（毫秒）。
 const TRIM_EVERY_MS: u64 = 10_000;
 /// 充裕内存主机周期性空闲水位淘汰间隔（毫秒，180 s 跨越常见过场/菜单避免回归大世界时误清零温热缓冲池）。
 const TRIM_EVERY_MS_ABUNDANT: u64 = 180_000;
+
+/// 按主机内存规模返回允许入池的最大分桶字节数（16 GB RAM 基线维持 16 MiB，充裕内存扩至 32 MiB）。
+#[inline]
+pub(super) const fn max_bucket_for(limited_host_ram: bool) -> u64 {
+    if limited_host_ram {
+        MAX_BUCKET_LIMITED
+    } else {
+        MAX_BUCKET_ABUNDANT
+    }
+}
 
 /// 按主机内存规模返回单个小桶上限（16 GB RAM 基线维持 64）。
 #[inline]
@@ -57,19 +79,20 @@ pub(super) fn trim_every_ms_for(limited_host_ram: bool) -> u64 {
     }
 }
 
-/// 计算请求字节数对应的 2 的幂分桶大小；超过 `MAX_BUCKET` 返回 `None`（不入池）。
+/// 按内存档位计算请求字节数对应的 2 的幂分桶大小；超过当前档位上限返回 `None`（直通原生分配）。
 #[inline]
-pub(super) fn bucket_size(requested: u64) -> Option<u64> {
-    if requested > MAX_BUCKET {
+pub(super) fn bucket_size_for(requested: u64, limited_host_ram: bool) -> Option<u64> {
+    if requested > max_bucket_for(limited_host_ram) {
         return None;
     }
     Some(requested.max(MIN_BUCKET).next_power_of_two())
 }
 
-/// 将精确的 2 的幂分桶大小映射为桶索引 `0..BUCKETS`。
+/// 将精确的 2 的幂分桶大小按当前档位上限 `max_bucket` 映射为安全桶索引 `0..BUCKETS`。
 #[inline]
-fn bucket_idx(alloc_size: u64) -> Option<usize> {
-    if !(MIN_BUCKET..=MAX_BUCKET).contains(&alloc_size) || !alloc_size.is_power_of_two() {
+fn bucket_idx_for(alloc_size: u64, max_bucket: u64) -> Option<usize> {
+    let cap = max_bucket.min(MAX_BUCKET);
+    if !(MIN_BUCKET..=cap).contains(&alloc_size) || !alloc_size.is_power_of_two() {
         return None;
     }
     let idx = (alloc_size.trailing_zeros() - MIN_BUCKET.trailing_zeros()) as usize;
@@ -79,6 +102,11 @@ fn bucket_idx(alloc_size: u64) -> Option<usize> {
 #[inline]
 const fn is_small(bucket: usize) -> bool {
     bucket <= SMALL_END
+}
+
+#[inline]
+const fn is_huge(bucket: usize) -> bool {
+    bucket >= HUGE_START
 }
 
 /// 已持久映射的共享缓冲条目。
@@ -107,7 +135,7 @@ pub(super) fn budget_for(
     } else if limited_host_ram {
         64 << 20
     } else {
-        384 << 20
+        BUDGET_ABUNDANT
     }
 }
 
@@ -138,12 +166,14 @@ struct PoolCore<T> {
     ready: [Vec<T>; BUCKETS],
     /// 各桶当前仍在 `resting` 中的条目数（用于小桶数量上限判定）。
     resting_count: [usize; BUCKETS],
-    /// `resting` 总字节与大桶字节。
+    /// `resting` 总字节、大桶字节与超大桶（16/32 MiB）字节。
     resting_bytes: u64,
     resting_large_bytes: u64,
-    /// `ready` 总字节与大桶字节。
+    resting_huge_bytes: u64,
+    /// `ready` 总字节、大桶字节与超大桶（16/32 MiB）字节。
     ready_bytes: u64,
     ready_large_bytes: u64,
+    ready_huge_bytes: u64,
     /// 保证并发归还时 `resting` 队尾 `ready_at` 单调不减。
     last_ready_at: u64,
     /// 自上次周期淘汰以来各桶出现过的最小 `ready` 数量。
@@ -160,8 +190,10 @@ impl<T> PoolCore<T> {
             resting_count: [0; BUCKETS],
             resting_bytes: 0,
             resting_large_bytes: 0,
+            resting_huge_bytes: 0,
             ready_bytes: 0,
             ready_large_bytes: 0,
+            ready_huge_bytes: 0,
             last_ready_at: 0,
             low: [0; BUCKETS],
             last_trim_ms: 0,
@@ -179,6 +211,11 @@ impl<T> PoolCore<T> {
     }
 
     #[inline]
+    fn huge_bytes(&self) -> u64 {
+        self.resting_huge_bytes.saturating_add(self.ready_huge_bytes)
+    }
+
+    #[inline]
     fn large_cap(budget: u64) -> u64 {
         let reserve = if budget >= (256 << 20) {
             SMALL_RESERVE_ABUNDANT
@@ -186,6 +223,17 @@ impl<T> PoolCore<T> {
             SMALL_RESERVE_BYTES
         };
         budget.saturating_sub(reserve.min(budget))
+    }
+
+    /// 超大桶（`16/32 MiB`）联合上限：充裕内存档限为 `192 MiB` 保护 `1–8 MiB` 热点段；16 GB 档与 `large_cap` 一致。
+    #[inline]
+    fn huge_cap(budget: u64) -> u64 {
+        let large_cap = Self::large_cap(budget);
+        if budget >= (256 << 20) {
+            HUGE_CAP_ABUNDANT.min(large_cap)
+        } else {
+            large_cap
+        }
     }
 
     #[inline]
@@ -204,6 +252,9 @@ impl<T> PoolCore<T> {
         if !is_small(bucket) {
             self.ready_large_bytes = self.ready_large_bytes.saturating_sub(size);
         }
+        if is_huge(bucket) {
+            self.ready_huge_bytes = self.ready_huge_bytes.saturating_sub(size);
+        }
         self.low[bucket] = self.low[bucket].min(self.ready[bucket].len());
         Some(item)
     }
@@ -216,6 +267,9 @@ impl<T> PoolCore<T> {
         if !is_small(bucket) {
             self.ready_large_bytes = self.ready_large_bytes.saturating_sub(size);
         }
+        if is_huge(bucket) {
+            self.ready_huge_bytes = self.ready_huge_bytes.saturating_sub(size);
+        }
         self.low[bucket] = self.low[bucket].min(self.ready[bucket].len());
         Some(item)
     }
@@ -223,6 +277,7 @@ impl<T> PoolCore<T> {
     /// 将 `ready_at <= finished` 的退役条目晋升到 `ready`，超预算或超小桶上限的直接移入 `dropped`。
     fn promote(&mut self, finished: u64, budget: u64, small_max: usize, dropped: &mut Vec<T>) {
         let large_cap = Self::large_cap(budget);
+        let huge_cap = Self::huge_cap(budget);
         while let Some(front) = self.resting.front() {
             if front.ready_at > finished {
                 break;
@@ -233,12 +288,23 @@ impl<T> PoolCore<T> {
             if !is_small(entry.bucket) {
                 self.resting_large_bytes = self.resting_large_bytes.saturating_sub(entry.size);
             }
+            if is_huge(entry.bucket) {
+                self.resting_huge_bytes = self.resting_huge_bytes.saturating_sub(entry.size);
+            }
             if budget == 0 {
                 dropped.push(entry.item);
                 continue;
             }
             if is_small(entry.bucket) {
                 if self.ready[entry.bucket].len() >= small_max
+                    || self.total_bytes().saturating_add(entry.size) > budget
+                {
+                    dropped.push(entry.item);
+                    continue;
+                }
+            } else if is_huge(entry.bucket) {
+                if self.huge_bytes().saturating_add(entry.size) > huge_cap
+                    || self.large_bytes().saturating_add(entry.size) > large_cap
                     || self.total_bytes().saturating_add(entry.size) > budget
                 {
                     dropped.push(entry.item);
@@ -255,10 +321,13 @@ impl<T> PoolCore<T> {
             if !is_small(entry.bucket) {
                 self.ready_large_bytes = self.ready_large_bytes.saturating_add(entry.size);
             }
+            if is_huge(entry.bucket) {
+                self.ready_huge_bytes = self.ready_huge_bytes.saturating_add(entry.size);
+            }
         }
     }
 
-    /// 优先淘汰大桶 `ready`（从大到小），必要时再淘汰小桶，将池占用压至目标预算以内。
+    /// 优先淘汰超大/大桶 `ready`（从大到小），必要时再淘汰小桶，将池占用压至目标预算以内。
     fn enforce_budget(&mut self, budget: u64, dropped: &mut Vec<T>) {
         if budget == 0 {
             for b in 0..BUCKETS {
@@ -267,10 +336,21 @@ impl<T> PoolCore<T> {
             }
             self.ready_bytes = 0;
             self.ready_large_bytes = 0;
+            self.ready_huge_bytes = 0;
             return;
         }
+        let huge_cap = Self::huge_cap(budget);
+        // 先收敛 16/32 MiB 超大桶，保护 1–8 MiB 热点中大桶余量。
+        while self.huge_bytes() > huge_cap {
+            let Some(b) = (HUGE_START..BUCKETS).rev().find(|&i| !self.ready[i].is_empty()) else {
+                break;
+            };
+            if let Some(item) = self.pop_ready_oldest(b) {
+                dropped.push(item);
+            }
+        }
         let large_cap = Self::large_cap(budget);
-        // 先收敛大桶占用，确保不挤占小桶保底空间。
+        // 再收敛全部大桶占用，确保不挤占小桶保底空间。
         while self.large_bytes() > large_cap {
             let Some(b) = (SMALL_END + 1..BUCKETS).rev().find(|&i| !self.ready[i].is_empty()) else {
                 break;
@@ -300,6 +380,9 @@ impl<T> PoolCore<T> {
         mut is_exclusive: impl FnMut(&T) -> bool,
         dropped: &mut Vec<T>,
     ) -> Option<T> {
+        if bucket >= BUCKETS {
+            return None;
+        }
         self.promote(finished, budget, small_max, dropped);
         while let Some(item) = self.pop_ready_newest(bucket) {
             if is_exclusive(&item) {
@@ -310,7 +393,7 @@ impl<T> PoolCore<T> {
         None
     }
 
-    /// 将条目归还至 `resting` 退役队列；若超出压力/容量上限则淘汰旧 `ready` 或拒绝入池。
+    /// 将条目归还至 `resting` 退役队列；若超出档位上限/压力/容量上限则淘汰旧 `ready` 或拒绝入池。
     #[allow(clippy::too_many_arguments)]
     fn give(
         &mut self,
@@ -320,9 +403,10 @@ impl<T> PoolCore<T> {
         finished: u64,
         budget: u64,
         small_max: usize,
+        max_bucket: u64,
         dropped: &mut Vec<T>,
     ) {
-        let Some(bucket) = bucket_idx(size) else {
+        let Some(bucket) = bucket_idx_for(size, max_bucket) else {
             dropped.push(item);
             return;
         };
@@ -333,6 +417,10 @@ impl<T> PoolCore<T> {
             return;
         }
         if is_small(bucket) {
+            if self.resting_bytes.saturating_add(size) > budget {
+                dropped.push(item);
+                return;
+            }
             while self.resting_count[bucket] + self.ready[bucket].len() >= small_max {
                 if let Some(old) = self.pop_ready_oldest(bucket) {
                     dropped.push(old);
@@ -355,8 +443,47 @@ impl<T> PoolCore<T> {
                     dropped.push(old);
                 }
             }
+        } else if is_huge(bucket) {
+            let huge_cap = Self::huge_cap(budget);
+            let large_cap = Self::large_cap(budget);
+            let small_ready = self.ready_bytes.saturating_sub(self.ready_large_bytes);
+            if self.resting_huge_bytes.saturating_add(size) > huge_cap
+                || self.resting_large_bytes.saturating_add(size) > large_cap
+                || self.resting_bytes.saturating_add(small_ready).saturating_add(size) > budget
+            {
+                dropped.push(item);
+                return;
+            }
+            // 超大桶上限仅淘汰旧的超大桶，绝不挤占 1–8 MiB 热点中大桶。
+            while self.huge_bytes().saturating_add(size) > huge_cap {
+                let Some(b) = (HUGE_START..BUCKETS).rev().find(|&i| !self.ready[i].is_empty()) else {
+                    dropped.push(item);
+                    return;
+                };
+                if let Some(old) = self.pop_ready_oldest(b) {
+                    dropped.push(old);
+                }
+            }
+            while self.large_bytes().saturating_add(size) > large_cap
+                || self.total_bytes().saturating_add(size) > budget
+            {
+                let Some(b) = (SMALL_END + 1..BUCKETS).rev().find(|&i| !self.ready[i].is_empty()) else {
+                    dropped.push(item);
+                    return;
+                };
+                if let Some(old) = self.pop_ready_oldest(b) {
+                    dropped.push(old);
+                }
+            }
         } else {
             let large_cap = Self::large_cap(budget);
+            let small_ready = self.ready_bytes.saturating_sub(self.ready_large_bytes);
+            if self.resting_large_bytes.saturating_add(size) > large_cap
+                || self.resting_bytes.saturating_add(small_ready).saturating_add(size) > budget
+            {
+                dropped.push(item);
+                return;
+            }
             while self.large_bytes().saturating_add(size) > large_cap
                 || self.total_bytes().saturating_add(size) > budget
             {
@@ -381,6 +508,9 @@ impl<T> PoolCore<T> {
         self.resting_count[bucket] += 1;
         if !is_small(bucket) {
             self.resting_large_bytes = self.resting_large_bytes.saturating_add(size);
+        }
+        if is_huge(bucket) {
+            self.resting_huge_bytes = self.resting_huge_bytes.saturating_add(size);
         }
     }
 
@@ -428,17 +558,19 @@ static POOL: Mutex<PoolCore<SharedBuf>> = Mutex::new(PoolCore::new());
 /// 返回 `(buffer, data, pool_alloc_size)`；超大缓冲直通新建且 `pool_alloc_size == 0`。
 #[track_caller]
 pub(super) fn take(host: &Host, requested: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
-    let Some(alloc) = bucket_size(requested) else {
+    let limited = crate::residency::limited_host_ram();
+    let max_bucket = max_bucket_for(limited);
+    let Some(alloc) = bucket_size_for(requested, limited) else {
         let (buffer, data) = host.shared_buffer(requested)?;
         return Some((buffer, data, 0));
     };
-    let Some(bucket) = bucket_idx(alloc) else {
+    let Some(bucket) = bucket_idx_for(alloc, max_bucket) else {
         let (buffer, data) = host.shared_buffer(requested)?;
         return Some((buffer, data, 0));
     };
     let finished = FINISHED.load(Ordering::Acquire);
     let budget = shared_pool_budget();
-    let small_max = small_bucket_max_for(crate::residency::limited_host_ram());
+    let small_max = small_bucket_max_for(limited);
     let mut dropped = Vec::new();
     let hit = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -458,7 +590,9 @@ pub(super) fn take(host: &Host, requested: u64) -> Option<(ID3D12Resource, *mut 
 
 /// 归还独占的共享缓冲，打上 `STARTED + queued + bury_lag()` 的 GPU fence 退役标记。
 pub(super) fn give(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64) {
-    if alloc_size == 0 || data.is_null() || bucket_idx(alloc_size).is_none() {
+    let limited = crate::residency::limited_host_ram();
+    let max_bucket = max_bucket_for(limited);
+    if alloc_size == 0 || data.is_null() || bucket_idx_for(alloc_size, max_bucket).is_none() {
         return;
     }
     let budget = shared_pool_budget();
@@ -473,7 +607,7 @@ pub(super) fn give(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64) {
         .saturating_add(queued)
         .saturating_add(bury_lag());
     let finished = FINISHED.load(Ordering::Acquire);
-    let small_max = small_bucket_max_for(crate::residency::limited_host_ram());
+    let small_max = small_bucket_max_for(limited);
     let entry = SharedBuf {
         buffer,
         data: data as usize,
@@ -482,7 +616,7 @@ pub(super) fn give(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64) {
     let mut dropped = Vec::new();
     {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.give(entry, alloc_size, ready_at, finished, budget, small_max, &mut dropped);
+        pool.give(entry, alloc_size, ready_at, finished, budget, small_max, max_bucket, &mut dropped);
     }
     drop(dropped);
 }
@@ -922,31 +1056,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bucket_sizing_covers_256b_to_16mib_and_preserves_exact_powers() {
-        assert_eq!(bucket_size(1), Some(256));
-        assert_eq!(bucket_size(128), Some(256));
-        assert_eq!(bucket_size(256), Some(256));
-        assert_eq!(bucket_size(4 * 456), Some(2048));
-        assert_eq!(bucket_size(64 << 10), Some(64 << 10));
-        assert_eq!(bucket_size(4 << 20), Some(4 << 20));
-        assert_eq!(bucket_size(16 << 20), Some(16 << 20));
-        assert_eq!(bucket_size((16 << 20) + 1), None);
+    fn bucket_sizing_scales_16mib_limited_and_32mib_abundant_without_oob() {
+        // 16 GB RAM 受限档严格维持 256 B..=16 MiB，超出即返回 None。
+        assert_eq!(max_bucket_for(true), 16 << 20);
+        assert_eq!(bucket_size_for(1, true), Some(256));
+        assert_eq!(bucket_size_for(128, true), Some(256));
+        assert_eq!(bucket_size_for(256, true), Some(256));
+        assert_eq!(bucket_size_for(4 * 456, true), Some(2048));
+        assert_eq!(bucket_size_for(64 << 10, true), Some(64 << 10));
+        assert_eq!(bucket_size_for(4 << 20, true), Some(4 << 20));
+        assert_eq!(bucket_size_for(16 << 20, true), Some(16 << 20));
+        assert_eq!(bucket_size_for((16 << 20) + 1, true), None);
+        assert_eq!(bucket_size_for(32 << 20, true), None);
 
-        assert_eq!(bucket_idx(256), Some(0));
-        assert_eq!(bucket_idx(2048), Some(3));
-        assert_eq!(bucket_idx(64 << 10), Some(SMALL_END));
-        assert_eq!(bucket_idx(4 << 20), Some(14));
-        assert_eq!(bucket_idx(16 << 20), Some(BUCKETS - 1));
-        assert_eq!(bucket_idx(300), None);
+        // 充裕内存档扩展至 32 MiB，16 MiB+1..=32 MiB 落入 32 MiB 桶，超过 32 MiB 直通。
+        assert_eq!(max_bucket_for(false), 32 << 20);
+        assert_eq!(bucket_size_for(16 << 20, false), Some(16 << 20));
+        assert_eq!(bucket_size_for((16 << 20) + 1, false), Some(32 << 20));
+        assert_eq!(bucket_size_for(24 << 20, false), Some(32 << 20));
+        assert_eq!(bucket_size_for(32 << 20, false), Some(32 << 20));
+        assert_eq!(bucket_size_for((32 << 20) + 1, false), None);
+
+        // 桶索引严格零越界（含两档边界与非法超大上限）。
+        assert_eq!(bucket_idx_for(256, MAX_BUCKET_LIMITED), Some(0));
+        assert_eq!(bucket_idx_for(2048, MAX_BUCKET_LIMITED), Some(3));
+        assert_eq!(bucket_idx_for(64 << 10, MAX_BUCKET_LIMITED), Some(SMALL_END));
+        assert_eq!(bucket_idx_for(4 << 20, MAX_BUCKET_LIMITED), Some(14));
+        assert_eq!(bucket_idx_for(8 << 20, MAX_BUCKET_LIMITED), Some(MID_LARGE_END));
+        assert_eq!(bucket_idx_for(16 << 20, MAX_BUCKET_LIMITED), Some(HUGE_START));
+        assert_eq!(bucket_idx_for(32 << 20, MAX_BUCKET_LIMITED), None);
+        assert_eq!(bucket_idx_for(32 << 20, MAX_BUCKET_ABUNDANT), Some(BUCKETS - 1));
+        assert_eq!(bucket_idx_for(64 << 20, u64::MAX), None);
+        assert_eq!(bucket_idx_for(300, MAX_BUCKET_ABUNDANT), None);
+        assert_eq!(PoolCore::<u32>::bucket_bytes(BUCKETS - 1), MAX_BUCKET_ABUNDANT);
     }
 
     #[test]
     fn fence_gate_blocks_reuse_until_finished_reaches_ready_at() {
         let mut pool: PoolCore<u32> = PoolCore::new();
         let mut dropped = Vec::new();
-        let b4m = bucket_idx(4 << 20).unwrap();
+        let b4m = bucket_idx_for(4 << 20, MAX_BUCKET_LIMITED).unwrap();
 
-        pool.give(101, 4 << 20, 20, 5, 64 << 20, SMALL_BUCKET_MAX_COUNT, &mut dropped);
+        pool.give(101, 4 << 20, 20, 5, 64 << 20, SMALL_BUCKET_MAX_COUNT, MAX_BUCKET_LIMITED, &mut dropped);
         assert!(dropped.is_empty());
         assert_eq!(pool.resting_bytes, 4 << 20);
         assert_eq!(pool.ready_bytes, 0);
@@ -965,11 +1116,11 @@ mod tests {
     fn non_exclusive_entry_is_discarded_instead_of_reused() {
         let mut pool: PoolCore<(u32, u32)> = PoolCore::new();
         let mut dropped = Vec::new();
-        let b1k = bucket_idx(1024).unwrap();
+        let b1k = bucket_idx_for(1024, MAX_BUCKET_LIMITED).unwrap();
 
         // 模拟一条仍有外部引用（refcount=2）的条目与一条独占条目（refcount=1）。
-        pool.give((1, 1), 1024, 10, 10, 64 << 20, SMALL_BUCKET_MAX_COUNT, &mut dropped);
-        pool.give((2, 2), 1024, 10, 10, 64 << 20, SMALL_BUCKET_MAX_COUNT, &mut dropped);
+        pool.give((1, 1), 1024, 10, 10, 64 << 20, SMALL_BUCKET_MAX_COUNT, MAX_BUCKET_LIMITED, &mut dropped);
+        pool.give((2, 2), 1024, 10, 10, 64 << 20, SMALL_BUCKET_MAX_COUNT, MAX_BUCKET_LIMITED, &mut dropped);
 
         let picked = pool.take(b1k, 10, 64 << 20, SMALL_BUCKET_MAX_COUNT, |&(_, refs)| refs == 1, &mut dropped);
         assert_eq!(picked, Some((1, 1)));
@@ -984,14 +1135,14 @@ mod tests {
 
         // 放入 4 个 64 KiB 小缓冲并晋升为 ready。
         for i in 0..4 {
-            pool.give(i, 64 << 10, 1, 10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
+            pool.give(i, 64 << 10, 1, 10, budget, SMALL_BUCKET_MAX_COUNT, MAX_BUCKET_LIMITED, &mut dropped);
         }
         pool.promote(10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
         assert_eq!(pool.ready[SMALL_END].len(), 4);
 
         // 灌入 8 个 4 MiB（32 MiB）大缓冲：应仅保留 6 个（24 MiB），小桶 4 个纹丝不动。
         for i in 100..108 {
-            pool.give(i, 4 << 20, 1, 10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
+            pool.give(i, 4 << 20, 1, 10, budget, SMALL_BUCKET_MAX_COUNT, MAX_BUCKET_LIMITED, &mut dropped);
             pool.promote(10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
         }
         assert_eq!(pool.ready[SMALL_END].len(), 4);
@@ -1004,10 +1155,10 @@ mod tests {
         let mut pool: PoolCore<u32> = PoolCore::new();
         let mut dropped = Vec::new();
         let budget = 64 << 20;
-        let b4m = bucket_idx(4 << 20).unwrap();
+        let b4m = bucket_idx_for(4 << 20, MAX_BUCKET_LIMITED).unwrap();
 
         for i in 0..4 {
-            pool.give(i, 4 << 20, 1, 10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
+            pool.give(i, 4 << 20, 1, 10, budget, SMALL_BUCKET_MAX_COUNT, MAX_BUCKET_LIMITED, &mut dropped);
         }
         // 首轮 10s：晋升 4 个后将 low 记为 4（尚不淘汰）。
         pool.tick(10_000, 10, budget, SMALL_BUCKET_MAX_COUNT, TRIM_EVERY_MS, &mut dropped);
@@ -1016,7 +1167,7 @@ mod tests {
 
         // 期间仅取走 1 个又还回：low 降至 3。
         let got = pool.take(b4m, 10, budget, SMALL_BUCKET_MAX_COUNT, |_| true, &mut dropped).unwrap();
-        pool.give(got, 4 << 20, 10, 10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
+        pool.give(got, 4 << 20, 10, 10, budget, SMALL_BUCKET_MAX_COUNT, MAX_BUCKET_LIMITED, &mut dropped);
         assert_eq!(pool.low[b4m], 3);
 
         // 满下一个 10s：淘汰 3 个全程未动的条目，仅保留 1 个热条目。
@@ -1027,7 +1178,7 @@ mod tests {
         // 再放一个尚未过 fence 的 resting 条目，随后触发 0 MiB 紧急排空：
         // ready 立即清零，未过 fence 的 resting 保留至 fence 完成后再释放。
         dropped.clear();
-        pool.give(99, 4 << 20, 50, 10, budget, SMALL_BUCKET_MAX_COUNT, &mut dropped);
+        pool.give(99, 4 << 20, 50, 10, budget, SMALL_BUCKET_MAX_COUNT, MAX_BUCKET_LIMITED, &mut dropped);
         pool.trim(10, 0, SMALL_BUCKET_MAX_COUNT, &mut dropped);
         assert_eq!(pool.ready_bytes, 0);
         assert_eq!(pool.resting_bytes, 4 << 20);
@@ -1047,11 +1198,93 @@ mod tests {
         assert_eq!(budget_for(false, false, false, true, 50, false), 32 << 20);
         assert_eq!(budget_for(false, false, false, false, 70, false), 32 << 20);
         assert_eq!(budget_for(false, false, false, false, 50, true), 64 << 20);
-        assert_eq!(budget_for(false, false, false, false, 50, false), 384 << 20);
+        assert_eq!(budget_for(false, false, false, false, 50, false), BUDGET_ABUNDANT);
+        assert_eq!(max_bucket_for(true), 16 << 20);
+        assert_eq!(max_bucket_for(false), 32 << 20);
         assert_eq!(small_bucket_max_for(true), 64);
         assert_eq!(small_bucket_max_for(false), 256);
         assert_eq!(trim_every_ms_for(true), 10_000);
         assert_eq!(trim_every_ms_for(false), 180_000);
+    }
+
+    #[test]
+    fn abundant_tier_reuses_32mib_protects_mid_large_bursts_and_trims_cleanly() {
+        let mut pool: PoolCore<u32> = PoolCore::new();
+        let mut dropped = Vec::new();
+        let budget = BUDGET_ABUNDANT;
+        let b4m = bucket_idx_for(4 << 20, MAX_BUCKET_ABUNDANT).unwrap();
+        let b8m = bucket_idx_for(8 << 20, MAX_BUCKET_ABUNDANT).unwrap();
+        let b32m = bucket_idx_for(32 << 20, MAX_BUCKET_ABUNDANT).unwrap();
+
+        // 1. 16 GB 受限档拒绝 32 MiB 入池（直接落入 dropped，不进入 resting）。
+        pool.give(1, 32 << 20, 10, 5, 64 << 20, SMALL_BUCKET_MAX_COUNT, MAX_BUCKET_LIMITED, &mut dropped);
+        assert_eq!(dropped, vec![1]);
+        assert_eq!(pool.total_bytes(), 0);
+        dropped.clear();
+
+        // 2. 充裕内存档允许 32 MiB 经 GPU fence 门控后复用。
+        pool.give(2, 32 << 20, 20, 5, budget, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
+        assert!(dropped.is_empty());
+        assert_eq!(pool.resting_huge_bytes, 32 << 20);
+        assert_eq!(pool.take(b32m, 19, budget, SMALL_BUCKET_MAX_ABUNDANT, |_| true, &mut dropped), None);
+        assert_eq!(pool.take(b32m, 20, budget, SMALL_BUCKET_MAX_ABUNDANT, |_| true, &mut dropped), Some(2));
+        assert_eq!(pool.huge_bytes(), 0);
+        assert_eq!(pool.take(BUCKETS, 20, budget, SMALL_BUCKET_MAX_ABUNDANT, |_| true, &mut dropped), None);
+
+        // 3. 写入 52 个 4 MiB（208 MiB）+ 26 个 8 MiB（208 MiB）= 416 MiB 切区热点中大桶并晋升。
+        for i in 0..52u32 {
+            pool.give(100 + i, 4 << 20, 20, 20, budget, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
+        }
+        for i in 0..26u32 {
+            pool.give(200 + i, 8 << 20, 20, 20, budget, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
+        }
+        pool.promote(20, budget, SMALL_BUCKET_MAX_ABUNDANT, &mut dropped);
+        assert!(dropped.is_empty());
+        assert_eq!(pool.ready[b4m].len(), 52);
+        assert_eq!(pool.ready[b8m].len(), 26);
+        assert_eq!(pool.ready_large_bytes, 416 << 20);
+
+        // 4. 连续灌入 8 个 32 MiB（256 MiB > HUGE_CAP_ABUNDANT 192 MiB）：
+        // 超大桶严格受限于 6 个（192 MiB），只淘汰最老的 2 个 32 MiB，绝不挤占 416 MiB 的 4/8 MiB 热点桶。
+        for i in 0..8u32 {
+            pool.give(300 + i, 32 << 20, 20, 20, budget, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
+            pool.promote(20, budget, SMALL_BUCKET_MAX_ABUNDANT, &mut dropped);
+        }
+        assert_eq!(dropped, vec![300, 301]);
+        assert_eq!(pool.ready[b32m].len(), 6);
+        assert_eq!(pool.ready_huge_bytes, HUGE_CAP_ABUNDANT);
+        assert_eq!(pool.ready[b4m].len(), 52);
+        assert_eq!(pool.ready[b8m].len(), 26);
+        assert_eq!(pool.ready_large_bytes, 608 << 20);
+
+        // 5. 压力收缩至 32 MiB（large_cap = 24 MiB）：立即清掉全部 32 MiB 条目，且后续 32 MiB 归还不会误逐已有 4 MiB。
+        dropped.clear();
+        pool.trim(20, 32 << 20, SMALL_BUCKET_MAX_ABUNDANT, &mut dropped);
+        assert_eq!(pool.ready_huge_bytes, 0);
+        assert!(pool.ready_large_bytes <= 24 << 20);
+        let kept_4m = pool.ready[b4m].len();
+        assert!(kept_4m > 0);
+        dropped.clear();
+        pool.give(400, 32 << 20, 25, 20, 32 << 20, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
+        assert_eq!(dropped, vec![400]);
+        assert_eq!(pool.ready[b4m].len(), kept_4m);
+
+        // 6. 充裕内存 180 s 空闲水位回收：两轮 tick 后彻底清零未取用的 32 MiB 与 4 MiB 条目，防无限膨胀。
+        dropped.clear();
+        pool.give(500, 32 << 20, 20, 20, budget, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
+        pool.tick(TRIM_EVERY_MS_ABUNDANT, 20, budget, SMALL_BUCKET_MAX_ABUNDANT, TRIM_EVERY_MS_ABUNDANT, &mut dropped);
+        assert_eq!(pool.ready[b32m].len(), 1);
+        pool.tick(
+            TRIM_EVERY_MS_ABUNDANT * 2,
+            20,
+            budget,
+            SMALL_BUCKET_MAX_ABUNDANT,
+            TRIM_EVERY_MS_ABUNDANT,
+            &mut dropped,
+        );
+        assert_eq!(pool.ready_huge_bytes, 0);
+        assert_eq!(pool.ready_large_bytes, 0);
+        assert_eq!(pool.ready_bytes, 0);
     }
 
     #[test]

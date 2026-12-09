@@ -1583,13 +1583,6 @@ pub(crate) fn bump_tex_desc_epoch(resource: usize) {
         .fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-#[cfg(windows)]
-pub(crate) fn bump_all_tex_desc_epochs() {
-    for e in &TEX_DESC_EPOCH {
-        e.0.fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
-}
-
 /// Counts for the memory line: host copies of textures the title fills
 /// alive and their bytes; such copies let go as idle since the start and
 /// their bytes; made again after that and their bytes; and host copies made
@@ -3940,7 +3933,10 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
     if this.is_null() || !crate::tiles::wanted() {
         return None;
     }
-    hosted(this, false).map(|(host, _)| host).filter(|host| host.tiled.is_some()).map(OnDemand)
+    hosted(this, false)
+        .map(|(host, _)| host)
+        .filter(|host| host.tiled.is_some())
+        .map(|host| OnDemand { host, resource: this as usize })
 }
 
 /// The first level a view of title texture `this` may show, if its host
@@ -3955,7 +3951,10 @@ pub(crate) fn first_shown(this: This) -> Option<u32> {
 /// submission-time step of a list holds it.
 #[cfg(windows)]
 #[derive(Clone)]
-pub(crate) struct OnDemand(std::sync::Arc<HostTexture>);
+pub(crate) struct OnDemand {
+    host: std::sync::Arc<HostTexture>,
+    resource: usize,
+}
 
 // SAFETY: the host texture is named only in queue calls, which any thread
 // may make; what it has been given is behind a lock of its own.
@@ -3968,7 +3967,7 @@ unsafe impl Sync for OnDemand {}
 #[cfg(windows)]
 impl OnDemand {
     pub(crate) fn tiled(&self) -> Option<&crate::tiles::Tiled> {
-        self.0.tiled.as_ref()
+        self.host.tiled.as_ref()
     }
 
     /// [`crate::tiles::Tiled::uploaded`]; `memory`: where the texture's
@@ -3978,16 +3977,16 @@ impl OnDemand {
     /// Returns whether a level is still without its tiles: the caller
     /// records the upload again later.
     pub(crate) fn uploaded(&self, held: u32, memory: u64) -> bool {
-        let Some(tiled) = &self.0.tiled else {
+        let Some(tiled) = &self.host.tiled else {
             return false;
         };
         // 原始显存高压态下仅允许池内空洞复用，不允许 `tiles` 经 `CreateHeap` 新开 WDDM 瓦片堆；
         // 同一提交批次内复用单次 `video_memory()` 采样，避免逐纹理重复 DXGI 内核查询。
         let memory_info = submission_video_memory();
         let can_grow = room(memory_info) && allow_new_texture_heap_lately();
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, can_grow);
+        let (changed, waiting) = tiled.uploaded(&self.host.texture, held, can_grow);
         if changed {
-            bump_all_tex_desc_epochs();
+            bump_tex_desc_epoch(self.resource);
             crate::descriptor::host::levels_changed(memory);
         }
         if waiting {
@@ -3998,10 +3997,10 @@ impl OnDemand {
 
     /// [`crate::tiles::Tiled::card_wrote`]; `memory` as above.
     pub(crate) fn card_wrote(&self, levels: u32, memory: u64) {
-        if let Some(tiled) = &self.0.tiled
-            && tiled.card_wrote(&self.0.texture, levels)
+        if let Some(tiled) = &self.host.tiled
+            && tiled.card_wrote(&self.host.texture, levels)
         {
-            bump_all_tex_desc_epochs();
+            bump_tex_desc_epoch(self.resource);
             crate::descriptor::host::levels_changed(memory);
         }
     }
@@ -7552,5 +7551,45 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(REDUCED_COUNTS[1].load(Relaxed) > before_restored);
         assert!(made_copy(tex).is_none());
         drop(backing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bump_tex_desc_epoch_isolates_single_shard() {
+        use std::sync::atomic::Ordering::Acquire;
+
+        let res_a = 0x1000_0040usize;
+        let res_b = 0x1000_0080usize;
+        let bucket_a = tex_desc_bucket(res_a);
+        let bucket_b = tex_desc_bucket(res_b);
+        assert_ne!(bucket_a, bucket_b);
+
+        let before: [u64; 64] = std::array::from_fn(|i| TEX_DESC_EPOCH[i].0.load(Acquire));
+        const BUMPS: u64 = 16;
+        for _ in 0..BUMPS {
+            bump_tex_desc_epoch(res_a);
+        }
+        let after: [u64; 64] = std::array::from_fn(|i| TEX_DESC_EPOCH[i].0.load(Acquire));
+
+        assert!(
+            after[bucket_a] >= before[bucket_a] + BUMPS,
+            "target texture shard must advance by at least {BUMPS}"
+        );
+        // 其余 63 个分片不得跟随全表递增（容忍并发单测偶发触发个别分片 1~2 次）。
+        let mut unaffected = 0usize;
+        for (i, (&b, &a)) in before.iter().zip(after.iter()).enumerate() {
+            if i == bucket_a {
+                continue;
+            }
+            assert!(
+                a < b + BUMPS,
+                "unrelated shard {i} advanced by {} (global bump regression)",
+                a - b
+            );
+            if a == b {
+                unaffected += 1;
+            }
+        }
+        assert!(unaffected >= 58, "expected isolated single-shard bump, only {unaffected}/63 untouched");
     }
 }

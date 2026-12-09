@@ -206,6 +206,9 @@ pub(crate) struct Shadow {
     self_weak: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// 若 `buffer` 来自 `Host::take_shared_buffer` 分桶池则记录其精确分桶大小（0 表示不归还池）。
     shared_alloc_size: u64,
+    /// 该副本是否已从活跃映射表（`BUFFERS`/`LOOSE`/`EXACT`）移除失效，
+    /// 供跨帧描述符缓存（`ListViews`）与 TLS `FOUND` 零锁精准判活。
+    invalidated: std::sync::atomic::AtomicBool,
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM.
@@ -3896,6 +3899,7 @@ pub(crate) fn let_go_idle() {
                         && crate::host::references(&s.buffer) == 1
                 });
                 if still_idle && let Some(s) = map.remove(&key) {
+                    s.invalidate();
                     removed.push(s);
                 }
             }
@@ -4075,6 +4079,18 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// 标记该副本已从活跃映射表拆除失效，通知跨帧缓存放弃复用。
+    #[inline]
+    pub(crate) fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+
+    /// 查询该副本是否已从活跃映射表拆除失效（零锁 Acquire 原子读）。
+    #[inline]
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire)
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -4152,6 +4168,7 @@ impl Shadow {
             place: None,
             self_weak: std::sync::OnceLock::new(),
             shared_alloc_size: 0,
+            invalidated: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -6422,6 +6439,28 @@ type Entry = BufferEntry<Arc<Shadow>>;
 /// 与并发内存释放竞态后被写回 `BUFFERS`。
 static IN_PLACE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
+/// 正在锁外创建缓冲副本（可能打开 in-place 映射）的并发线程数：
+/// 使 `in_place_let_go` 在未命中已提交条目时仅当存在并发创建才推进 `IN_PLACE_EPOCH`，
+/// 既消除空调用无条件 3× 递增，又 100% 保持锁外 in-place 提交的线性化护栏。
+static IN_PLACE_MAKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct InPlaceMakingGuard;
+
+impl InPlaceMakingGuard {
+    #[inline]
+    fn enter() -> Self {
+        IN_PLACE_MAKING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InPlaceMakingGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_PLACE_MAKING.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// `BUFFERS` / `LOOSE` 64 分片数量与 4 MiB 块移位（与 `WINDOW` 对齐）。
 const BUFFER_SHARDS: usize = 64;
 const BUFFER_CHUNK_SHIFT: u32 = 22;
@@ -6602,6 +6641,7 @@ fn found(address: u64, len: u64, any: bool, end: u64) -> Option<Arc<Shadow>> {
                 && entry.buf_epoch == buf_epoch
                 && (!entry.is_loose || entry.loose_epoch == loose_epoch)
                 && let Some(shadow) = entry.shadow.upgrade()
+                && !shadow.is_invalidated()
             {
                 return Some((shadow, entry.is_loose));
             }
@@ -6662,18 +6702,23 @@ fn remember(
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let end = start.saturating_add(len);
     let entry = Entry { end, shadow: None };
-    if is_single_chunk(start, end) {
+    let replaced = if is_single_chunk(start, end) {
         let shard = chunk_shard(start >> BUFFER_CHUNK_SHIFT);
         let mut map = buffer_shard_write(shard);
-        map.insert((start, resource), entry);
+        let old = map.insert((start, resource), entry);
+        if let Some(sh) = old.as_ref().and_then(|o| o.shadow.as_ref()) {
+            sh.invalidate();
+        }
         SHARD_EPOCH[shard].0.fetch_add(1, Ordering::SeqCst);
+        old
     } else {
         let new_mask = touched_shard_mask(start, end);
         let mut map = buffers_span_write();
-        let old_mask = map
-            .insert((start, resource), entry)
-            .map(|old| touched_shard_mask(start, old.end));
-        if let Some(old_m) = old_mask {
+        let old = map.insert((start, resource), entry);
+        if let Some(sh) = old.as_ref().and_then(|o| o.shadow.as_ref()) {
+            sh.invalidate();
+        }
+        if let Some(old_m) = old.as_ref().map(|o| touched_shard_mask(start, o.end)) {
             adjust_span_overlap(old_m, false);
             adjust_span_overlap(new_mask, true);
             bump_shard_epochs(old_m | new_mask);
@@ -6681,25 +6726,43 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             adjust_span_overlap(new_mask, true);
             bump_shard_epochs(new_mask);
         }
-    }
+        old
+    };
+    drop(replaced);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let shard = chunk_shard(start >> BUFFER_CHUNK_SHIFT);
-    {
+    let removed = {
         let mut map = buffer_shard_write(shard);
-        if map.remove(&(start, resource)).is_some() {
+        let old = map.remove(&(start, resource));
+        if let Some(o) = &old {
+            if let Some(sh) = &o.shadow {
+                sh.invalidate();
+            }
             SHARD_EPOCH[shard].0.fetch_add(1, Ordering::SeqCst);
-            return;
         }
+        old
+    };
+    if removed.is_some() {
+        drop(removed);
+        return;
     }
-    let mut map = buffers_span_write();
-    if let Some(old) = map.remove(&(start, resource)) {
-        let mask = touched_shard_mask(start, old.end);
-        adjust_span_overlap(mask, false);
-        bump_shard_epochs(mask);
-    }
+    let removed_span = {
+        let mut map = buffers_span_write();
+        let old = map.remove(&(start, resource));
+        if let Some(o) = &old {
+            if let Some(sh) = &o.shadow {
+                sh.invalidate();
+            }
+            let mask = touched_shard_mask(start, o.end);
+            adjust_span_overlap(mask, false);
+            bump_shard_epochs(mask);
+        }
+        old
+    };
+    drop(removed_span);
 }
 
 /// 在单表内查找覆盖 `[address, end)` 的最内层（键 `(start, resource)` 最大）条目。
@@ -6756,6 +6819,7 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    let mut bumped_in_place = false;
     // 逐片清理 `LOOSE_SHARDS`（单锁粒度，永不嵌套）。
     for (shard_idx, shard) in LOOSE_SHARDS.iter().enumerate() {
         let mut map = crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_LOOSE_W, shard);
@@ -6769,42 +6833,63 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .collect();
         if !keys.is_empty() {
             LOOSE_EPOCH[shard_idx].0.fetch_add(1, Ordering::SeqCst);
-            gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+            for key in keys {
+                if let Some(shadow) = map.remove(&key) {
+                    shadow.invalidate();
+                    gone.push(shadow);
+                }
+            }
         }
     }
-    IN_PLACE_EPOCH.fetch_add(1, Ordering::SeqCst);
     // 仅清理与 `[at, end)` 重叠的 `BUFFERS_SHARDS` 分片。
     let mut mask = touched_shard_mask(at, end);
     while mask != 0 {
         let s = mask.trailing_zeros() as usize;
         mask &= mask - 1;
         let mut map = buffer_shard_write(s);
-        IN_PLACE_EPOCH.fetch_add(1, Ordering::SeqCst);
         let mut cleared = false;
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
-            if entry.end > at && entry.shadow.as_ref().is_some_and(|sh| sh.place.is_some()) {
-                gone.extend(entry.shadow.take());
+            if entry.end > at
+                && entry.shadow.as_ref().is_some_and(|sh| sh.place.is_some())
+                && let Some(shadow) = entry.shadow.take()
+            {
+                shadow.invalidate();
+                gone.push(shadow);
                 cleared = true;
             }
         }
         if cleared {
             SHARD_EPOCH[s].0.fetch_add(1, Ordering::SeqCst);
         }
+        if cleared || IN_PLACE_MAKING.load(Ordering::SeqCst) > 0 {
+            IN_PLACE_EPOCH.fetch_add(1, Ordering::SeqCst);
+            bumped_in_place = true;
+        }
     }
     // 清理跨块表 `BUFFERS_SPAN`。
     {
         let mut map = buffers_span_write();
-        IN_PLACE_EPOCH.fetch_add(1, Ordering::SeqCst);
         let mut cleared_mask = 0u64;
         for (key, entry) in map.range_mut(..(end, 0)).rev().take(256) {
-            if entry.end > at && entry.shadow.as_ref().is_some_and(|sh| sh.place.is_some()) {
-                gone.extend(entry.shadow.take());
+            if entry.end > at
+                && entry.shadow.as_ref().is_some_and(|sh| sh.place.is_some())
+                && let Some(shadow) = entry.shadow.take()
+            {
+                shadow.invalidate();
+                gone.push(shadow);
                 cleared_mask |= touched_shard_mask(key.0, entry.end);
             }
         }
         if cleared_mask != 0 {
             bump_shard_epochs(cleared_mask);
         }
+        if cleared_mask != 0 || IN_PLACE_MAKING.load(Ordering::SeqCst) > 0 {
+            IN_PLACE_EPOCH.fetch_add(1, Ordering::SeqCst);
+            bumped_in_place = true;
+        }
+    }
+    if !gone.is_empty() && !bumped_in_place {
+        IN_PLACE_EPOCH.fetch_add(1, Ordering::SeqCst);
     }
     let n = gone.len() as u64;
     for shadow in gone {
@@ -6919,7 +7004,8 @@ where
             }
         };
         // 读锁已释放：在锁外分配 host/card/in-place 缓冲，避免持 `BUFFERS.write()` 阻塞所有线程。
-        let epoch_before = in_place_epoch.load(Ordering::Acquire);
+        let _making = std::ptr::eq(in_place_epoch, &IN_PLACE_EPOCH).then(InPlaceMakingGuard::enter);
+        let epoch_before = in_place_epoch.load(Ordering::SeqCst);
         let buf_len = entry_end - key.0;
         let Some(made) = make(key.0, buf_len) else {
             // 若因临近上限分配失败，补读一次以复用可能已被并发线程建成的副本。
@@ -6958,7 +7044,8 @@ where
                 _ => None,
             }
         };
-        // 写锁已释放：未胜出或作废的临时副本在锁外释放（`Drop` 自动归还配额并释放 COM 资源）。
+        // 写锁已释放：先解除并发创建标记，再在锁外释放未胜出或作废的临时副本。
+        drop(_making);
         drop(made);
         if let Some(shadow) = outcome {
             return LookupStep::Ready(shadow);
@@ -7126,7 +7213,8 @@ fn lookup_in_buffers(
             return Ok(LookupStep::Ready(shadow));
         }
         // 在无锁状态下创建副本，避免持写锁阻塞其他线程。
-        let ip_before = IN_PLACE_EPOCH.load(Ordering::Acquire);
+        let _making = InPlaceMakingGuard::enter();
+        let ip_before = IN_PLACE_EPOCH.load(Ordering::SeqCst);
         let buf_len = entry_end - key.0;
         let Some(made) = make_buffer_shadow(key.0, buf_len) else {
             let map = if in_span { buffers_span_read() } else { buffer_shard_read(shard) };
@@ -7166,6 +7254,7 @@ fn lookup_in_buffers(
             }
         };
         // 未胜出或失效的临时副本在写锁外析构。
+        drop(_making);
         drop(made);
         if let Some(shadow) = outcome {
             if quick && SHARD_EPOCH[shard].0.load(Ordering::SeqCst) == buf_epoch {
@@ -7476,13 +7565,15 @@ fn for_each_loose_shard_read(mut f: impl FnMut(&BTreeMap<(u64, u64), Arc<Shadow>
     }
 }
 
-/// 读取指定标题地址所在分片的缓冲/窗口失效代计数 `(in_place_epoch, shard_epoch, loose_epoch)`，
-/// 供帧级描述符缓存（`ListViews`）零锁校验缓冲视图是否仍有效。
+/// 读取指定标题地址所在分片的缓冲/窗口失效代计数 `(0, shard_epoch, loose_epoch)`，
+/// 供跨帧描述符缓存（`ListViews` / `FreshTable`）零锁校验缓冲视图是否仍有效。
+/// 注：已将全局 `IN_PLACE_EPOCH` 彻底移出（各路径拆迁由分片 `SHARD_EPOCH`/`LOOSE_EPOCH`
+/// 与逐对象 `Shadow::is_invalidated` 精准覆盖），避免无关区域 `in_place_let_go` 引发全表伪失效。
 #[inline]
 pub(crate) fn buffer_epochs(address: u64) -> (u64, u64, u64) {
     let shard = chunk_shard(address >> BUFFER_CHUNK_SHIFT);
     (
-        IN_PLACE_EPOCH.load(Ordering::Acquire),
+        0,
         SHARD_EPOCH[shard].0.load(Ordering::Acquire),
         LOOSE_EPOCH[shard].0.load(Ordering::Acquire),
     )
@@ -7760,6 +7851,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         evicted.reserve(stale_keys.len());
         for k in stale_keys {
             if let Some((shadow, _)) = map.remove(&k) {
+                shadow.invalidate();
                 evicted.push(shadow);
             }
         }
@@ -8792,6 +8884,77 @@ mod sharded_buffer_tests {
         crate::watch::title_memory_freed(region, 0);
         // SAFETY: 释放测试分配。
         unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn in_place_let_go_empty_call_does_not_bump_epochs_and_buffer_epochs_ignores_in_place() {
+        use super::{IN_PLACE_EPOCH, buffer_epochs, in_place_let_go};
+
+        let addr_a = 0x7D10_0000_0000u64;
+        let addr_b = 0x7D10_0400_0000u64;
+        assert_ne!(
+            chunk_shard(addr_a >> BUFFER_CHUNK_SHIFT),
+            chunk_shard(addr_b >> BUFFER_CHUNK_SHIFT)
+        );
+
+        let ip_before = IN_PLACE_EPOCH.load(Ordering::SeqCst);
+        let ep_a_before = buffer_epochs(addr_a);
+        let ep_b_before = buffer_epochs(addr_b);
+
+        // 空区间 `in_place_let_go` 不得推进 `IN_PLACE_EPOCH` 与任何分片代数。
+        assert_eq!(in_place_let_go(addr_a, 0x1_0000), 0);
+        assert_eq!(IN_PLACE_EPOCH.load(Ordering::SeqCst), ip_before);
+        assert_eq!(buffer_epochs(addr_a), ep_a_before);
+        assert_eq!(buffer_epochs(addr_b), ep_b_before);
+
+        // 即使其他区域真实触发 `IN_PLACE_EPOCH` 推进，`buffer_epochs` 也不得因此伪失效。
+        IN_PLACE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(buffer_epochs(addr_a), ep_a_before);
+        assert_eq!(buffer_epochs(addr_b), ep_b_before);
+    }
+
+    #[test]
+    fn shadow_invalidated_targets_only_removed_buffer_and_not_unrelated() {
+        use super::{BUFFERS_SHARDS, Shadow, buffer_epochs};
+
+        let addr_a = 0x7D20_0000_0000u64;
+        let addr_b = 0x7D20_0400_0000u64;
+        let shard_a = chunk_shard(addr_a >> BUFFER_CHUNK_SHIFT);
+        let shard_b = chunk_shard(addr_b >> BUFFER_CHUNK_SHIFT);
+        assert_ne!(shard_a, shard_b);
+
+        let res_a = 0xA001usize;
+        let res_b = 0xA002usize;
+        let sh_a = Shadow::unbacked(addr_a, std::ptr::null_mut(), 0x1_0000, false);
+        let sh_b = Shadow::unbacked(addr_b, std::ptr::null_mut(), 0x1_0000, false);
+        assert!(!sh_a.is_invalidated());
+        assert!(!sh_b.is_invalidated());
+
+        register(res_a, addr_a, 0x1_0000);
+        register(res_b, addr_b, 0x1_0000);
+        {
+            let mut map_a = BUFFERS_SHARDS[shard_a].write().unwrap();
+            map_a.get_mut(&(addr_a, res_a)).unwrap().shadow = Some(sh_a.clone());
+        }
+        {
+            let mut map_b = BUFFERS_SHARDS[shard_b].write().unwrap();
+            map_b.get_mut(&(addr_b, res_b)).unwrap().shadow = Some(sh_b.clone());
+        }
+
+        let ep_a = buffer_epochs(addr_a);
+        let ep_b = buffer_epochs(addr_b);
+
+        // 注销 A 仅令 A 失效并推进 A 分片代数；无关缓冲 B 的失效标志与分片代数保持原样。
+        unregister(res_a, addr_a);
+        assert!(sh_a.is_invalidated());
+        assert_ne!(buffer_epochs(addr_a), ep_a);
+        assert!(!sh_b.is_invalidated());
+        assert_eq!(buffer_epochs(addr_b), ep_b);
+
+        // 清理 B 后 B 精准置位失效。
+        unregister(res_b, addr_b);
+        assert!(sh_b.is_invalidated());
+        assert_ne!(buffer_epochs(addr_b), ep_b);
     }
 }
 

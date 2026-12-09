@@ -1272,7 +1272,7 @@ impl PreludeUpload {
         };
         if let Some((levels, bytes)) = prefill {
             let _p2_pf = crate::phase2_prof::span(crate::phase2_prof::t::PREL_PREFILL);
-            if prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes) {
+            if prefill_levels(host_list, cmd_list, &self.copy, self.resource, levels, &bytes) {
                 let prefilled_mask = (0..levels.min(SUBS - 1)).fold(0, |subs, level| subs | sub_bit(level));
                 self.copy.card.note_brought(prefilled_mask);
                 crate::texlate::whole(self.resource);
@@ -1316,6 +1316,7 @@ fn prefill_levels(
     host_list: &HostList,
     cmd_list: &ID3D12GraphicsCommandList,
     copy: &crate::resource::HostTexture,
+    resource: usize,
     levels: u32,
     bytes: &[u8],
 ) -> bool {
@@ -1360,8 +1361,8 @@ fn prefill_levels(
         // SAFETY: an open list; both locations name live resources.
         unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    copy.prefilled.store(levels, Relaxed);
-    crate::resource::bump_all_tex_desc_epochs();
+    copy.prefilled.store(levels, std::sync::atomic::Ordering::Release);
+    crate::resource::bump_tex_desc_epoch(resource);
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
     true
 }

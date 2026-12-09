@@ -2918,7 +2918,12 @@ impl HostHeap {
             self.mirror(index, handle, true);
             return;
         }
-        let stale = self.note_buffer(index, Some(&made.view), true);
+        let Some(view) = super::view_at(words[1], words[2]) else {
+            drop(held);
+            self.mirror(index, handle, true);
+            return;
+        };
+        let stale = self.note_buffer(index, Some(&view), true);
         #[cfg(feature = "diagnostics")]
         note_before(index, shown, "at once (listed)");
         self.quick_is(index, 0);
@@ -3482,7 +3487,6 @@ impl HostHeap {
         };
 
         // 单次 `get_mut` 查找：命中直接完成校验、刷新 `last_frame`、入批与返回，无二次 HashMap 查找。
-        let mut reuse_at: Option<u32> = None;
         if let Some(existing) = views.made.get_mut(&words) {
             let mut live = super::is_view_live(words[1], words[2])
                 && match existing.epoch {
@@ -3493,11 +3497,18 @@ impl HostHeap {
                     ListViewEpoch::Texture { resource, epoch } => {
                         crate::resource::tex_desc_epoch(resource) == epoch
                     }
-                }
-                && match &existing.resolved {
-                    ResolvedTarget::Buffer { shadow, .. } => shadow.strong_count() > 0,
-                    _ => true,
                 };
+            let upgraded_shadow = if live
+                && let ResolvedTarget::Buffer { shadow, .. } = &existing.resolved
+            {
+                let up = shadow.upgrade();
+                if up.as_ref().is_none_or(|sh| sh.is_invalidated()) {
+                    live = false;
+                }
+                up
+            } else {
+                None
+            };
             if live && existing.mip_deferred {
                 if let (
                     ListViewEpoch::Texture { resource, epoch: prev_epoch },
@@ -3527,9 +3538,9 @@ impl HostHeap {
                 // `shadow_mode == 2` 下若缓存的 direct CBV 区间后续收到 GPU 写入，回退 scratch 拷贝路径。
                 if existing.listed.cbv_direct == 2
                     && crate::port_cbv::shadow_mode() == 2
-                    && let ResolvedTarget::Buffer { shadow, address, len } = &existing.resolved
+                    && let ResolvedTarget::Buffer { address, len, .. } = &existing.resolved
                 {
-                    let Some(sh) = shadow.upgrade() else {
+                    let Some(sh) = upgraded_shadow.as_ref() else {
                         return ListedOutcome::ConstantCopy {
                             address: *address,
                             size: *len as u32,
@@ -3551,62 +3562,55 @@ impl HostHeap {
                 let static_meta = need_static.then_some((existing.epoch, existing.mip_deferred));
                 return ListedOutcome::Hit { listed: existing.listed, resolved, static_meta };
             }
-            // 失效条目原位复用其 CPU 堆槽位；先刷空批次确保无未提交句柄指向旧槽位。
-            batch.flush(self);
-            reuse_at = views.made.remove(&words).map(|old| old.at);
+            drop(upgraded_shadow);
+            // 失效条目不原位覆写、不表内强刷 `batch.flush(self)`：
+            // 将旧槽号暂存至 `batch.deferred_free`，待表末 `flush_copy_batch`（或满槽刷新）后再统一归还 `free_slots`。
+            if let Some(old) = views.made.remove(&words) {
+                batch.defer_free(old.at);
+            }
         }
 
         let Some(view) = super::view_at(words[1], words[2]) else {
-            if let Some(a) = reuse_at {
-                views.free_slots.push(a);
-            }
             return ListedOutcome::Fallback;
         };
-        let mut from_free = reuse_at.is_none() && !views.free_slots.is_empty();
-        // 若 CPU 堆无剩余槽位且无空闲回收槽，先安全刷空当前批次并优先剪枝回收 `free_slots`；
-        // 仅当剪枝后仍无可用槽位时才兜底整表清零，避免重场景每 ~13 帧误清长期稳定缓存。
-        if reuse_at.is_none() && !from_free && views.next_slot + 2 > ListViews::SLOTS {
-            batch.flush(self);
-            from_free = views.recover_when_full();
+        let mut from_free = !views.free_slots.is_empty();
+        // 若 CPU 堆无剩余槽位且无空闲回收槽，先安全刷空当前批次并将本表暂存的 `deferred_free` 归还 `free_slots`；
+        // 仅当仍无可用槽位时再剪枝或兜底整表清零，避免重场景误清长期稳定缓存。
+        if !from_free && views.next_slot + 2 > ListViews::SLOTS {
+            batch.flush_with_views(self, views);
+            from_free = !views.free_slots.is_empty() || views.recover_when_full();
         }
-        let at = reuse_at
-            .or_else(|| views.free_slots.last().copied())
-            .unwrap_or(views.next_slot);
+        let at = if from_free {
+            views.free_slots.last().copied().unwrap_or(views.next_slot)
+        } else {
+            views.next_slot
+        };
         let h_main = views.slot_handle(at);
         let h_twin = views.slot_handle(at + 1);
-        let reclaim_on_abort = |views: &mut ListViews| {
-            if let Some(a) = reuse_at {
-                views.free_slots.push(a);
-            }
-        };
         let commit_slot = |views: &mut ListViews| {
             if from_free {
                 let _ = views.free_slots.pop();
-            } else if reuse_at.is_none() {
+            } else {
                 views.next_slot = at + 2;
             }
         };
 
         if let View::Constant(address, size) = view {
             if !crate::port_cbv::on() {
-                reclaim_on_abort(views);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
                 return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
             }
             if !crate::port_cbv::in_place_on() {
-                reclaim_on_abort(views);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PLACE_OFF);
                 return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
             }
             if !twins {
-                reclaim_on_abort(views);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NO_TWINS);
                 return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
             }
             let smode = crate::port_cbv::shadow_mode();
             let buf_epochs = crate::shadow::buffer_epochs(address);
             let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
-                reclaim_on_abort(views);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_FIND_NONE);
                 return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
             };
@@ -3618,7 +3622,6 @@ impl HostHeap {
             {
                 2u8
             } else {
-                reclaim_on_abort(views);
                 if smode == 0 {
                     crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_INPLACE_SM0);
                 } else if !shadow.carded() {
@@ -3633,18 +3636,15 @@ impl HostHeap {
             let offset = shadow.offset(address);
             let width = shadow.width();
             if offset >= width || !crate::port_cbv::raw_ok(offset) {
-                reclaim_on_abort(views);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
                 return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
             }
             let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
             if bytes == 0 {
-                reclaim_on_abort(views);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
                 return ListedOutcome::ConstantCopy { address, size, shadow_absent: false };
             }
             let Some(host) = host() else {
-                reclaim_on_abort(views);
                 return ListedOutcome::Fallback;
             };
             let gpu = shadow.gpu(address);
@@ -3704,7 +3704,6 @@ impl HostHeap {
             views.made.insert(
                 words,
                 ListView {
-                    view,
                     at,
                     twin: true,
                     kept,
@@ -3750,7 +3749,6 @@ impl HostHeap {
         };
         let twin = twinned(resolved_view);
         let Some((kept, buf_resolved)) = make_twinned_resolved(resolved_view, h_main, Some(h_twin)) else {
-            reclaim_on_abort(views);
             return ListedOutcome::Fallback;
         };
         // 纹理分片代数在 `make_twinned_resolved` 之后采样，避免首次触发 `hosted()` 推进代数导致下一张表多重建一次。
@@ -3804,7 +3802,6 @@ impl HostHeap {
         views.made.insert(
             words,
             ListView {
-                view,
                 at,
                 twin,
                 kept,
@@ -3818,9 +3815,11 @@ impl HostHeap {
         ListedOutcome::Hit { listed, resolved: out_resolved, static_meta }
     }
 
-    /// Flushes any pending batched descriptor copies for a dynamic table.
+    /// Flushes any pending batched descriptor copies for a dynamic table,
+    /// then safely returns any deferred invalidated `ListViews` slots to `free_slots`.
     pub(crate) fn flush_copy_batch(&self, batch: &mut CopyBatch) {
         batch.flush(self);
+        batch.reclaim_deferred();
     }
 
     /// 将主槽与 raw twin 槽的所有有序段合并为单次多段 `CopyDescriptors` COM 调用
@@ -8388,16 +8387,19 @@ mod tests {
             ListView,
             std::hash::BuildHasherDefault<crate::host::AddressHash>,
         >;
-        let mk_entry = |at: u32, view: View, cbv_direct: u8, resolved: ResolvedTarget, last_frame: u64| ListView {
-            view,
+        let mk_entry = |at: u32,
+                        kind: Option<victory_shader::native::ResourceType>,
+                        cbv_direct: u8,
+                        resolved: ResolvedTarget,
+                        last_frame: u64| ListView {
             at,
             twin: cbv_direct != 0,
             kept: None,
             epoch: ListViewEpoch::None,
             resolved,
             listed: Listed {
-                kind: None,
-                texture: cbv_direct == 0,
+                kind,
+                texture: cbv_direct == 0 && kind != Some(victory_shader::native::ResourceType::Cbv),
                 cbv_direct,
                 cbv_size: 256,
                 ready: (0, 0, 0, false),
@@ -8411,10 +8413,14 @@ mod tests {
         let mut made: Map = Default::default();
         let mut free_slots = Vec::new();
         let mut next_at = 0u32;
-        let mut push_one = |k: [u32; 3], view: View, cbv_direct: u8, resolved: ResolvedTarget, last_frame: u64| {
+        let mut push_one = |k: [u32; 3],
+                            kind: Option<victory_shader::native::ResourceType>,
+                            cbv_direct: u8,
+                            resolved: ResolvedTarget,
+                            last_frame: u64| {
             let at = next_at;
             next_at += 2;
-            made.insert(k, mk_entry(at, view, cbv_direct, resolved, last_frame));
+            made.insert(k, mk_entry(at, kind, cbv_direct, resolved, last_frame));
             at
         };
 
@@ -8422,54 +8428,120 @@ mod tests {
         let mut stable_keys = Vec::new();
         for i in 0..(ListViews::PRUNE_SOFT_LIMIT as u32 + 10) {
             let k = [VIEW_TAG, i + 1, 1];
-            push_one(k, View::Shader(i as usize + 1, None), 0, ResolvedTarget::None, frame - 1);
+            push_one(k, None, 0, ResolvedTarget::None, frame - 1);
             if i < 4 {
                 stable_keys.push(k);
             }
         }
         // 死视图（即使当帧访问也必须回收）
         let dead_key = [VIEW_TAG, 90_001, 1];
-        let dead_at = push_one(dead_key, View::Shader(1, None), 0, ResolvedTarget::None, frame);
+        let dead_at = push_one(dead_key, None, 0, ResolvedTarget::None, frame);
         // 失活 Shadow 的缓冲条目（`Weak::strong_count() == 0`）
         let dead_buf_key = [VIEW_TAG, 90_002, 1];
         let dead_buf_at = push_one(
             dead_buf_key,
-            View::Shader(2, None),
+            None,
             0,
             ResolvedTarget::Buffer { shadow: std::sync::Weak::new(), address: 0x1000, len: 64 },
             frame,
         );
+        // 强引用尚存但已 `invalidate()` 的 Shadow 必须立即淘汰；未失效的活 Shadow 必须保留。
+        let live_shadow = crate::shadow::Shadow::unbacked(0x7000_0000, std::ptr::null_mut(), 4096, false);
+        let live_buf_key = [VIEW_TAG, 90_008, 1];
+        push_one(
+            live_buf_key,
+            None,
+            0,
+            ResolvedTarget::Buffer {
+                shadow: std::sync::Arc::downgrade(&live_shadow),
+                address: 0x7000_0000,
+                len: 64,
+            },
+            frame - 1,
+        );
+        let inv_shadow = crate::shadow::Shadow::unbacked(0x7001_0000, std::ptr::null_mut(), 4096, false);
+        inv_shadow.invalidate();
+        let inv_buf_key = [VIEW_TAG, 90_009, 1];
+        let inv_buf_at = push_one(
+            inv_buf_key,
+            None,
+            0,
+            ResolvedTarget::Buffer {
+                shadow: std::sync::Arc::downgrade(&inv_shadow),
+                address: 0x7001_0000,
+                len: 64,
+            },
+            frame,
+        );
         // 121 帧超期老条目
         let old_key = [VIEW_TAG, 90_003, 1];
-        let old_at = push_one(old_key, View::Shader(3, None), 0, ResolvedTarget::None, frame - 121);
+        let old_at = push_one(old_key, None, 0, ResolvedTarget::None, frame - 121);
         // 17 帧非 CBV 闲置条目（超软上限紧缩回收）
         let tight_idle_key = [VIEW_TAG, 90_004, 1];
-        let tight_idle_at = push_one(tight_idle_key, View::Shader(4, None), 0, ResolvedTarget::None, frame - 17);
+        let tight_idle_at = push_one(tight_idle_key, None, 0, ResolvedTarget::None, frame - 17);
         // 2 帧前的瞬态 CBV（软上限下优先回收）
         let cbv_tag_gen = (super::super::CONSTANT << super::super::KIND_SHIFT) | 1;
         let old_cbv_key = [VIEW_TAG, 90_005, cbv_tag_gen];
-        let old_cbv_at = push_one(old_cbv_key, View::Constant(0x2000, 256), 1, ResolvedTarget::None, frame - 2);
+        let old_cbv_at = push_one(
+            old_cbv_key,
+            Some(victory_shader::native::ResourceType::Cbv),
+            1,
+            ResolvedTarget::None,
+            frame - 2,
+        );
+        // 2 帧前的非 direct CBV（仅凭 `listed.kind == Some(Cbv)` 识别为瞬态 CBV）
+        let old_listed_cbv_key = [VIEW_TAG, 90_010, 1];
+        let old_listed_cbv_at = push_one(
+            old_listed_cbv_key,
+            Some(victory_shader::native::ResourceType::Cbv),
+            0,
+            ResolvedTarget::None,
+            frame - 2,
+        );
         // 1 帧前的活跃 CBV（保留）
         let recent_cbv_key = [VIEW_TAG, 90_006, cbv_tag_gen];
-        push_one(recent_cbv_key, View::Constant(0x3000, 256), 1, ResolvedTarget::None, frame - 1);
+        push_one(
+            recent_cbv_key,
+            Some(victory_shader::native::ResourceType::Cbv),
+            1,
+            ResolvedTarget::None,
+            frame - 1,
+        );
         // 当帧瞬态 CBV（绝对不淘汰）
         let same_frame_cbv_key = [VIEW_TAG, 90_007, cbv_tag_gen];
-        push_one(same_frame_cbv_key, View::Constant(0x4000, 256), 1, ResolvedTarget::None, frame);
+        push_one(
+            same_frame_cbv_key,
+            Some(victory_shader::native::ResourceType::Cbv),
+            1,
+            ResolvedTarget::None,
+            frame,
+        );
 
         prune_list_view_map(&mut made, &mut free_slots, frame, |k| k != dead_key);
 
         assert!(!made.contains_key(&dead_key));
         assert!(!made.contains_key(&dead_buf_key));
+        assert!(!made.contains_key(&inv_buf_key));
         assert!(!made.contains_key(&old_key));
         assert!(!made.contains_key(&tight_idle_key));
         assert!(!made.contains_key(&old_cbv_key));
-        for at in [dead_at, dead_buf_at, old_at, tight_idle_at, old_cbv_at] {
+        assert!(!made.contains_key(&old_listed_cbv_key));
+        for at in [
+            dead_at,
+            dead_buf_at,
+            inv_buf_at,
+            old_at,
+            tight_idle_at,
+            old_cbv_at,
+            old_listed_cbv_at,
+        ] {
             assert!(free_slots.contains(&at), "evicted slot {at} must return to free_slots");
         }
-        // 活跃稳定条目、1 帧前 CBV 与当帧条目全部保留。
+        // 活跃稳定条目、未失效活缓冲、1 帧前 CBV 与当帧条目全部保留。
         for k in stable_keys {
             assert!(made.contains_key(&k));
         }
+        assert!(made.contains_key(&live_buf_key));
         assert!(made.contains_key(&recent_cbv_key));
         assert!(made.contains_key(&same_frame_cbv_key));
     }
@@ -8481,8 +8553,7 @@ mod tests {
             ListView,
             std::hash::BuildHasherDefault<crate::host::AddressHash>,
         >;
-        let mk_entry = |at: u32, view: View, cbv_direct: u8, last_frame: u64| ListView {
-            view,
+        let mk_entry = |at: u32, cbv_direct: u8, last_frame: u64| ListView {
             at,
             twin: cbv_direct != 0,
             kept: None,
@@ -8508,8 +8579,8 @@ mod tests {
         let mut last_prune = 590u64;
         let stable_key = [VIEW_TAG, 1, 1];
         let dead_key = [VIEW_TAG, 2, 1];
-        made.insert(stable_key, mk_entry(0, View::Shader(1, None), 0, frame - 1));
-        made.insert(dead_key, mk_entry(2, View::Shader(2, None), 0, frame - 1));
+        made.insert(stable_key, mk_entry(0, 0, frame - 1));
+        made.insert(dead_key, mk_entry(2, 0, frame - 1));
 
         let reused = recover_list_views_when_full(
             &mut made,
@@ -8528,7 +8599,7 @@ mod tests {
         // 场景 B：全部为当帧活跃有效条目，剪枝无法释放空槽 -> 安全兜底整表清零归位。
         free_slots.clear();
         made.clear();
-        made.insert(stable_key, mk_entry(0, View::Shader(1, None), 0, frame));
+        made.insert(stable_key, mk_entry(0, 0, frame));
         let reused_full = recover_list_views_when_full(
             &mut made,
             &mut free_slots,
@@ -8542,6 +8613,51 @@ mod tests {
         assert!(free_slots.is_empty());
         assert_eq!(next_slot, 0);
         assert_eq!(last_prune, frame);
+    }
+
+    #[test]
+    fn copy_batch_deferred_free_reclaims_only_after_flush_and_on_drop() {
+        // 1. `ListView` 瘦身护栏：移除内嵌 124 B `View` 后结构体体积应远小于原 ~288 B。
+        assert!(
+            std::mem::size_of::<ListView>() <= 192,
+            "ListView grew unexpectedly to {} B",
+            std::mem::size_of::<ListView>()
+        );
+
+        // 2. 失效旧槽暂存 `deferred_free`：未刷批前绝不进入 `free_slots`，防止同表新槽提前覆写待拷源槽。
+        let mut free_slots = vec![4u32];
+        let next_slot = 12u32;
+        let mut batch = CopyBatch::new();
+        batch.defer_free(2);
+        batch.defer_free(6);
+        assert_eq!(free_slots, [4]);
+        assert!(!free_slots.contains(&2));
+        assert!(!free_slots.contains(&6));
+
+        // 模拟表内新槽分配只能取 `free_slots` 中的 `4`，不会碰到未刷的 `2`/`6`。
+        let allocated = free_slots.pop().unwrap();
+        assert_eq!(allocated, 4);
+        assert!(free_slots.is_empty());
+
+        // 3. 刷批完成后统一归还 `free_slots`，并过滤 `>= next_slot`（整清复位后）的越界旧槽。
+        batch.defer_free(16); // `>= next_slot (12)` 必须被过滤
+        reclaim_deferred_slots(&mut batch.deferred_free, &mut free_slots, next_slot);
+        assert!(batch.deferred_free.is_empty());
+        assert_eq!(free_slots, [2, 6]);
+
+        // 4. 未调 `flush_copy_batch` 即早退/异常析构时，`Drop for CopyBatch` 自动安全归还槽位不泄漏且不触发 RefCell 重入 panic。
+        LIST_VIEWS_DEFERRED_SPILL.with(|s| s.borrow_mut().clear());
+        LIST_VIEWS_SPILL_NONEMPTY.with(|f| f.set(false));
+        LIST_VIEWS.with(|cell| {
+            let _borrowed = cell.borrow_mut();
+            let mut dropped_batch = CopyBatch::new();
+            dropped_batch.defer_free(8);
+            dropped_batch.defer_free(10);
+        });
+        assert!(LIST_VIEWS_SPILL_NONEMPTY.with(std::cell::Cell::get));
+        let spilled = LIST_VIEWS_DEFERRED_SPILL.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        LIST_VIEWS_SPILL_NONEMPTY.with(|f| f.set(false));
+        assert_eq!(spilled, [8, 10], "Drop for CopyBatch must reclaim deferred slots without leaking");
     }
 
     #[test]
@@ -8873,6 +8989,9 @@ pub(crate) struct CopyBatch {
     main_len: usize,
     twins: [(u32, D3D12_CPU_DESCRIPTOR_HANDLE); Self::CAP],
     twin_len: usize,
+    /// 本表失效淘汰的 `ListViews` 旧槽号；等本批 `CopyDescriptors` 刷出后再归还 `ListViews::free_slots`，
+    /// 彻底消除失效分支的表内强刷 `batch.flush(self)` 并防止提前覆写未刷源槽位。
+    deferred_free: Vec<u32>,
 }
 
 impl CopyBatch {
@@ -8884,7 +9003,13 @@ impl CopyBatch {
             main_len: 0,
             twins: [(0, D3D12_CPU_DESCRIPTOR_HANDLE::default()); Self::CAP],
             twin_len: 0,
+            deferred_free: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn defer_free(&mut self, slot: u32) {
+        self.deferred_free.push(slot);
     }
 
     #[inline]
@@ -8911,6 +9036,62 @@ impl CopyBatch {
             self.main_len = 0;
             self.twin_len = 0;
         }
+    }
+
+    /// 刷出本批全部待拷贝描述符，并立即将 `deferred_free` 安全归还当前已借用的 `views.free_slots`。
+    fn flush_with_views(&mut self, heap: &HostHeap, views: &mut ListViews) {
+        self.flush(heap);
+        reclaim_deferred_slots(&mut self.deferred_free, &mut views.free_slots, views.next_slot);
+    }
+
+    /// 刷批完成后归还本表暂存的失效旧槽至当前线程 `ListViews::free_slots`（空时零 TLS 开销）。
+    fn reclaim_deferred(&mut self) {
+        if !self.deferred_free.is_empty() {
+            reclaim_deferred_slots_to_tls(&mut self.deferred_free);
+        }
+    }
+}
+
+impl Drop for CopyBatch {
+    fn drop(&mut self) {
+        if !self.deferred_free.is_empty() {
+            reclaim_deferred_slots_to_tls(&mut self.deferred_free);
+        }
+    }
+}
+
+/// 将已刷批次暂存的失效槽号归还 `free_slots`，自动忽略已因整清复位而越界（`>= next_slot`）的旧槽号。
+#[inline]
+fn reclaim_deferred_slots(deferred: &mut Vec<u32>, free_slots: &mut Vec<u32>, next_slot: u32) {
+    for at in deferred.drain(..) {
+        if at < next_slot {
+            free_slots.push(at);
+        }
+    }
+}
+
+fn reclaim_deferred_slots_to_tls(deferred: &mut Vec<u32>) {
+    if deferred.is_empty() {
+        return;
+    }
+    let reclaimed = LIST_VIEWS
+        .try_with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut()
+                && let Some(views) = guard.as_mut()
+            {
+                reclaim_deferred_slots(deferred, &mut views.free_slots, views.next_slot);
+                return true;
+            }
+            false
+        })
+        .unwrap_or(false);
+    if !reclaimed && !deferred.is_empty() {
+        let _ = LIST_VIEWS_DEFERRED_SPILL.try_with(|spill| {
+            if let Ok(mut s) = spill.try_borrow_mut() {
+                s.append(deferred);
+                LIST_VIEWS_SPILL_NONEMPTY.with(|flag| flag.set(true));
+            }
+        });
     }
 }
 
@@ -9021,7 +9202,6 @@ pub(crate) struct Listed {
 }
 
 struct ListView {
-    view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
@@ -9056,12 +9236,12 @@ fn list_view_expired(frame: u64, last_frame: u64, max_idle: u64) -> bool {
 #[inline]
 fn is_transient_cbv(words: [u32; 3], v: &ListView) -> bool {
     v.listed.cbv_direct != 0
-        || matches!(v.view, View::Constant(..))
+        || v.listed.kind == Some(victory_shader::native::ResourceType::Cbv)
         || (words[2] >> super::KIND_SHIFT) == super::CONSTANT
 }
 
 /// 跨帧惰性剪枝核心实现：
-/// - 第一遍：无锁淘汰失活记录（`!is_view_live`）、已回收缓冲（`Weak::strong_count() == 0`）与超 `PRUNE_IDLE_FRAMES`（120 帧）条目；
+/// - 第一遍：无锁淘汰失活记录（`!is_view_live`）、已回收或已置失效的缓冲（`upgrade().is_none_or(is_invalidated)`）与超 `PRUNE_IDLE_FRAMES`（120 帧）条目；
 /// - 第二遍（仅当清理后仍超 `PRUNE_SOFT_LIMIT`）：保护当帧条目（`last_frame == frame`），优先回收 2 帧未命中的瞬态 CBV 与超 `PRUNE_TIGHT_IDLE_FRAMES`（16 帧）闲置条目。
 fn prune_list_view_map(
     made: &mut std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -9072,7 +9252,8 @@ fn prune_list_view_map(
     made.retain(|&words, v| {
         let buf_dead = matches!(
             &v.resolved,
-            ResolvedTarget::Buffer { shadow, .. } if shadow.strong_count() == 0
+            ResolvedTarget::Buffer { shadow, .. }
+                if shadow.upgrade().is_none_or(|sh| sh.is_invalidated())
         );
         let dead = !is_live(words) || buf_dead;
         let expired = v.last_frame != frame
@@ -9273,6 +9454,9 @@ thread_local! {
     /// readable without borrowing `LIST_VIEWS` so `move_raw` can safely patch unaligned raw twins
     /// built in `make_listed_slot` instead of zeroing them to `null_buffer_view`.
     static LIST_VIEWS_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// 若 `CopyBatch` 在 `LIST_VIEWS` 仍被借用或未初始化时析构，暂存其未归还的失效槽号，待下次 `with_list_views` 统一吸收。
+    static LIST_VIEWS_DEFERRED_SPILL: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LIST_VIEWS_SPILL_NONEMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HBP_STAGE: std::cell::RefCell<Option<HbpStage>> = const { std::cell::RefCell::new(None) };
     static HBP_STAGE_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -9298,8 +9482,22 @@ pub(crate) fn with_list_views<R>(enabled: bool, f: impl FnOnce(Option<&mut ListV
                 views.made.clear();
                 views.free_slots.clear();
                 views.next_slot = 0;
+                if LIST_VIEWS_SPILL_NONEMPTY.with(std::cell::Cell::get) {
+                    LIST_VIEWS_DEFERRED_SPILL.with(|s| s.borrow_mut().clear());
+                    LIST_VIEWS_SPILL_NONEMPTY.with(|f| f.set(false));
+                }
             } else {
                 views.frame = frame;
+                if LIST_VIEWS_SPILL_NONEMPTY.with(std::cell::Cell::get) {
+                    LIST_VIEWS_DEFERRED_SPILL.with(|s| {
+                        reclaim_deferred_slots(
+                            &mut s.borrow_mut(),
+                            &mut views.free_slots,
+                            views.next_slot,
+                        );
+                    });
+                    LIST_VIEWS_SPILL_NONEMPTY.with(|f| f.set(false));
+                }
                 if should_prune_list_views(frame, views.last_prune_frame, views.made.len()) {
                     views.prune_stale(frame);
                 }

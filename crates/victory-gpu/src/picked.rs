@@ -203,6 +203,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 impl State {
     /// The ranges of the next `most` bytes in turn, at most all once.
+    #[cfg(test)]
     fn turn(&mut self, most: u64) -> Vec<(u64, u64, u64)> {
         let mut out: Vec<(u64, u64, u64)> = Vec::new();
         let mut left = most;
@@ -233,6 +234,95 @@ impl State {
         }
         out
     }
+
+    /// 惰性剔除 `shown` 中底层 `Arc<Shadow>` 已释放的失效 `Weak` 僵尸条目，
+    /// 并同步清理 `found` 中对应失效编号，防止默认 `heap_spread()`（`all=false`）下表项线性膨胀。
+    fn prune_dead(&mut self) -> usize {
+        let mut dead = Vec::new();
+        self.shown.retain(|&id, s| {
+            if s.copy.strong_count() > 0 {
+                true
+            } else {
+                dead.push(id);
+                false
+            }
+        });
+        for id in &dead {
+            self.found.remove(id);
+        }
+        dead.len()
+    }
+
+    /// 收集 `found` 中仍存活的缓冲区间，并原地剔除失效僵尸条目；
+    /// 仅返回成功 `upgrade()` 的存活副本，确保 `COUNTS[0]` 严格只统计存活字节。
+    fn collect_written_live(&mut self) -> Vec<Range> {
+        let mut dead = Vec::new();
+        let mut written = Vec::new();
+        for &id in &self.found {
+            let Some(s) = self.shown.get(&id) else {
+                continue;
+            };
+            if let Some(copy) = s.copy.upgrade() {
+                let len = s.to.saturating_sub(s.from);
+                if len > 0 {
+                    written.push((copy, s.from as usize, len as usize));
+                }
+            } else {
+                dead.push(id);
+            }
+        }
+        for id in dead {
+            self.shown.remove(&id);
+            self.found.remove(&id);
+        }
+        written
+    }
+
+    /// 轮询返回下一批总字节不超过 `most` 的存活缓冲区间：
+    /// 遇 `Weak::upgrade()` 失败的僵尸条目立即原地剔除，绝不扣减 `most`（`32 MiB/f`）扫描配额。
+    fn turn_live(&mut self, most: u64) -> Vec<Range> {
+        let mut out: Vec<Range> = Vec::new();
+        let mut left = most;
+        // 至多遍历全表一圈（起始条目可能跨尾-头访问两次）加上原地剔除的失效僵尸条目。
+        let max_steps = self.shown.len().saturating_add(1);
+        for _ in 0..max_steps {
+            if left == 0 {
+                break;
+            }
+            let (copy, offset) = self.next;
+            let Some((id, from, to, live_copy)) = self
+                .shown
+                .range(copy..)
+                .next()
+                .or_else(|| self.shown.iter().next())
+                .map(|(&id, s)| (id, s.from, s.to, s.copy.upgrade()))
+            else {
+                break;
+            };
+            let Some(live_copy) = live_copy else {
+                self.shown.remove(&id);
+                self.found.remove(&id);
+                self.next = (id.wrapping_add(1), 0);
+                continue;
+            };
+            let offset = if id == copy { offset } else { 0 };
+            let len = to.saturating_sub(from);
+            let n = len.saturating_sub(offset).min(left);
+            if n > 0 && !self.found.contains(&id) {
+                if out.iter().any(|r| Arc::ptr_eq(&r.0, &live_copy)) {
+                    break;
+                }
+                out.push((live_copy, (from + offset) as usize, n as usize));
+                left -= n;
+                if offset + n < len {
+                    self.next = (id, offset + n);
+                    break;
+                }
+            }
+            self.next = (id.wrapping_add(1), 0);
+        }
+        out
+    }
 }
 
 /// The pass over the heap's buffer views (`crate::draw`): the unordered ones
@@ -242,6 +332,8 @@ pub(crate) fn shown(views: Vec<(Arc<Shadow>, u64, u64)>, all: bool) {
     let state = state.get_or_insert_with(State::default);
     if all {
         state.shown.clear();
+    } else {
+        state.prune_dead();
     }
     for (copy, from, to) in views.into_iter().filter(|v| v.0.carded() && v.1 < v.2) {
         let e = state.shown.entry(copy.id()).or_insert_with(|| Shown {
@@ -277,21 +369,15 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
         return Ranges::default();
     };
     let frame = crate::frame::current();
-    let written: Vec<(u64, u64, u64)> =
-        state.found.iter().filter_map(|id| state.shown.get(id).map(|s| (*id, s.from, s.to - s.from))).collect();
+    let written = state.collect_written_live();
     let mut looked = Vec::new();
     if state.frame != frame {
         state.frame = frame;
-        looked = state.turn(slice());
+        looked = state.turn_live(slice());
     }
-    let of = |ranges: Vec<(u64, u64, u64)>, count: usize| -> Vec<Range> {
-        COUNTS[count].fetch_add(ranges.iter().map(|r| r.2).sum(), Relaxed);
-        ranges
-            .into_iter()
-            .filter_map(|(id, at, len)| Some((state.shown.get(&id)?.copy.upgrade()?, at as usize, len as usize)))
-            .collect()
-    };
-    Ranges { written: of(written, 0), looked: of(looked, 1) }
+    COUNTS[0].fetch_add(written.iter().map(|r| r.2 as u64).sum::<u64>(), Relaxed);
+    COUNTS[1].fetch_add(looked.iter().map(|r| r.2 as u64).sum::<u64>(), Relaxed);
+    Ranges { written, looked }
 }
 
 /// The compare found a piece changed (it begins at offset `at` of `copy`)
@@ -384,5 +470,64 @@ mod tests {
         let mut all = state(&[64]);
         all.found.insert(2);
         assert!(all.turn(10).is_empty());
+    }
+
+    #[test]
+    fn dead_weak_entries_are_pruned_without_spending_quota_or_counts() {
+        const MIB: u64 = 1 << 20;
+        let mut backing_a = [0u8; 64];
+        let mut backing_b = [0u8; 64];
+        let live_a = Shadow::unbacked(0x1_0000_0000, backing_a.as_mut_ptr(), 4 * MIB, true);
+        let live_b = Shadow::unbacked(0x2_0000_0000, backing_b.as_mut_ptr(), 2 * MIB, true);
+
+        // 1. `turn_live` 排在存活条目之前的 100 MiB 僵尸条目必须原地剔除，且 0 扣减 4 MiB 扫描配额。
+        let mut s = State::default();
+        s.shown.insert(1, Shown { copy: Weak::new(), from: 0x1000, to: 0x1000 + 60 * MIB });
+        s.shown.insert(2, Shown { copy: Weak::new(), from: 0x2000, to: 0x2000 + 40 * MIB });
+        s.shown.insert(
+            3,
+            Shown {
+                copy: Arc::downgrade(&live_a),
+                from: 0x1_0000_0000,
+                to: 0x1_0000_0000 + 4 * MIB,
+            },
+        );
+        let looked = s.turn_live(4 * MIB);
+        assert_eq!(looked.len(), 1);
+        assert!(Arc::ptr_eq(&looked[0].0, &live_a));
+        assert_eq!(looked[0].1, 0x1_0000_0000);
+        assert_eq!(looked[0].2 as u64, 4 * MIB);
+        assert!(!s.shown.contains_key(&1));
+        assert!(!s.shown.contains_key(&2));
+        assert!(s.shown.contains_key(&3));
+
+        // 2. `collect_written_live` 仅返回并统计已 `upgrade()` 成功的存活字节，同时清理 `found` 僵尸。
+        s.shown.insert(4, Shown { copy: Weak::new(), from: 0x4000, to: 0x4000 + 64 * MIB });
+        s.shown.insert(
+            5,
+            Shown {
+                copy: Arc::downgrade(&live_b),
+                from: 0x2_0000_0000,
+                to: 0x2_0000_0000 + 2 * MIB,
+            },
+        );
+        s.found.insert(4);
+        s.found.insert(5);
+        let written = s.collect_written_live();
+        assert_eq!(written.len(), 1);
+        assert!(Arc::ptr_eq(&written[0].0, &live_b));
+        assert_eq!(written.iter().map(|r| r.2 as u64).sum::<u64>(), 2 * MIB);
+        assert!(!s.shown.contains_key(&4));
+        assert!(!s.found.contains(&4));
+        assert!(s.found.contains(&5));
+
+        // 3. `prune_dead`（`shown(..., all=false)` 路径）惰性清除僵尸并保留存活项。
+        s.shown.insert(6, Shown { copy: Weak::new(), from: 0x6000, to: 0x6000 + 16 * MIB });
+        s.found.insert(6);
+        assert_eq!(s.prune_dead(), 1);
+        assert!(!s.shown.contains_key(&6));
+        assert!(!s.found.contains(&6));
+        assert!(s.shown.contains_key(&3));
+        assert!(s.shown.contains_key(&5));
     }
 }

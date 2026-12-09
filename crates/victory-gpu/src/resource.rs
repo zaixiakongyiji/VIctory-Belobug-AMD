@@ -1297,6 +1297,10 @@ struct Hosted {
     pool_block: std::sync::atomic::AtomicU32,
     /// 是否正登记于 `REDUCED_QUEUE` 待显存恢复后自动升清（析构快速跳过锁检查）。
     in_reduced_queue: std::sync::atomic::AtomicBool,
+    /// 若巡检发现该纹理仅因外部仍持有 Arc/COM 引用（如 `HostHeap::kept`）而不可驱逐，
+    /// 记录短跳过冷却截止时间（`now_ms + PINNED_SWEEP_COOLDOWN_MS`），冷却期内阶段一零锁跳过；
+    /// `emergency` 紧急压力或宿主副本创建/释放时立即绕过或清零。
+    pin_skip_until_ms: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1536,6 +1540,7 @@ pub(crate) fn want_level(this: This, first: u32) {
         if let Some(old) = made.take() {
             r.host.used.store(0, Relaxed);
             r.host.pool_block.store(u32::MAX, Relaxed);
+            r.host.pin_skip_until_ms.store(0, Relaxed);
             r.host.has_host.store(false, std::sync::atomic::Ordering::Release);
             bump_tex_desc_epoch(this as usize);
             REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
@@ -2049,6 +2054,7 @@ fn hosted_outcome(this: This, make: bool) -> HostedOutcome {
             let block_u32 = host.pool_block.unwrap_or(u32::MAX);
             *made = Some((std::sync::Arc::new(host), twin));
             r.host.pool_block.store(block_u32, Relaxed);
+            r.host.pin_skip_until_ms.store(0, Relaxed);
             r.host.has_host.store(true, std::sync::atomic::Ordering::Release);
             bump_tex_desc_epoch(this as usize);
             created = true;
@@ -3199,6 +3205,20 @@ fn can_evict_host_copy(
         && com_refs == 1
 }
 
+/// 外部钉住纹理（仅因 `Arc::strong_count > 1 || com_refs > 1` 不可驱逐）的短跳过冷却窗口（ms）。
+/// 避免每拍重复对外部仍钉住的纹理执行 `try_lock(made)` 与 COM `AddRef`/`Release` 探测，
+/// 同时保证外部解钉后短窗口内即可重新纳入驱逐。
+#[cfg(windows)]
+const PINNED_SWEEP_COOLDOWN_MS: u64 = 8_000;
+
+/// 判断纹理是否已过外部钉住跳过冷却期（返回 `true` 表示本拍允许参与巡检）。
+/// 紧急压力（`emergency == true`）下始终绕过冷却。
+#[cfg(windows)]
+#[inline]
+fn pinned_sweep_cooled_down(now_ms: u64, skip_until_ms: u64, emergency: bool) -> bool {
+    emergency || skip_until_ms == 0 || now_ms >= skip_until_ms
+}
+
 /// 计算大小双池驱逐阶段一的排序键 `(尾块优先级, 反转空闲指标, 最久未用时间戳)`：
 /// - `StarvedPool::None`：与既有聚块规则一致（`LARGE >= 32 MiB` 尾块 > `LARGE >= 16 MiB` / `SMALL >= 8 MiB` > 高密/非池化 LRU）；
 /// - `StarvedPool::Large`：高压大池枯竭时除大池尾块外，亦将高密/满载 `LARGE` 块（Tier 2）排在高密 `SMALL` 与非池化（Tier 3）之前，
@@ -3435,6 +3455,9 @@ pub(crate) fn let_go_idle() {
             if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
                 continue;
             }
+            if !pinned_sweep_cooled_down(now, r.host.pin_skip_until_ms.load(Relaxed), emergency) {
+                continue;
+            }
             let long_idle = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
             let stale = !long_idle
                 && idle_ms > STALE_MS
@@ -3517,19 +3540,30 @@ pub(crate) fn let_go_idle() {
             if made.is_none() {
                 // 清理惰性残留：清空过期 `used` 时间戳并登记从 `LIVE_TEXTURES` 顺手移除。
                 r.host.used.store(0, Relaxed);
+                r.host.pin_skip_until_ms.store(0, Relaxed);
                 r.host.has_host.store(false, std::sync::atomic::Ordering::Release);
                 to_remove.push(at);
                 None
             } else {
-                let idle = made.as_ref().is_some_and(|(host, _)| {
-                    can_evict_host_copy(
-                        &r.desc,
-                        host.filled,
-                        crate::texture::host_wrote(at),
-                        crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES),
-                        std::sync::Arc::strong_count(host),
-                        crate::host::references(&host.texture),
-                    )
+                let (idle, pinned) = made.as_ref().map_or((false, false), |(host, _)| {
+                    let long_enough = crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES);
+                    let host_wrote = crate::texture::host_wrote(at);
+                    let arc_strong = std::sync::Arc::strong_count(host);
+                    let com_refs = if arc_strong == 1 {
+                        crate::host::references(&host.texture)
+                    } else {
+                        // `arc_strong > 1` 已确定存在外部引用，免去一次多余的 COM AddRef/Release。
+                        2
+                    };
+                    let can_evict =
+                        can_evict_host_copy(&r.desc, host.filled, host_wrote, long_enough, arc_strong, com_refs);
+                    let is_pinned = !can_evict
+                        && fills(&r.desc)
+                        && host.filled
+                        && !host_wrote
+                        && long_enough
+                        && (arc_strong > 1 || com_refs > 1);
+                    (can_evict, is_pinned)
                 });
                 if idle {
                     // Under the lock: the next use must not find the staging
@@ -3538,11 +3572,19 @@ pub(crate) fn let_go_idle() {
                     r.host.wanted.store(u32::MAX, Relaxed);
                     r.host.used.store(0, Relaxed);
                     r.host.pool_block.store(u32::MAX, Relaxed);
+                    r.host.pin_skip_until_ms.store(0, Relaxed);
                     r.host.has_host.store(false, std::sync::atomic::Ordering::Release);
                     bump_tex_desc_epoch(at);
                     to_remove.push(at);
                     made.take()
                 } else {
+                    if pinned && !emergency {
+                        r.host
+                            .pin_skip_until_ms
+                            .store(now.saturating_add(PINNED_SWEEP_COOLDOWN_MS), Relaxed);
+                    } else {
+                        r.host.pin_skip_until_ms.store(0, Relaxed);
+                    }
                     None
                 }
             }
@@ -4307,6 +4349,7 @@ fn hand_out_resource(
             host_written: std::sync::atomic::AtomicBool::new(false),
             pool_block: std::sync::atomic::AtomicU32::new(u32::MAX),
             in_reduced_queue: std::sync::atomic::AtomicBool::new(false),
+            pin_skip_until_ms: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -7853,5 +7896,22 @@ float4 lit() : SV_Target { return 1.0; }
                 eviction_sort_key_for_pool(blk, &snap, 42)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_sweep_cooldown_skips_until_expiry_and_bypasses_on_emergency() {
+        let now = 100_000u64;
+        // 未打标记（0）直接允许巡检。
+        assert!(pinned_sweep_cooled_down(now, 0, false));
+        // 标记冷却期内常规巡检跳过，紧急压力立即绕过。
+        let skip_until = now.saturating_add(PINNED_SWEEP_COOLDOWN_MS);
+        assert!(!pinned_sweep_cooled_down(now, skip_until, false));
+        assert!(!pinned_sweep_cooled_down(skip_until - 1, skip_until, false));
+        assert!(pinned_sweep_cooled_down(now, skip_until, true));
+        assert!(pinned_sweep_cooled_down(skip_until - 1, skip_until, true));
+        // 冷却期届满后立即重新放行，保证外部解钉后可及时回收。
+        assert!(pinned_sweep_cooled_down(skip_until, skip_until, false));
+        assert!(pinned_sweep_cooled_down(skip_until + 1, skip_until, false));
     }
 }

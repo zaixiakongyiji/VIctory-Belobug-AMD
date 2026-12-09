@@ -209,6 +209,10 @@ pub(crate) struct Shadow {
     /// 该副本是否已从活跃映射表（`BUFFERS`/`LOOSE`/`EXACT`）移除失效，
     /// 供跨帧描述符缓存（`ListViews`）与 TLS `FOUND` 零锁精准判活。
     invalidated: std::sync::atomic::AtomicBool,
+    /// 若 `let_go_idle` 巡检发现该 `LOOSE` 窗口仅因外部仍持有 Arc/COM 引用（如 `HostHeap::kept`）
+    /// 而不可驱逐，记录短跳过冷却截止时间（`now_ms + SHADOW_PIN_COOLDOWN_MS`）；
+    /// 内存吃紧 / 显存高压 / 紧急压力（`urgent`）下始终绕过冷却，解钉后自动恢复驱逐并归还 `shared_pool`。
+    pin_skip_until_ms: AtomicU64,
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM.
@@ -4223,6 +4227,16 @@ fn card_window_idle_ms() -> u64 {
     })
 }
 
+/// 外部钉住 `LOOSE` 窗口（`Arc::strong_count > 1 || com_refs > 1`）的短跳过冷却窗口（ms）。
+const SHADOW_PIN_COOLDOWN_MS: u64 = 8_000;
+
+/// 判断 `LOOSE` 窗口是否已过外部钉住跳过冷却期（返回 `true` 表示本拍允许参与巡检）。
+/// 16 GB RAM 吃紧、显存高压或系统紧急压力（`urgent == true`）下始终绕过冷却，绝不延迟保命回收。
+#[inline]
+fn shadow_pin_cooled_down(now_ms: u64, skip_until_ms: u64, urgent: bool) -> bool {
+    urgent || skip_until_ms == 0 || now_ms >= skip_until_ms
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -4300,9 +4314,13 @@ pub(crate) fn let_go_idle() {
         card_window_idle_ms()
     };
     let max_vram_evict: usize = if vram_critical { 32 } else { 8 };
+    let now_ms = crate::host::now_ms();
+    // 16 GB RAM 吃紧（`tight` / `RamBand != Calm` / shared >= 70%）、显存高压或全局紧急压力下，
+    // 彻底绕过外部钉住冷却，确保第一时间回收任何已解钉窗口并归还 `shared_pool`。
+    let urgent = tight || vram_emergency || crate::host::emergency_pressure();
     let gone: Vec<Arc<Shadow>> = {
-        // 两阶段逐片巡检：阶段一仅持分片读锁，先判 `long_ago(used)` 再查 COM 引用计数，
-        // 彻底避免稳态无驱逐时持全局写锁阻塞录制线程或对活跃窗口反复调 `AddRef`/`Release`。
+        // 两阶段逐片巡检：阶段一仅持分片读锁，先过外部钉住短冷却与 `long_ago(used)` 再查 COM 引用计数，
+        // 彻底避免稳态无驱逐时持全局写锁阻塞录制线程或对外部钉住窗口反复调 `AddRef`/`Release`。
         let mut eligible_shared: Vec<(u64, usize, (u64, u64), usize, u64)> = Vec::new();
         let mut eligible_vram: Vec<(u64, usize, (u64, u64))> = Vec::new();
         for (shard_idx, shard) in LOOSE_SHARDS.iter().enumerate() {
@@ -4311,21 +4329,29 @@ pub(crate) fn let_go_idle() {
                 continue;
             }
             for (&key, s) in map.iter() {
-                if Arc::strong_count(s) != 1 {
+                if !shadow_pin_cooled_down(now_ms, s.pin_skip_until_ms.load(Ordering::Relaxed), urgent) {
                     continue;
                 }
                 let used = s.used.load(Ordering::Relaxed);
                 let vram_only = s.card_direct() || s.mapped;
+                let idle_ready = if vram_only {
+                    !keep_card_windows && crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES)
+                } else {
+                    crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                };
+                if !idle_ready {
+                    continue;
+                }
+                if Arc::strong_count(s) != 1 || crate::host::references(&s.buffer) != 1 {
+                    if !urgent {
+                        s.pin_skip_until_ms
+                            .store(now_ms.saturating_add(SHADOW_PIN_COOLDOWN_MS), Ordering::Relaxed);
+                    }
+                    continue;
+                }
                 if vram_only {
-                    if keep_card_windows || !crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES) {
-                        continue;
-                    }
-                    if crate::host::references(&s.buffer) == 1 {
-                        eligible_vram.push((used, shard_idx, key));
-                    }
-                } else if crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-                {
+                    eligible_vram.push((used, shard_idx, key));
+                } else {
                     eligible_shared.push((used, shard_idx, key, Arc::as_ptr(s) as usize, s.len));
                 }
             }
@@ -4375,14 +4401,21 @@ pub(crate) fn let_go_idle() {
             // 从而放弃驱逐；若在递增后完成 `fence(SeqCst)` 复核，则必见新代数并拒绝旧副本。
             LOOSE_EPOCH[shard_idx].0.fetch_add(1, Ordering::SeqCst);
             for &(_, key, vram_only) in &by_shard[i..end_i] {
-                let still_idle = map.get(&key).is_some_and(|s| {
+                let mut still_idle = false;
+                if let Some(s) = map.get(&key) {
                     let used = s.used.load(Ordering::Relaxed);
                     let limit = if vram_only { vram_idle_ms } else { idle_ms };
-                    Arc::strong_count(s) == 1
-                        && crate::host::long_ago(used, limit, IDLE_FRAMES)
-                        && crate::host::references(&s.buffer) == 1
-                });
+                    if crate::host::long_ago(used, limit, IDLE_FRAMES) {
+                        if Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1 {
+                            still_idle = true;
+                        } else if !urgent {
+                            s.pin_skip_until_ms
+                                .store(now_ms.saturating_add(SHADOW_PIN_COOLDOWN_MS), Ordering::Relaxed);
+                        }
+                    }
+                }
                 if still_idle && let Some(s) = map.remove(&key) {
+                    s.pin_skip_until_ms.store(0, Ordering::Relaxed);
                     s.invalidate();
                     removed.push(s);
                 }
@@ -4653,6 +4686,7 @@ impl Shadow {
             self_weak: std::sync::OnceLock::new(),
             shared_alloc_size: 0,
             invalidated: std::sync::atomic::AtomicBool::new(false),
+            pin_skip_until_ms: AtomicU64::new(0),
         }
     }
 
@@ -9996,6 +10030,43 @@ mod sharded_buffer_tests {
 
         // SAFETY: 释放测试分配。
         unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn shadow_pin_cooldown_skips_until_expiry_and_bypasses_when_urgent() {
+        let mut backing = [0u8; 64];
+        let shadow = super::Shadow::unbacked(0x1000, backing.as_mut_ptr(), 64, false);
+        assert_eq!(shadow.pin_skip_until_ms.load(Ordering::Relaxed), 0);
+
+        let now = 50_000u64;
+        // 未标记（0）直接允许巡检。
+        assert!(super::shadow_pin_cooled_down(now, 0, false));
+        // 外部钉住冷却期内：常态跳过，内存/显存吃紧（urgent）立即绕过。
+        let skip_until = now.saturating_add(super::SHADOW_PIN_COOLDOWN_MS);
+        shadow.pin_skip_until_ms.store(skip_until, Ordering::Relaxed);
+        assert!(!super::shadow_pin_cooled_down(now, shadow.pin_skip_until_ms.load(Ordering::Relaxed), false));
+        assert!(!super::shadow_pin_cooled_down(
+            skip_until - 1,
+            shadow.pin_skip_until_ms.load(Ordering::Relaxed),
+            false
+        ));
+        assert!(super::shadow_pin_cooled_down(now, shadow.pin_skip_until_ms.load(Ordering::Relaxed), true));
+        assert!(super::shadow_pin_cooled_down(
+            skip_until - 1,
+            shadow.pin_skip_until_ms.load(Ordering::Relaxed),
+            true
+        ));
+        // 冷却期届满后恢复常规巡检，确保外部解钉后能被淘汰并归还 `shared_pool`。
+        assert!(super::shadow_pin_cooled_down(
+            skip_until,
+            shadow.pin_skip_until_ms.load(Ordering::Relaxed),
+            false
+        ));
+        assert!(super::shadow_pin_cooled_down(
+            skip_until + 1,
+            shadow.pin_skip_until_ms.load(Ordering::Relaxed),
+            false
+        ));
     }
 }
 

@@ -37,8 +37,6 @@ struct TableGroup {
     slot: u8,
     has_cbv: bool,
     has_uav: bool,
-    /// `by_descriptor` 与 `entries` 一一对应，且全部非 CBV 条目按 8-dword 槽位严格升序排列（便于 `FreshTable` miss 阶段直接复用 `k in 0..n` 顺序收集静态解析缓存）。
-    entries_in_slot_order: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
@@ -61,7 +59,6 @@ impl TablePlan {
                 slot,
                 has_cbv: false,
                 has_uav: false,
-                entries_in_slot_order: false,
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
@@ -86,23 +83,6 @@ impl TablePlan {
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
-            let mut prev_slot: Option<u32> = None;
-            let mut non_cbv_ordered = group.by_descriptor.len() == group.entries.len();
-            if non_cbv_ordered {
-                for u in group.entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                    if !u.table_offset_dwords.is_multiple_of(8) {
-                        non_cbv_ordered = false;
-                        break;
-                    }
-                    let slot = u.table_offset_dwords / 8;
-                    if prev_slot.is_some_and(|p| slot <= p) {
-                        non_cbv_ordered = false;
-                        break;
-                    }
-                    prev_slot = Some(slot);
-                }
-            }
-            group.entries_in_slot_order = non_cbv_ordered;
         }
         Self { groups, direct }
     }
@@ -6276,6 +6256,7 @@ impl State {
                     if static_cache_valid && let Some(cached) = cached_static {
                         known.put_static_plan(plan_slot, cached);
                     } else if built_static_ok
+                        && !built_static.is_empty()
                         && built_static.len() == entries.iter().filter(|u| u.kind != ResourceType::Cbv).count()
                     {
                         known.put_static_plan(plan_slot, built_static);
@@ -6293,19 +6274,7 @@ impl State {
                     made.push((slot, u32::MAX));
                     continue;
                 };
-                self.fresh_tables.insert(
-                    key,
-                    FreshTable {
-                        first,
-                        last_table: table,
-                        texture_slots: Vec::new(),
-                        srv_epoch: 0,
-                        srv_ready: Vec::new(),
-                        uav_plan: (0, 0),
-                        uavs: None,
-                        static_plans: Vec::new(),
-                    },
-                );
+                self.fresh_tables.insert(key, FreshTable::new_on_miss(first, table));
                 first
             };
             // The title's own slots of this table: what the draw reads of
@@ -6334,8 +6303,6 @@ impl State {
             let mut static_depth_hit = false;
             let mut collected_uavs: Vec<UavAction> = Vec::new();
             let mut uavs_ok = true;
-            let mut collected_static: Vec<CachedStaticEntry> = Vec::new();
-            let mut static_ok = group.entries_in_slot_order;
             let mut collected_tex_slots: Vec<u32> = Vec::new();
             let run_fallback = |this: &mut Self,
                                     k: u32,
@@ -6346,8 +6313,6 @@ impl State {
                                     static_depth_hit: &mut bool,
                                     collected_uavs: &mut Vec<UavAction>,
                                     uavs_ok: &mut bool,
-                                    collected_static: &mut Vec<CachedStaticEntry>,
-                                    static_ok: &mut bool,
                                     collected_tex_slots: &mut Vec<u32>| {
                 match crate::descriptor::view_from_words(words) {
                     Some(View::Constant(address, size)) => {
@@ -6421,7 +6386,7 @@ impl State {
                         if let Some(kind) = kind {
                             let prev = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, false));
-                            let (act, cached_entry) = readable_and_cache(list, kind, words, &view);
+                            let (act, _) = readable_and_cache(list, kind, [0; 3], &view);
                             let hit = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
                             if hit && used_kind.is_some() {
@@ -6434,15 +6399,6 @@ impl State {
                                     *uavs_ok = false;
                                 }
                             }
-                            if *static_ok && used_kind.is_some_and(|uk| uk != ResourceType::Cbv) {
-                                if let Some(ce) = cached_entry {
-                                    collected_static.push(ce);
-                                } else {
-                                    *static_ok = false;
-                                }
-                            }
-                        } else if used_kind.is_some_and(|uk| uk != ResourceType::Cbv) {
-                            *static_ok = false;
                         }
                         let is_tex = crate::descriptor::host::is_texture_view(&view);
                         if is_tex {
@@ -6467,9 +6423,6 @@ impl State {
                             if uk == ResourceType::Uav {
                                 *uavs_ok = false;
                             }
-                            if uk != ResourceType::Cbv {
-                                *static_ok = false;
-                            }
                         }
                     }
                 }
@@ -6480,7 +6433,9 @@ impl State {
             crate::descriptor::host::with_list_views(list_views, |views| {
                 if let Some(v) = views {
                     let can_fast_epoch = !group.has_uav && selected.is_empty();
-                    let pass1_epoch = if can_fast_epoch { list.write_epoch() } else { 0 };
+                    // `!can_fast_epoch` 时传入哨兵 `u64::MAX`（永不等于真实 `write_epoch`），
+                    // 确保 `make_listed_slot` 对 SRV 与 `cbv_direct == 2` 均返回 `resolved` 供 Pass 2 使用。
+                    let pass1_epoch = if can_fast_epoch { list.write_epoch() } else { u64::MAX };
                     let wgen = GPU_WRITE_GEN.get() as usize;
                     LISTED_POST.with_borrow_mut(|post| {
                         post.clear();
@@ -6497,8 +6452,9 @@ impl State {
                                 }
                                 let used_kind = group.entry(k).map(|u| u.kind);
                                 let is_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
-                                let need_static = static_ok && used_kind.is_some_and(|uk| uk != ResourceType::Cbv);
                                 if words[0] == crate::descriptor::VIEW_TAG {
+                                    // `FreshTable::static_plans` 改为首次跨 `write_epoch`/多 PSO 命中时惰性构建：
+                                    // miss 阶段不预构造静态缓存，放开 Pass-1 零克隆快路径并省去单次表无谓 `Vec` 分配。
                                     match host.make_listed_slot(
                                         v,
                                         words,
@@ -6509,13 +6465,11 @@ impl State {
                                         wgen,
                                         used_kind,
                                         is_selected,
-                                        need_static,
                                         &mut copy_batch,
                                     ) {
                                         crate::descriptor::host::ListedOutcome::Hit {
                                             listed,
                                             resolved,
-                                            static_meta,
                                         } => {
                                             if listed.cbv_direct == 1 {
                                                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
@@ -6528,7 +6482,6 @@ impl State {
                                             }
                                             if listed.cbv_direct == 0
                                                 && can_fast_epoch
-                                                && !need_static
                                                 && listed.kind != Some(victory_shader::native::ResourceType::Cbv)
                                             {
                                                 let eff_kind = used_kind
@@ -6544,7 +6497,14 @@ impl State {
                                                             && (eff_kind.is_none()
                                                                 || host.is_quick_made(tf + k, words))
                                                     });
-                                                if tabled_ok && (eff_kind.is_none() || srv_ready_hit) {
+                                                if pass1_can_skip_post(
+                                                    listed.cbv_direct,
+                                                    can_fast_epoch,
+                                                    listed.kind,
+                                                    eff_kind,
+                                                    srv_ready_hit,
+                                                    tabled_ok,
+                                                ) {
                                                     if srv_ready_hit && listed.ready.3 {
                                                         TESTED_DEPTH.set((depth_before.0, true));
                                                         if used_kind.is_some() {
@@ -6559,7 +6519,6 @@ impl State {
                                                 words,
                                                 listed,
                                                 resolved,
-                                                static_meta,
                                                 used_kind,
                                                 is_selected,
                                             });
@@ -6605,7 +6564,6 @@ impl State {
                                     words,
                                     mut listed,
                                     resolved,
-                                    static_meta,
                                     used_kind,
                                     is_selected,
                                 } => {
@@ -6691,18 +6649,6 @@ impl State {
                                             uavs_ok = false;
                                         }
                                     }
-                                    if static_ok
-                                        && let Some(uk) = used_kind
-                                        && uk != ResourceType::Cbv
-                                    {
-                                        if let (Some(tgt), Some((ep, mip_def))) = (resolved, static_meta)
-                                            && let Some(ce) = cached_entry_from_listed(uk, words, tgt, ep, mip_def)
-                                        {
-                                            collected_static.push(ce);
-                                        } else {
-                                            static_ok = false;
-                                        }
-                                    }
                                     if let Some(title) = title_first
                                         && listed.texture
                                     {
@@ -6751,8 +6697,6 @@ impl State {
                                         &mut static_depth_hit,
                                         &mut collected_uavs,
                                         &mut uavs_ok,
-                                        &mut collected_static,
-                                        &mut static_ok,
                                         &mut collected_tex_slots,
                                     );
                                 }
@@ -6783,8 +6727,6 @@ impl State {
                             &mut static_depth_hit,
                             &mut collected_uavs,
                             &mut uavs_ok,
-                            &mut collected_static,
-                            &mut static_ok,
                             &mut collected_tex_slots,
                         );
                     }
@@ -6796,7 +6738,8 @@ impl State {
             }
             let table_depth = TESTED_DEPTH.get().1;
             TESTED_DEPTH.set((depth_before.0, depth_before.1 || table_depth));
-            // 首次 miss 结束时即填充 `FreshTable` 的 `srv_epoch`/`srv_ready`/`uavs`/`static_plans`，使第二次绑定立即命中快速路径。
+            // 首次 miss 结束时填充 `FreshTable` 的 `srv_epoch`/`srv_ready`/`uavs`（`static_plans` 保持空，
+            // 延迟到真正发生首次跨 `write_epoch` 或多 PSO 命中时再按需构建）。
             if ready_once() && let Some(known) = self.fresh_tables.get_mut(&key) {
                 known.srv_epoch = list.write_epoch();
                 known.srv_ready.clear();
@@ -6805,11 +6748,6 @@ impl State {
                 if uavs_ok {
                     known.uav_plan = plan_slot;
                     known.uavs = Some(collected_uavs);
-                }
-                if static_ok
-                    && collected_static.len() == entries.iter().filter(|u| u.kind != ResourceType::Cbv).count()
-                {
-                    known.put_static_plan(plan_slot, collected_static);
                 }
             }
             made.push((slot, first * 32));
@@ -7705,61 +7643,113 @@ fn cached_entry_from_listed(
     Some(CachedStaticEntry { kind, words, target: cached })
 }
 
-/// 校验缓存的静态解析条目是否仍与当前记录/缓冲分片代/纹理分片代一致（无锁原子检查）。
-fn cached_static_target_valid(entry: &CachedStaticEntry) -> bool {
+/// `validate_cached_static_target` 返回的已校验存活目标：缓冲分支直接携带单次 `Weak::upgrade()` 得到的
+/// `Arc<Shadow>`，供 `replay_cached_static_entry` 原地复用，彻底消除校验与重放两次重复 `upgrade + drop`。
+enum ValidCachedTarget {
+    Buffer {
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+    },
+    Texture {
+        resource: usize,
+        first_mip: u32,
+        unordered: bool,
+    },
+}
+
+/// 校验缓存的静态解析条目是否仍与当前记录/缓冲分片代/纹理分片代及 `!sh.is_invalidated()` 一致（无锁单次升级）。
+#[inline]
+fn validate_cached_static_target(entry: &CachedStaticEntry) -> Option<ValidCachedTarget> {
     if entry.words[0] != crate::descriptor::VIEW_TAG
         || !crate::descriptor::is_view_live(entry.words[1], entry.words[2])
     {
-        return false;
-    }
-    match &entry.target {
-        CachedStaticTarget::Buffer { shadow, lookup_addr, epochs, .. } => {
-            crate::shadow::buffer_epochs(*lookup_addr) == *epochs
-                && shadow.upgrade().is_some_and(|sh| !sh.is_invalidated())
-        }
-        CachedStaticTarget::Texture { resource, epoch, .. } => {
-            crate::resource::tex_desc_epoch(*resource) == *epoch
-        }
-    }
-}
-
-/// 重放 `FreshTable` 缓存的静态 SRV/UAV 条目；任一校验失效（视图释放/分片代变更/Shadow 已失效）返回 `None` 走回退重解析。
-fn replay_cached_static_entry(list: &HostList, entry: &CachedStaticEntry) -> Option<Option<UavAction>> {
-    if !cached_static_target_valid(entry) {
         return None;
     }
     match &entry.target {
-        CachedStaticTarget::Buffer { shadow, address, len, .. } => {
+        CachedStaticTarget::Buffer { shadow, address, len, lookup_addr, epochs } => {
+            if crate::shadow::buffer_epochs(*lookup_addr) != *epochs {
+                return None;
+            }
             let sh = shadow.upgrade()?;
             if sh.is_invalidated() {
                 return None;
             }
+            Some(ValidCachedTarget::Buffer {
+                shadow: sh,
+                address: *address,
+                len: *len,
+            })
+        }
+        CachedStaticTarget::Texture { resource, first_mip, unordered, epoch } => {
+            if crate::resource::tex_desc_epoch(*resource) != *epoch {
+                return None;
+            }
+            Some(ValidCachedTarget::Texture {
+                resource: *resource,
+                first_mip: *first_mip,
+                unordered: *unordered,
+            })
+        }
+    }
+}
+
+/// 校验缓存的静态解析条目是否仍有效（单测辅助，复用 `validate_cached_static_target` 单次升级口径）。
+#[cfg(test)]
+fn cached_static_target_valid(entry: &CachedStaticEntry) -> bool {
+    validate_cached_static_target(entry).is_some()
+}
+
+/// 重放 `FreshTable` 缓存的静态 SRV/UAV 条目；任一校验失效（视图释放/分片代变更/Shadow 已失效）返回 `None` 走回退重解析。
+/// 缓冲路径仅执行单次 `Weak::upgrade()` 并直接复用得到的 `Arc<Shadow>` 完成 `refresh`/UAV 重放。
+fn replay_cached_static_entry(list: &HostList, entry: &CachedStaticEntry) -> Option<Option<UavAction>> {
+    match validate_cached_static_target(entry)? {
+        ValidCachedTarget::Buffer { shadow: sh, address, len } => {
             let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
-            sh.refresh(list, *address, *len);
+            sh.refresh(list, address, len);
             if entry.kind == ResourceType::Uav {
-                replay_buffer_uav(list, &sh, *address, *len);
+                replay_buffer_uav(list, &sh, address, len);
                 Some(Some(UavAction::Buffer {
-                    shadow: shadow.clone(),
-                    address: *address,
-                    len: *len,
+                    shadow: std::sync::Arc::downgrade(&sh),
+                    address,
+                    len,
                 }))
             } else {
                 Some(None)
             }
         }
-        CachedStaticTarget::Texture { resource, first_mip, unordered, .. } => {
+        ValidCachedTarget::Texture { resource, first_mip, unordered } => {
             let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
-            if !*unordered && entry.kind == ResourceType::Srv {
-                readable_texture_srv(list, *resource, *first_mip);
+            if !unordered && entry.kind == ResourceType::Srv {
+                readable_texture_srv(list, resource, first_mip);
                 Some(None)
-            } else if *unordered && entry.kind == ResourceType::Uav {
-                replay_texture_uav(list, *resource);
-                Some(Some(UavAction::Texture(*resource)))
+            } else if unordered && entry.kind == ResourceType::Uav {
+                replay_texture_uav(list, resource);
+                Some(Some(UavAction::Texture(resource)))
             } else {
                 None
             }
         }
     }
+}
+
+/// 判定 `FreshTable` miss 的 Pass 1 是否可直接快跳 Pass 2（零 `ResolvedTarget::clone`、零 `SlotPost` 入队）：
+/// 由于 `FreshTable::static_plans` 改为首次跨 `write_epoch`/多 PSO 命中时惰性构建，
+/// 无 UAV 且无动态索引的表内全部已就绪静态 SRV（及未使用槽）在 `tabled_ok` 成立时均可直接快跳。
+#[inline]
+fn pass1_can_skip_post(
+    cbv_direct: u8,
+    can_fast_epoch: bool,
+    listed_kind: Option<ResourceType>,
+    eff_kind: Option<ResourceType>,
+    srv_ready_hit: bool,
+    tabled_ok: bool,
+) -> bool {
+    cbv_direct == 0
+        && can_fast_epoch
+        && listed_kind != Some(ResourceType::Cbv)
+        && tabled_ok
+        && (eff_kind.is_none() || srv_ready_hit)
 }
 
 /// 判定 `FreshTable` 内容去重命中新标题表址时是否仍需对某纹理槽调用 `host.mirror_after`：
@@ -7776,7 +7766,6 @@ enum SlotPost {
         words: [u32; 3],
         listed: crate::descriptor::host::Listed,
         resolved: Option<crate::descriptor::host::ResolvedTarget>,
-        static_meta: Option<(crate::descriptor::host::ListViewEpoch, bool)>,
         used_kind: Option<ResourceType>,
         is_selected: bool,
     },
@@ -7826,6 +7815,20 @@ struct FreshTable {
 
 impl FreshTable {
     const MAX_STATIC_PLANS: usize = 4;
+
+    /// `FreshTable` miss 构造器：不急切分配 `static_plans`（零堆分配），仅在首次跨 `write_epoch` 或多 PSO 命中时惰性填充。
+    fn new_on_miss(first: u32, last_table: u64) -> Self {
+        Self {
+            first,
+            last_table,
+            texture_slots: Vec::new(),
+            srv_epoch: 0,
+            srv_ready: Vec::new(),
+            uav_plan: (0, 0),
+            uavs: None,
+            static_plans: Vec::new(),
+        }
+    }
 
     fn take_static_plan(&mut self, plan_slot: (usize, u8)) -> Option<Vec<CachedStaticEntry>> {
         let pos = self.static_plans.iter().position(|(p, _)| *p == plan_slot)?;
@@ -8985,9 +8988,9 @@ mod tests {
 
     #[test]
     fn fresh_table_static_cache_validates_liveness_and_epochs() {
-        use super::{TablePlan, cached_entry_from_listed, cached_static_target_valid};
+        use super::{cached_entry_from_listed, cached_static_target_valid};
         use crate::descriptor::host::{ListViewEpoch, ResolvedTarget};
-        use victory_shader::native::{ResourceType, RootType, UsedResource};
+        use victory_shader::native::ResourceType;
 
         let placed_words = [crate::descriptor::VIEW_TAG, 1, 2u32 << 30];
         let fake_res = 0x1234_0000usize;
@@ -9036,25 +9039,37 @@ mod tests {
         .expect("buffer SRV should construct");
         assert!(!cached_static_target_valid(&dead_buf));
 
-        // 4. `TablePlan::new` 对按 8-dword 升序的非 CBV 声明置 `entries_in_slot_order = true`，乱序/非对齐置 `false`。
-        let mk = |kind, off| UsedResource {
-            kind,
-            root: RootType::Table,
-            table_offset_dwords: off,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 8,
-            user_data: 0,
-            slot: 0,
-        };
-        let ordered = TablePlan::new(&[mk(ResourceType::Cbv, 0), mk(ResourceType::Srv, 8), mk(ResourceType::Uav, 16)], &[]);
-        assert!(ordered.groups[0].entries_in_slot_order);
-
-        let reversed = TablePlan::new(&[mk(ResourceType::Srv, 16), mk(ResourceType::Uav, 8)], &[]);
-        assert!(!reversed.groups[0].entries_in_slot_order);
-
-        let unaligned = TablePlan::new(&[mk(ResourceType::Srv, 4)], &[]);
-        assert!(!unaligned.groups[0].entries_in_slot_order);
+        // 4. 单次 `Weak::upgrade()` 返回存活 `Arc<Shadow>` 且 `Shadow::invalidate()` 立即精准失效。
+        let live_addr = 0x7B20_0000_0000u64;
+        let sh = crate::shadow::Shadow::unbacked(live_addr, std::ptr::null_mut(), 0x1_0000, false);
+        let live_buf = cached_entry_from_listed(
+            ResourceType::Srv,
+            placed_words,
+            ResolvedTarget::Buffer {
+                shadow: std::sync::Arc::downgrade(&sh),
+                address: live_addr + 128,
+                len: 512,
+            },
+            ListViewEpoch::Buffer {
+                address: live_addr,
+                epochs: crate::shadow::buffer_epochs(live_addr),
+            },
+            false,
+        )
+        .expect("live buffer SRV should construct");
+        let base_refs = std::sync::Arc::strong_count(&sh);
+        match super::validate_cached_static_target(&live_buf) {
+            Some(super::ValidCachedTarget::Buffer { shadow, address, len }) => {
+                assert!(std::sync::Arc::ptr_eq(&shadow, &sh));
+                assert_eq!(std::sync::Arc::strong_count(&sh), base_refs + 1);
+                assert_eq!(address, live_addr + 128);
+                assert_eq!(len, 512);
+            }
+            _ => panic!("expected live ValidCachedTarget::Buffer from single upgrade"),
+        }
+        assert_eq!(std::sync::Arc::strong_count(&sh), base_refs);
+        sh.invalidate();
+        assert!(super::validate_cached_static_target(&live_buf).is_none());
     }
 
     #[test]
@@ -9462,6 +9477,65 @@ mod tests {
         assert!(!claim_heap_buffers_frame(&slot, 100));
         assert!(claim_heap_buffers_frame(&slot, 101));
         assert!(!claim_heap_buffers_frame(&slot, 101));
+    }
+
+    #[test]
+    fn fresh_table_lazy_static_plans_skip_eager_miss_alloc_and_populate_on_cross_epoch_hit() {
+        use super::{
+            CachedStaticEntry, CachedStaticTarget, FreshTable, ValidCachedTarget,
+            pass1_can_skip_post, validate_cached_static_target,
+        };
+        use victory_shader::native::ResourceType;
+
+        // 1. 表 miss 不急切分配 `static_plans`（零堆容量），且 Pass-1 对已就绪静态 SRV 直接快跳 Pass 2。
+        let mut ft = FreshTable::new_on_miss(64, 0x1_0000);
+        assert!(ft.static_plans.is_empty());
+        assert_eq!(ft.static_plans.capacity(), 0);
+        assert!(pass1_can_skip_post(0, true, Some(ResourceType::Srv), Some(ResourceType::Srv), true, true));
+        assert!(pass1_can_skip_post(0, true, Some(ResourceType::Srv), None, false, true));
+        // 未就绪 SRV、未 `tabled_ok`、含 UAV/selected（`!can_fast_epoch`）或 CBV 仍须进入 Pass 2。
+        assert!(!pass1_can_skip_post(0, true, Some(ResourceType::Srv), Some(ResourceType::Srv), false, true));
+        assert!(!pass1_can_skip_post(0, true, Some(ResourceType::Srv), Some(ResourceType::Srv), true, false));
+        assert!(!pass1_can_skip_post(0, false, Some(ResourceType::Srv), Some(ResourceType::Srv), true, true));
+        assert!(!pass1_can_skip_post(0, true, Some(ResourceType::Cbv), Some(ResourceType::Cbv), true, true));
+        assert!(!pass1_can_skip_post(2, true, Some(ResourceType::Cbv), Some(ResourceType::Cbv), true, true));
+
+        // 2. 首次跨 `write_epoch` 命中：`take_static_plan` 返回 `None` -> 按需构建并写入缓存；二次跨代命中复用缓存。
+        let plan_slot = (0x5000usize, 2u8);
+        assert!(ft.take_static_plan(plan_slot).is_none());
+        let addr_buf = 0x7B30_0000_0000u64;
+        let sh = crate::shadow::Shadow::unbacked(addr_buf, std::ptr::null_mut(), 0x1_0000, false);
+        let live_words = [crate::descriptor::VIEW_TAG, 0x200, (1u32 << 30) | 9];
+        let entry = CachedStaticEntry {
+            kind: ResourceType::Srv,
+            words: live_words,
+            target: CachedStaticTarget::Buffer {
+                shadow: std::sync::Arc::downgrade(&sh),
+                address: addr_buf + 64,
+                len: 256,
+                lookup_addr: addr_buf,
+                epochs: crate::shadow::buffer_epochs(addr_buf),
+            },
+        };
+        ft.put_static_plan(plan_slot, vec![entry]);
+        let cached = ft.take_static_plan(plan_slot).expect("second cross-epoch hit must reuse lazy plan");
+        assert_eq!(cached.len(), 1);
+        match validate_cached_static_target(&cached[0]) {
+            Some(ValidCachedTarget::Buffer { shadow, address, len }) => {
+                assert!(std::sync::Arc::ptr_eq(&shadow, &sh));
+                assert_eq!(address, addr_buf + 64);
+                assert_eq!(len, 256);
+            }
+            _ => panic!("expected live buffer target on cached replay"),
+        }
+
+        // 3. `Shadow::invalidate()` 与释放均使缓存精准失效，迫使回退重解析。
+        sh.invalidate();
+        assert!(validate_cached_static_target(&cached[0]).is_none());
+        ft.put_static_plan(plan_slot, cached);
+        drop(sh);
+        let after_drop = ft.take_static_plan(plan_slot).expect("entry still stored until replay");
+        assert!(validate_cached_static_target(&after_drop[0]).is_none());
     }
 }
 

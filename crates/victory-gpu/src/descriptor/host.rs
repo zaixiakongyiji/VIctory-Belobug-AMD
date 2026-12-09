@@ -3507,7 +3507,6 @@ impl HostHeap {
         wgen: usize,
         kind_override: Option<victory_shader::native::ResourceType>,
         is_selected: bool,
-        need_static: bool,
         batch: &mut CopyBatch,
     ) -> ListedOutcome {
         if self.sampler {
@@ -3631,10 +3630,8 @@ impl HostHeap {
                     }
                 }
                 emit_batch_and_keep(existing.at, existing.main_null_cbv, existing.twin, existing.kept.as_ref(), batch);
-                let need_resolved = calc_need_resolved(&existing.listed);
-                let resolved = (need_resolved || need_static).then(|| existing.resolved.clone());
-                let static_meta = need_static.then_some((existing.epoch, existing.mip_deferred));
-                return ListedOutcome::Hit { listed: existing.listed, resolved, static_meta };
+                let resolved = calc_need_resolved(&existing.listed).then(|| existing.resolved.clone());
+                return ListedOutcome::Hit { listed: existing.listed, resolved };
             }
             drop(upgraded_shadow);
             // 失效条目不原位覆写、不表内强刷 `batch.flush(self)`：
@@ -3775,8 +3772,7 @@ impl HostHeap {
             };
             let view_epoch = ListViewEpoch::Buffer { address, epochs: buf_epochs };
             emit_batch_and_keep(at, main_null_cbv, true, kept.as_ref(), batch);
-            let out_resolved = (calc_need_resolved(&listed) || need_static).then(|| resolved.clone());
-            let static_meta = need_static.then_some((view_epoch, false));
+            let out_resolved = calc_need_resolved(&listed).then(|| resolved.clone());
             commit_slot(views);
             views.made.insert(
                 words,
@@ -3792,7 +3788,7 @@ impl HostHeap {
                     last_frame: cur_frame,
                 },
             );
-            return ListedOutcome::Hit { listed, resolved: out_resolved, static_meta };
+            return ListedOutcome::Hit { listed, resolved: out_resolved };
         }
 
         // 预解析一次 `placed_texture`，既供 `make_twinned_resolved` 直接使用（免二次解析），又捕获精确失效代数。
@@ -3874,8 +3870,7 @@ impl HostHeap {
             false
         };
         emit_batch_and_keep(at, false, twin, kept.as_ref(), batch);
-        let out_resolved = (calc_need_resolved(&listed) || need_static).then(|| resolved.clone());
-        let static_meta = need_static.then_some((view_epoch, mip_deferred));
+        let out_resolved = calc_need_resolved(&listed).then(|| resolved.clone());
         commit_slot(views);
         views.made.insert(
             words,
@@ -3891,7 +3886,7 @@ impl HostHeap {
                 last_frame: cur_frame,
             },
         );
-        ListedOutcome::Hit { listed, resolved: out_resolved, static_meta }
+        ListedOutcome::Hit { listed, resolved: out_resolved }
     }
 
     /// Flushes any pending batched descriptor copies for a dynamic table,
@@ -9761,8 +9756,6 @@ pub(crate) enum ListedOutcome {
     Hit {
         listed: Listed,
         resolved: Option<ResolvedTarget>,
-        /// 仅在调用方请求 `need_static` 时携带 `(epoch, mip_deferred)`，省去外层二次 HashMap 查找。
-        static_meta: Option<(ListViewEpoch, bool)>,
     },
     /// 常量缓冲不满足 direct CBV 条件（免二次 `view_from_words` / `shadow::find`）。
     ConstantCopy {

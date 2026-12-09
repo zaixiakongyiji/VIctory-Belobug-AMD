@@ -2939,6 +2939,245 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
     runs
 }
 
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".globl victory_shadow_take_words",
+    ".globl victory_shadow_take_words_pair_at",
+    ".globl victory_shadow_take_words_pair_after",
+    ".globl victory_shadow_take_words_one_at",
+    ".globl victory_shadow_take_words_one_after",
+    ".globl victory_shadow_take_words_failed",
+    // Win64 ABI leaf (volatile registers only: rax, rcx, rdx, r8..r11, ymm0..ymm4; no stack writes):
+    //   rcx = title (*const u8, may fault on read)
+    //   rdx = held  (*mut u8, exclusively owned valid writable buffer, len >= blocks * 32)
+    //   r8  = blocks (usize, count of 32-byte blocks; caller guarantees r8 <= (usize::MAX >> 1))
+    //   r9  = masks (*mut u8, caller-zeroed buffer, len >= blocks; receives 8-bit dword diff mask per block)
+    // Returns:
+    //   rax = (done_blocks << 1) | any_changed
+    // On read fault at block k: blocks 0..k are already updated in `held` and `masks[0..k]`;
+    // blocks k..blocks have not touched `held` or `masks`.
+    "victory_shadow_take_words:",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    "2:",
+    "mov rax, r8",
+    "sub rax, r10",
+    "cmp rax, 2",
+    "jb 4f",
+    "victory_shadow_take_words_pair_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vmovdqu ymm1, ymmword ptr [rcx + 32]",
+    "victory_shadow_take_words_pair_after:",
+    "vpcmpeqd ymm2, ymm0, ymmword ptr [rdx]",
+    "vpcmpeqd ymm3, ymm1, ymmword ptr [rdx + 32]",
+    "vpand ymm4, ymm2, ymm3",
+    "vmovmskps eax, ymm4",
+    "cmp eax, 255",
+    "je 3f",
+    "vmovmskps eax, ymm2",
+    "xor eax, 255",
+    "jz 5f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "mov byte ptr [r9 + r10], al",
+    "mov r11d, 1",
+    "5:",
+    "vmovmskps eax, ymm3",
+    "xor eax, 255",
+    "jz 3f",
+    "vmovdqu ymmword ptr [rdx + 32], ymm1",
+    "mov byte ptr [r9 + r10 + 1], al",
+    "mov r11d, 1",
+    "3:",
+    "add rcx, 64",
+    "add rdx, 64",
+    "add r10, 2",
+    "jmp 2b",
+    "4:",
+    "cmp r10, r8",
+    "jae 6f",
+    "victory_shadow_take_words_one_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "victory_shadow_take_words_one_after:",
+    "vpcmpeqd ymm2, ymm0, ymmword ptr [rdx]",
+    "vmovmskps eax, ymm2",
+    "xor eax, 255",
+    "jz 7f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "mov byte ptr [r9 + r10], al",
+    "mov r11d, 1",
+    "7:",
+    "inc r10",
+    "6:",
+    "victory_shadow_take_words_failed:",
+    "vzeroupper",
+    "lea rax, [r10 + r10]",
+    "or rax, r11",
+    "ret",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "system" {
+    fn victory_shadow_take_words(title: *const u8, held: *mut u8, blocks: usize, masks: *mut u8) -> usize;
+    fn victory_shadow_take_words_pair_at();
+    fn victory_shadow_take_words_pair_after();
+    fn victory_shadow_take_words_one_at();
+    fn victory_shadow_take_words_one_after();
+    fn victory_shadow_take_words_failed();
+}
+
+/// 供 `crate::watch` 向量化异常处理器判定故障指令是否来自本模块直读融合比对核。
+pub(crate) fn failing_exit(at: usize) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let in_pair = (victory_shadow_take_words_pair_at as *const () as usize
+            ..victory_shadow_take_words_pair_after as *const () as usize)
+            .contains(&at);
+        let in_one = (victory_shadow_take_words_one_at as *const () as usize
+            ..victory_shadow_take_words_one_after as *const () as usize)
+            .contains(&at);
+        if in_pair || in_one {
+            return Some(victory_shadow_take_words_failed as *const () as usize);
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn push_dirty_run(runs: &mut Vec<(usize, usize)>, from: usize, len: usize) {
+    match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => {
+            if runs.is_empty() {
+                runs.reserve(64);
+            }
+            runs.push((from, len));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn decode_word_mask(runs: &mut Vec<(usize, usize)>, base: usize, mut differ: u32) {
+    while differ != 0 {
+        let first = differ.trailing_zeros();
+        let count = (differ >> first).trailing_ones();
+        push_dirty_run(runs, base + 4 * first as usize, 4 * count as usize);
+        if first + count >= 32 {
+            break;
+        }
+        differ &= u32::MAX << (first + count);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn copy_mapped_word_runs_put_into(
+    src_addr: usize,
+    held: &mut [u8],
+    base_off: usize,
+    title: &mut Vec<u8>,
+    runs: &mut Vec<(usize, usize)>,
+) {
+    let n = held.len();
+    if title.len() < n {
+        title.resize(n, 0);
+    }
+    let buf = &mut title[..n];
+    // (Pages that are not there read as zeros.)
+    crate::host::copy_mapped(buf.as_mut_ptr(), src_addr as *const u8, n, false);
+    for (a, len) in word_runs_put(src_addr, buf, held) {
+        push_dirty_run(runs, base_off + a, len);
+    }
+}
+
+/// 在常驻可读客体页上直接融合读取、AVX2 dword 比对并按需回填 `held`（免 64 KiB `TITLE` 中转拷贝）；
+/// 按 4 KiB 内核页边界切分，任意缺页/不可读/保护页通过 VEH 零开销截获并无缝回退至 `copy_mapped` + `word_runs_put`。
+///
+/// # Safety
+/// 调用方须保证已检测 AVX2 且已调用 `crate::safecopy::on()`（确保 VEH 已安装），且 `at` 与 `held.len()` 均为 4 字节对齐。
+#[cfg(target_arch = "x86_64")]
+unsafe fn direct_word_runs_put(at: usize, held: &mut [u8], title: &mut Vec<u8>) -> Vec<(usize, usize)> {
+    debug_assert!(at.is_multiple_of(4) && held.len().is_multiple_of(4));
+    let n = held.len();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut off = 0usize;
+    while off < n {
+        let sub_at = at + off;
+        let sub_len = (KERNEL_PAGE - sub_at % KERNEL_PAGE).min(n - off);
+        let blocks = sub_len / 32;
+        let mut done = 0usize;
+        if blocks > 0 {
+            let mut masks = [0u8; KERNEL_PAGE / 32];
+            // SAFETY: `held[off..]` 至少有 `blocks * 32` 字节且独占可写，`masks` 容量为 `KERNEL_PAGE / 32 >= blocks`；
+            // 客体源页读故障由 `watch::on_write` 通过 `failing_exit` 跳转至 `victory_shadow_take_words_failed`。
+            let res = unsafe {
+                victory_shadow_take_words(
+                    sub_at as *const u8,
+                    held[off..].as_mut_ptr(),
+                    blocks,
+                    masks.as_mut_ptr(),
+                )
+            };
+            done = res >> 1;
+            let any_changed = (res & 1) != 0;
+            if any_changed {
+                let mut b = 0usize;
+                while b + 4 <= done {
+                    let differ = u32::from_le_bytes([masks[b], masks[b + 1], masks[b + 2], masks[b + 3]]);
+                    if differ != 0 {
+                        decode_word_mask(&mut runs, off + b * 32, differ);
+                    }
+                    b += 4;
+                }
+                while b < done {
+                    let differ = u32::from(masks[b]);
+                    if differ != 0 {
+                        decode_word_mask(&mut runs, off + b * 32, differ);
+                    }
+                    b += 1;
+                }
+            }
+        }
+        let covered = done * 32;
+        if covered < sub_len {
+            if done == blocks {
+                let rem = sub_len - covered;
+                let mut tail_buf = [0u8; 32];
+                // SAFETY: `tail_buf` 容纳 `rem < 32` 字节，读故障由 `safecopy` VEH 兜底。
+                if unsafe { crate::safecopy::copy(tail_buf.as_mut_ptr(), (sub_at + covered) as *const u8, rem) } {
+                    let mut k = 0usize;
+                    while k + 4 <= rem {
+                        let dst_off = off + covered + k;
+                        if tail_buf[k..k + 4] != held[dst_off..dst_off + 4] {
+                            held[dst_off..dst_off + 4].copy_from_slice(&tail_buf[k..k + 4]);
+                            push_dirty_run(&mut runs, dst_off, 4);
+                        }
+                        k += 4;
+                    }
+                } else {
+                    copy_mapped_word_runs_put_into(
+                        sub_at + covered,
+                        &mut held[off + covered..off + sub_len],
+                        off + covered,
+                        title,
+                        &mut runs,
+                    );
+                }
+            } else {
+                copy_mapped_word_runs_put_into(
+                    sub_at + covered,
+                    &mut held[off + covered..off + sub_len],
+                    off + covered,
+                    title,
+                    &mut runs,
+                );
+            }
+        }
+        off += sub_len;
+    }
+    runs
+}
+
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
@@ -5623,36 +5862,68 @@ impl Shadow {
             !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none()
         });
         let start = self.start as usize;
+        let upcheck = crate::host::upcheck::on();
+        #[cfg(target_arch = "x86_64")]
+        let can_direct = !whole
+            && !upcheck
+            && crate::safecopy::on()
+            && {
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::copystat::mode() == 0
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    true
+                }
+            }
+            && std::arch::is_x86_feature_detected!("avx2");
         let mut stats_total = 0u64;
         let mut stats_same = 0u64;
         let mut stats_changed = 0u64;
         let mut stats_runs = 0u64;
         TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
+                let was = upcheck.then(|| held.to_vec());
                 stats_total += n as u64;
                 if whole {
-                    held.copy_from_slice(title);
+                    // 整页首拷直写 `held`（未映射页由 `copy_mapped` 直接填零），省去 64 KiB `TITLE` 中转拷贝。
+                    crate::host::copy_mapped(held.as_mut_ptr(), at as *const u8, n, false);
                     self.changed(at - start, at - start + n);
                     out_card_runs.push((at - start, at - start + n));
                     stats_changed += n as u64;
                     stats_runs += 1;
                 } else {
-                    // Single fused AVX2 compare-and-copy pass (falls back to
-                    // `dword_runs` + copy for unaligned slices); unchanged
-                    // pages allocate nothing and skip `changed` + `card.dirty`.
-                    let runs = word_runs_put(at, title, held);
+                    #[cfg(target_arch = "x86_64")]
+                    let runs = if can_direct && at.is_multiple_of(4) && n.is_multiple_of(4) {
+                        // SAFETY: 已在循环外检查 `safecopy::on()`（VEH 已就绪）与 AVX2，且 `at`/`n` 均为 4 字节对齐。
+                        unsafe { direct_word_runs_put(at, held, title) }
+                    } else {
+                        if title.len() < n {
+                            title.resize(n, 0);
+                        }
+                        let buf = &mut title[..n];
+                        // (Pages that are not there read as zeros.)
+                        crate::host::copy_mapped(buf.as_mut_ptr(), at as *const u8, n, false);
+                        word_runs_put(at, buf, held)
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let runs = {
+                        if title.len() < n {
+                            title.resize(n, 0);
+                        }
+                        let buf = &mut title[..n];
+                        // (Pages that are not there read as zeros.)
+                        crate::host::copy_mapped(buf.as_mut_ptr(), at as *const u8, n, false);
+                        word_runs_put(at, buf, held)
+                    };
                     if runs.is_empty() {
                         stats_same += n as u64;
                     } else {
@@ -8955,6 +9226,190 @@ mod sharded_buffer_tests {
         unregister(res_b, addr_b);
         assert!(sh_b.is_invalidated());
         assert_ne!(buffer_epochs(addr_b), ep_b);
+    }
+
+    #[test]
+    fn take_into_direct_matches_word_runs_put_across_patterns_and_alignments() {
+        use super::{KERNEL_PAGE, PAGE, Shadow, word_runs_put};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        const LEN: usize = 2 * PAGE;
+        // SAFETY: 独立测试分配并在末尾释放。
+        let region = unsafe {
+            VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert!(region != 0 && region.is_multiple_of(PAGE));
+
+        let init: Vec<u8> = (0..LEN).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+        // SAFETY: 已提交内存。
+        unsafe { std::ptr::copy_nonoverlapping(init.as_ptr(), region as *mut u8, LEN) };
+
+        let mut held = init.clone();
+        let shadow = Shadow::unbacked(region as u64, held.as_mut_ptr(), LEN as u64, true);
+        shadow.keep_stores();
+
+        // 1. 全未改写区间：零脏区间、零字节变动。
+        let mut dirty = Vec::new();
+        assert_eq!(shadow.take_into(region, region + LEN, true, Some(false), &mut dirty), LEN);
+        assert!(dirty.is_empty());
+        assert_eq!(held, init);
+
+        // 2. 构造跨 32 B / 64 B / 128 B / 4 KiB 边界及 64 KiB 跨页的多段写脏样式。
+        let mut expected_title = init.clone();
+        let mutate = |expected: &mut [u8], off: usize, val: u8| {
+            expected[off] = val;
+            // SAFETY: `off < LEN` 在已提交区间内。
+            unsafe { ((region + off) as *mut u8).write_volatile(val) };
+        };
+        mutate(&mut expected_title, 0, 0xAA);
+        mutate(&mut expected_title, 31, 0xAB);
+        mutate(&mut expected_title, 32, 0xAC);
+        mutate(&mut expected_title, 63, 0xAD);
+        mutate(&mut expected_title, KERNEL_PAGE - 4, 0xB1);
+        mutate(&mut expected_title, KERNEL_PAGE, 0xB2);
+        mutate(&mut expected_title, KERNEL_PAGE + 4, 0xB3);
+        mutate(&mut expected_title, KERNEL_PAGE + 68, 0xB4);
+        mutate(&mut expected_title, PAGE - 8, 0xC1);
+        mutate(&mut expected_title, PAGE + 12, 0xC2);
+        mutate(&mut expected_title, PAGE + KERNEL_PAGE + 100, 0xC3);
+
+        // 先按 `word_runs_put` 逐页计算参考脏区间与目标字节。
+        let mut ref_held = init.clone();
+        let mut ref_dirty = Vec::new();
+        for p in 0..2 {
+            let base = p * PAGE;
+            for (a, len) in word_runs_put(
+                region + base,
+                &expected_title[base..base + PAGE],
+                &mut ref_held[base..base + PAGE],
+            ) {
+                ref_dirty.push((base + a, base + a + len));
+            }
+        }
+
+        dirty.clear();
+        assert_eq!(shadow.take_into(region, region + LEN, true, Some(false), &mut dirty), LEN);
+        assert_eq!(dirty, ref_dirty);
+        assert_eq!(held, ref_held);
+
+        // 3. 4 字节对齐但非 32 字节整倍（含首尾非 4 KiB 对齐与 <32 B 尾块）。
+        let sub_from = region + 12;
+        let sub_to = region + KERNEL_PAGE + 52;
+        mutate(&mut expected_title, 12, 0xD1);
+        mutate(&mut expected_title, KERNEL_PAGE + 48, 0xD2);
+        let mut sub_ref_held = held[12..KERNEL_PAGE + 52].to_vec();
+        let sub_ref_dirty: Vec<(usize, usize)> = word_runs_put(
+            sub_from,
+            &expected_title[12..KERNEL_PAGE + 52],
+            &mut sub_ref_held,
+        )
+        .into_iter()
+        .map(|(a, len)| (12 + a, 12 + a + len))
+        .collect();
+        dirty.clear();
+        assert_eq!(shadow.take_into(sub_from, sub_to, true, Some(false), &mut dirty), sub_to - sub_from);
+        assert_eq!(dirty, sub_ref_dirty);
+        assert_eq!(&held[12..KERNEL_PAGE + 52], &sub_ref_held[..]);
+
+        // 4. 非 4 字节对齐边界与 `whole == true` 直拷。
+        mutate(&mut expected_title, 2005, 0xE1);
+        dirty.clear();
+        assert_eq!(shadow.take_into(region + 2001, region + 2019, true, Some(false), &mut dirty), 18);
+        assert_eq!(held[2005], 0xE1);
+        assert!(!dirty.is_empty());
+
+        mutate(&mut expected_title, PAGE + 2048, 0xF1);
+        dirty.clear();
+        assert_eq!(
+            shadow.take_into(region + PAGE, region + PAGE + KERNEL_PAGE, false, Some(true), &mut dirty),
+            KERNEL_PAGE
+        );
+        assert_eq!(dirty, vec![(PAGE, PAGE + KERNEL_PAGE)]);
+        assert_eq!(held[PAGE + 2048], 0xF1);
+
+        // SAFETY: 释放测试分配。
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn take_into_direct_falls_back_safely_on_unmapped_noaccess_and_guard_pages() {
+        use super::{KERNEL_PAGE, PAGE, Shadow};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+            PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+
+        // 预留 64 KiB，按 4 KiB 构造：页 0 可读写、页 1 未提交空洞、页 2 NOACCESS、页 3 PAGE_GUARD、页 4 可读写。
+        // SAFETY: 独立测试分配并在末尾释放。
+        let region = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE)
+        } as usize;
+        assert!(region != 0 && region.is_multiple_of(PAGE));
+        let commit = |page_idx: usize, protect: u32| {
+            // SAFETY: 在本测试保留区内按 4 KiB 页提交。
+            let p = unsafe {
+                VirtualAlloc((region + page_idx * KERNEL_PAGE) as *const _, KERNEL_PAGE, MEM_COMMIT, protect)
+            };
+            assert!(!p.is_null());
+        };
+        commit(0, PAGE_READWRITE);
+        commit(2, PAGE_NOACCESS);
+        commit(3, PAGE_READWRITE);
+        commit(4, PAGE_READWRITE);
+
+        // SAFETY: 页 0 与页 4 为已提交可读写的独立测试页。
+        unsafe {
+            std::ptr::write_bytes(region as *mut u8, 0x11, KERNEL_PAGE);
+            ((region + 64) as *mut u32).write_volatile(0xDEAD_BEEF);
+            std::ptr::write_bytes((region + 4 * KERNEL_PAGE) as *mut u8, 0x44, KERNEL_PAGE);
+            ((region + 4 * KERNEL_PAGE + 128) as *mut u32).write_volatile(0xCAFE_BABE);
+        }
+        let mut old = 0u32;
+        // SAFETY: 将已提交页 3 设为 `PAGE_GUARD`。
+        assert_ne!(
+            unsafe {
+                VirtualProtect(
+                    (region + 3 * KERNEL_PAGE) as *const _,
+                    KERNEL_PAGE,
+                    PAGE_READWRITE | PAGE_GUARD,
+                    &mut old,
+                )
+            },
+            0
+        );
+
+        const SPAN: usize = 5 * KERNEL_PAGE;
+        let mut held = vec![0x5Au8; SPAN];
+        let shadow = Shadow::unbacked(region as u64, held.as_mut_ptr(), SPAN as u64, true);
+        shadow.keep_stores();
+
+        let mut dirty = Vec::new();
+        assert_eq!(shadow.take_into(region, region + SPAN, true, Some(false), &mut dirty), SPAN);
+
+        // 页 0 与页 4 精确同步，页 1（未提交）/ 页 2（NOACCESS）/ 页 3（PAGE_GUARD）安全回退为零且完整上报脏区间。
+        assert_eq!(&held[0..64], &[0x11u8; 64]);
+        assert_eq!(u32::from_le_bytes(held[64..68].try_into().unwrap()), 0xDEAD_BEEF);
+        assert!(held[KERNEL_PAGE..4 * KERNEL_PAGE].iter().all(|&b| b == 0));
+        assert_eq!(&held[4 * KERNEL_PAGE..4 * KERNEL_PAGE + 128], &[0x44u8; 128]);
+        assert_eq!(
+            u32::from_le_bytes(held[4 * KERNEL_PAGE + 128..4 * KERNEL_PAGE + 132].try_into().unwrap()),
+            0xCAFE_BABE
+        );
+        assert_eq!(dirty, vec![(0, SPAN)]);
+
+        // 页 3 的 `PAGE_GUARD` 标志必须已被 VEH 重新武装。
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: 有效输出结构体指针。
+        assert_ne!(
+            unsafe { VirtualQuery((region + 3 * KERNEL_PAGE) as *const _, &mut info, size_of_val(&info)) },
+            0
+        );
+        assert_ne!(info.Protect & PAGE_GUARD, 0, "PAGE_GUARD 触发回退后必须保持重新武装");
+
+        // SAFETY: 释放测试分配。
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
     }
 }
 

@@ -1241,6 +1241,455 @@ fn collect_dedup_pages(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     dedup
 }
 
+/// 连续空问 `watch_alone`（或合并批中 `>= 256 KiB` 静止切片）达到该阈值后，尝试晋升为硬件只读冷护栏
+/// （`PAGE_READONLY` + VEH 写故障瞬醒），在不放宽 `AHEAD_GAP`（8 MiB）的前提下消除静态缓冲的重复空问。
+/// 设为 `32` 高于单帧提交数（~20 subs/f），避免每帧仅写一次但被询问十余次的活跃缓冲误晋升。
+const COLD_STREAK_THRESHOLD: u16 = 32;
+/// 单次冷护栏晋升最大跨度（128 MiB，覆盖 45–64 MiB 静态大缓冲）。
+const COLD_MAX_PAGES: usize = (128 << 20) / PAGE;
+/// 合并批（`pieces.len() >= 2`）中允许单独追踪冷晋升的最小切片（256 KiB），避免对动态子分配区 64 KiB 碎片抖动。
+const COLD_MULTI_MIN_PAGES: usize = 4;
+/// 同一区间允许由写故障或写通知唤醒的最大次数；达到上限后永久退出冷护栏（杜绝热缓冲故障风暴）。
+const COLD_MAX_WAKES: u8 = 2;
+/// 单次 `ask_once` 最多晋升的冷区间数，平滑分摊关卡加载后的首次 `VirtualProtect`，避免帧尖刺。
+const COLD_PROMOTE_PER_ASK: usize = 4;
+/// 冷追踪表条目上限，防止短命动态地址持续增长。
+const COLD_TRACK_MAX: usize = 4096;
+
+/// 已处于只读冷护栏保护（或正在武装）的 64 KiB 页位图；与视图 `PROTECTED` 完全隔离，供 VEH `on_write` 零锁判定。
+static COLD_ARMED: Bits = Bits::new();
+/// 已完成 `VirtualProtect(PAGE_READONLY)` 且随后 `GetWriteWatch(RESET)` 验证为零写入的冷只读 64 KiB 页位图；
+/// 供 `ask_once` / `writes` / `nothing_new` 零锁跳过内核系统调用。
+static COLD_CLEAN: Bits = Bits::new();
+/// 当前已武装冷区间数：为 `0` 时全路径仅 1 次原子读即跳过冷护栏过滤。
+static COLD_ARMED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 当前冷追踪表条目数：用于内存释放/重分配时按需清理，空表零锁跳过。
+static COLD_TRACK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// 供单测统计本线程 `ask_once` 通过 `COLD_CLEAN` 免除 `GetWriteWatch` 的区间命中次数。
+    static TEST_COLD_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ColdEntry {
+    empty_streak: u16,
+    wakes: u8,
+    ineligible: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ColdOutcome {
+    first: usize,
+    last: usize,
+    empty: bool,
+}
+
+/// 冷只读护栏状态（叶锁：绝不在持此锁期间获取 `Asking` / `GUARDS` / `JOURNAL` / `WATCHED_RES`）。
+struct ColdWatch {
+    entries: BTreeMap<(usize, usize), ColdEntry>,
+    /// 已武装的互不重叠区间（按 `first` 升序），供 VEH 写故障一次 `VirtualProtect` 整段唤醒。
+    armed_runs: Vec<(usize, usize)>,
+}
+
+impl ColdWatch {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            armed_runs: Vec::new(),
+        }
+    }
+
+    fn insert_armed_run(&mut self, first: usize, last: usize) {
+        let pos = self.armed_runs.partition_point(|r| r.0 < first);
+        self.armed_runs.insert(pos, (first, last));
+    }
+
+    fn remove_armed_run(&mut self, first: usize, last: usize) -> bool {
+        let pos = self.armed_runs.partition_point(|r| r.0 < first);
+        if self.armed_runs.get(pos) == Some(&(first, last)) {
+            self.armed_runs.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+static COLD_WATCH: Mutex<ColdWatch> = Mutex::new(ColdWatch::new());
+
+/// 是否允许启用写监视冷只读护栏：复用 `light()` 与 `safecopy::on()`（安全模式或禁用快径时自动关闭）。
+#[inline]
+fn cold_watch_on() -> bool {
+    light() && crate::safecopy::on()
+}
+
+/// 零锁判定 `[first, last)` 是否全部处于已验证零写入的只读冷护栏下。
+#[inline]
+fn cold_clean_range(first: usize, last: usize) -> bool {
+    first < last
+        && light()
+        && COLD_ARMED_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0
+        && COLD_CLEAN.all(first, last)
+}
+
+#[inline]
+fn cold_threshold_for(wakes: u8) -> u16 {
+    COLD_STREAK_THRESHOLD.checked_shl(u32::from(wakes.min(4))).unwrap_or(u16::MAX)
+}
+
+/// 校验 `[first * PAGE, last * PAGE)` 是否全部为已提交的纯 `MEM_PRIVATE` + `PAGE_READWRITE` 内存
+/// （不含空洞、`PAGE_GUARD`、`PAGE_WRITECOMBINE`、`PAGE_NOCACHE` 或自定义保护），避免误改客体特殊属性。
+fn is_pure_private_rw(first: usize, last: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
+    };
+    let Some(mut at) = first.checked_mul(PAGE) else {
+        return false;
+    };
+    let Some(end) = last.checked_mul(PAGE) else {
+        return false;
+    };
+    if at >= end {
+        return false;
+    }
+    while at < end {
+        // SAFETY: `VirtualQuery` 仅写入栈上结构体。
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0
+            || info.State != MEM_COMMIT
+            || info.Type != MEM_PRIVATE
+            || info.Protect != PAGE_READWRITE
+        {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
+}
+
+/// 按 `VirtualQuery` 分段仅将 `[first, last)` 内仍为 `MEM_COMMIT | MEM_PRIVATE | PAGE_READONLY` 的子区间
+/// 恢复为 `PAGE_READWRITE`（连续只读段仅 1 次 `VirtualQuery` + 1 次 `VirtualProtect`），
+/// 并在 `VirtualProtect` 返回 `old` 非只读/可读写时立即还原，杜绝误改并发释放重分配后的代码页或护栏页。
+fn restore_rw_pages(first: usize, last: usize) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
+        VirtualProtect, VirtualQuery,
+    };
+    let Some(mut at) = first.checked_mul(PAGE) else {
+        return;
+    };
+    let Some(end) = last.checked_mul(PAGE) else {
+        return;
+    };
+    while at < end {
+        // SAFETY: `VirtualQuery` 仅写入栈上结构体。
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 {
+            break;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if region_end <= at {
+            break;
+        }
+        let next = region_end.min(end);
+        if info.State == MEM_COMMIT
+            && info.Type == MEM_PRIVATE
+            && info.Protect == PAGE_READONLY
+        {
+            let mut old = 0u32;
+            // SAFETY: 刚核验 `[at, next)` 为已提交 `MEM_PRIVATE | PAGE_READONLY`；若并发变化且 `old` 非预期则立即还原。
+            unsafe {
+                if VirtualProtect(at as *const _, next - at, PAGE_READWRITE, &mut old) != 0
+                    && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
+                {
+                    VirtualProtect(at as *const _, next - at, old, &mut old);
+                }
+            }
+        }
+        at = next;
+    }
+}
+
+/// 汇总本趟 `ask_once` 观测到的写监视空问/非空结果，返回达到冷晋升阈值的候选区间（每次至多 `COLD_PROMOTE_PER_ASK` 段）。
+fn record_cold_outcomes(outcomes: &[ColdOutcome]) -> Vec<(usize, usize)> {
+    let mut state = COLD_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut promote: Vec<(usize, usize)> = Vec::new();
+    for &ColdOutcome { first, last, empty } in outcomes {
+        if first >= last || last - first > COLD_MAX_PAGES {
+            continue;
+        }
+        if !empty {
+            if let Some(e) = state.entries.get_mut(&(first, last)) {
+                e.empty_streak = 0;
+            }
+            continue;
+        }
+        if !state.entries.contains_key(&(first, last)) && state.entries.len() >= COLD_TRACK_MAX {
+            state.entries.retain(|_, e| e.wakes > 0 || e.ineligible || e.empty_streak >= 4);
+            if state.entries.len() >= COLD_TRACK_MAX {
+                continue;
+            }
+        }
+        let e = state.entries.entry((first, last)).or_default();
+        if e.ineligible || e.wakes >= COLD_MAX_WAKES {
+            continue;
+        }
+        e.empty_streak = e.empty_streak.saturating_add(1);
+        if e.empty_streak >= cold_threshold_for(e.wakes)
+            && promote.len() < COLD_PROMOTE_PER_ASK
+            && !COLD_ARMED.any(first, last)
+            && !promote.iter().any(|&(pf, pl)| pf < last && first < pl)
+        {
+            promote.push((first, last));
+        }
+    }
+    COLD_TRACK_COUNT.store(state.entries.len(), std::sync::atomic::Ordering::Release);
+    promote
+}
+
+/// 在持有 `Asking::hold_all()` 期间尝试将静止的 `MEM_WRITE_WATCH` 区间 `[first, last)` 晋升为硬件只读冷护栏：
+/// 1. 在 `GUARDS.read()` + `COLD_WATCH` 下核验无并发 `kernel_writing`/视图护栏/非纯 `PAGE_READWRITE`，先置 `COLD_ARMED` 再改 `PAGE_READONLY`；
+/// 2. 放锁后调用一次 `GetWriteWatch(RESET)` 捕获改保护前的窗口写入；
+/// 3. 仅当验证零写入且期间未被 VEH/写通知唤醒时置 `COLD_CLEAN`；否则立即撤除并返回捕获到的脏页（零漏写）。
+fn arm_cold_range(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if first >= last || last - first > COLD_MAX_PAGES {
+        return None;
+    }
+    // 武装任何只读保护前必须确保 VEH `on_write` 已注册。
+    install();
+    {
+        let g = guards_shared();
+        if g.kernel.iter().chain(&g.changing).any(|&(kf, kl)| kf < last && first < kl)
+            || PROTECTED.any(first, last)
+            || VIEWS.any(first, last)
+        {
+            return None;
+        }
+        let mut state = COLD_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if COLD_ARMED.any(first, last) {
+            return None;
+        }
+        if state
+            .entries
+            .get(&(first, last))
+            .is_some_and(|e| e.ineligible || e.wakes >= COLD_MAX_WAKES)
+        {
+            return None;
+        }
+        if !is_pure_private_rw(first, last) {
+            let e = state.entries.entry((first, last)).or_default();
+            e.ineligible = true;
+            e.empty_streak = 0;
+            COLD_TRACK_COUNT.store(state.entries.len(), std::sync::atomic::Ordering::Release);
+            return None;
+        }
+        (first..last).for_each(|b| COLD_ARMED.set(b));
+        state.insert_armed_run(first, last);
+        COLD_ARMED_COUNT.store(state.armed_runs.len(), std::sync::atomic::Ordering::Release);
+        let mut old = 0u32;
+        // SAFETY: 刚在同一锁内验证 `[first * PAGE, last * PAGE)` 全段为已提交 `MEM_PRIVATE | PAGE_READWRITE` 且 `on_write` 已就绪。
+        let ok = unsafe {
+            VirtualProtect((first * PAGE) as *const _, (last - first) * PAGE, PAGE_READONLY, &mut old) != 0
+        };
+        if !ok || old != PAGE_READWRITE {
+            if ok {
+                let mut tmp = 0u32;
+                // SAFETY: 恢复原始保护。
+                unsafe {
+                    VirtualProtect((first * PAGE) as *const _, (last - first) * PAGE, old, &mut tmp);
+                }
+            }
+            (first..last).for_each(|b| COLD_ARMED.clear(b));
+            state.remove_armed_run(first, last);
+            COLD_ARMED_COUNT.store(state.armed_runs.len(), std::sync::atomic::Ordering::Release);
+            let e = state.entries.entry((first, last)).or_default();
+            e.ineligible = true;
+            e.empty_streak = 0;
+            COLD_TRACK_COUNT.store(state.entries.len(), std::sync::atomic::Ordering::Release);
+            return None;
+        }
+    }
+
+    // 关键窗口关闭：`VirtualProtect(PAGE_READONLY)` 完成后再跑一次 `GetWriteWatch(RESET)`，
+    // 改保护前写入必被此查询捕获，改保护后写入必触发 VEH 清除 `COLD_ARMED`。
+    let verify = kernel_written(first, last);
+
+    let mut state = COLD_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let still_armed = COLD_ARMED.all(first, last);
+    if still_armed && matches!(verify.as_ref(), Some(pages) if pages.is_empty()) {
+        (first..last).for_each(|b| COLD_CLEAN.set(b));
+        return None;
+    }
+    let removed = state.remove_armed_run(first, last);
+    if removed {
+        (first..last).for_each(|b| COLD_CLEAN.clear(b));
+        restore_rw_pages(first, last);
+        (first..last).for_each(|b| COLD_ARMED.clear(b));
+        COLD_ARMED_COUNT.store(state.armed_runs.len(), std::sync::atomic::Ordering::Release);
+    }
+    let e = state.entries.entry((first, last)).or_default();
+    e.empty_streak = 0;
+    if verify.is_none() {
+        e.ineligible = true;
+    } else if removed {
+        e.wakes = e.wakes.saturating_add(1);
+    }
+    COLD_TRACK_COUNT.store(state.entries.len(), std::sync::atomic::Ordering::Release);
+    verify.filter(|pages| !pages.is_empty())
+}
+
+/// VEH `on_write` 写故障瞬醒：命中 `COLD_ARMED` 时一次性恢复整段冷区间为 `PAGE_READWRITE` 并清除 `COLD_CLEAN` / `COLD_ARMED`。
+/// 仅持有叶锁 `COLD_WATCH`，绝不触碰 `GUARDS`/`Asking`/`JOURNAL`，重试的存储指令随即原生置位 `MEM_WRITE_WATCH` 脏位。
+fn open_cold_faulted(block: usize) -> bool {
+    let mut state = COLD_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = state.armed_runs.partition_point(|r| r.1 <= block);
+    let Some(&(first, last)) = state.armed_runs.get(pos) else {
+        return false;
+    };
+    if !(first..last).contains(&block) {
+        return false;
+    }
+    (first..last).for_each(|b| COLD_CLEAN.clear(b));
+    restore_rw_pages(first, last);
+    (first..last).for_each(|b| COLD_ARMED.clear(b));
+    state.armed_runs.remove(pos);
+    COLD_ARMED_COUNT.store(state.armed_runs.len(), std::sync::atomic::Ordering::Release);
+    let e = state.entries.entry((first, last)).or_default();
+    e.empty_streak = 0;
+    e.wakes = e.wakes.saturating_add(1);
+    COLD_TRACK_COUNT.store(state.entries.len(), std::sync::atomic::Ordering::Release);
+    true
+}
+
+/// 解除与 `[first, last)` 重叠的所有只读冷护栏；无重叠时零锁直接返回。
+fn disarm_cold_pages(first: usize, last: usize, restore_protect: bool, count_wake: bool, purge_entries: bool) {
+    if first >= last {
+        return;
+    }
+    let armed_hit = COLD_ARMED_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0
+        && COLD_ARMED.any(first, last);
+    let track_hit = purge_entries && COLD_TRACK_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0;
+    if !armed_hit && !track_hit {
+        return;
+    }
+    let mut state = COLD_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if armed_hit {
+        let mut removed: Vec<(usize, usize)> = Vec::new();
+        state.armed_runs.retain(|&(rf, rl)| {
+            if rf < last && first < rl {
+                removed.push((rf, rl));
+                false
+            } else {
+                true
+            }
+        });
+        for &(rf, rl) in &removed {
+            (rf..rl).for_each(|b| COLD_CLEAN.clear(b));
+            if restore_protect {
+                restore_rw_pages(rf, rl);
+            }
+            (rf..rl).for_each(|b| COLD_ARMED.clear(b));
+            if !purge_entries {
+                let e = state.entries.entry((rf, rl)).or_default();
+                e.empty_streak = 0;
+                if count_wake {
+                    e.wakes = e.wakes.saturating_add(1);
+                }
+            }
+        }
+        COLD_ARMED_COUNT.store(state.armed_runs.len(), std::sync::atomic::Ordering::Release);
+    }
+    if purge_entries {
+        state.entries.retain(|&(ef, el), _| el <= first || ef >= last);
+        COLD_TRACK_COUNT.store(state.entries.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// 批量解除并清理与 `runs`（客体字节区间）重叠的冷护栏及未晋升追踪条目（整批至多持 `COLD_WATCH` 一次）。
+fn disarm_cold_runs_batch(runs: &[(usize, usize)], restore_protect: bool) {
+    if runs.is_empty() {
+        return;
+    }
+    let armed_any = COLD_ARMED_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0;
+    let track_any = COLD_TRACK_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0;
+    if !armed_any && !track_any {
+        return;
+    }
+    let mut page_runs: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for &(at, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        let first = at / BLOCK;
+        let last = at.saturating_add(len).div_ceil(BLOCK);
+        if first < last {
+            page_runs.push((first, last));
+        }
+    }
+    if page_runs.is_empty() {
+        return;
+    }
+    let armed_hit = armed_any && page_runs.iter().any(|&(f, l)| COLD_ARMED.any(f, l));
+    if !armed_hit && !track_any {
+        return;
+    }
+    let mut state = COLD_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if armed_hit {
+        let mut removed: Vec<(usize, usize)> = Vec::new();
+        state.armed_runs.retain(|&(rf, rl)| {
+            if page_runs.iter().any(|&(f, l)| rf < l && f < rl) {
+                removed.push((rf, rl));
+                false
+            } else {
+                true
+            }
+        });
+        for &(rf, rl) in &removed {
+            (rf..rl).for_each(|b| COLD_CLEAN.clear(b));
+            if restore_protect {
+                restore_rw_pages(rf, rl);
+            }
+            (rf..rl).for_each(|b| COLD_ARMED.clear(b));
+        }
+        COLD_ARMED_COUNT.store(state.armed_runs.len(), std::sync::atomic::Ordering::Release);
+    }
+    if track_any {
+        state
+            .entries
+            .retain(|&(ef, el), _| !page_runs.iter().any(|&(f, l)| ef < l && f < el));
+        COLD_TRACK_COUNT.store(state.entries.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// `title_memory_freed` 专用清理：`len == 0` 时沿保留区末尾解除并清除全部冷护栏状态。
+fn disarm_cold_for_free(at: usize, len: usize) {
+    if COLD_ARMED_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0
+        && COLD_TRACK_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0
+    {
+        return;
+    }
+    if len != 0 {
+        disarm_cold_pages(at / PAGE, at.saturating_add(len).div_ceil(PAGE), true, false, true);
+        return;
+    }
+    let end = allocation_end(at, at);
+    if end > at {
+        disarm_cold_pages(at / PAGE, end.div_ceil(PAGE), true, false, true);
+    } else {
+        let first = at / PAGE;
+        disarm_cold_pages(first, first.saturating_add(1), false, false, true);
+    }
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -1524,42 +1973,76 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if dedup.is_empty() {
         return;
     }
-    let resolved = resolve_watched_reservations(&dedup);
-    let runs = plan_watched_runs(&resolved);
-    if runs.is_empty() {
+    let cold_on = cold_watch_on();
+    let mut asked: Vec<(usize, usize)> = Vec::new();
+    let mut active_dedup: Vec<(usize, usize)> = Vec::new();
+    let query_dedup: &[(usize, usize)] =
+        if cold_on && COLD_ARMED_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            active_dedup.reserve(dedup.len());
+            for &(first, last) in &dedup {
+                if COLD_CLEAN.all(first, last) {
+                    // 不写入 `j.ahead`：后续 `writes()`/`nothing_new()`/`asked()` 直接按瞬时原子 `COLD_CLEAN`
+                    // 零锁跳过内核调用，且若在提交期间被任意写入唤醒则立即可见并回落 `kernel_written`，零漏写。
+                    #[cfg(test)]
+                    TEST_COLD_HITS.with(|c| c.set(c.get() + 1));
+                } else {
+                    active_dedup.push((first, last));
+                }
+            }
+            &active_dedup
+        } else {
+            &dedup
+        };
+    let mut written: Vec<(usize, u16)> = Vec::new();
+    if !query_dedup.is_empty() {
+        let resolved = resolve_watched_reservations(query_dedup);
+        let runs = plan_watched_runs(&resolved);
+        if !runs.is_empty() {
+            // 整趟持有一把 `Asking::hold_all()`，避免合并区间与单区间分两趟反复抢 `JOURNAL` 写锁。
+            let _all = Asking::hold_all();
+            asked.reserve(runs.len());
+            let (mut alone_asked, mut alone_empty) = (0u64, 0u64);
+            let mut outcomes: Vec<ColdOutcome> = Vec::new();
+            let total_pages: usize = runs
+                .iter()
+                .map(|r| resolved[r.end - 1].1.saturating_sub(resolved[r.start].0))
+                .sum();
+            for part in spread_each(runs.len(), total_pages, |r| {
+                let mut out = AskRunOut::default();
+                ask_run_unified(&resolved[runs[r].clone()], cold_on, &mut out);
+                out
+            }) {
+                asked.extend(part.asked);
+                written.extend(part.written);
+                alone_asked += part.alone_asked;
+                alone_empty += part.alone_empty;
+                outcomes.extend(part.outcomes);
+            }
+            if alone_asked > 0 {
+                crate::phase2_prof::inc_by(crate::phase2_prof::c::WATCH_ALONE_ASKED, alone_asked);
+            }
+            if alone_empty > 0 {
+                crate::phase2_prof::inc_by(crate::phase2_prof::c::WATCH_ALONE_EMPTY, alone_empty);
+            }
+            // 在仍持有 `Asking::hold_all()` 时晋升达到连续空问阈值的冷静态区间；若晋升窗口捕获并发写入则并入本趟 `written`。
+            if cold_on && !outcomes.is_empty() {
+                for (cf, cl) in record_cold_outcomes(&outcomes) {
+                    if let Some(extra_pages) = arm_cold_range(cf, cl) {
+                        written.extend(extra_pages);
+                    }
+                }
+            }
+        }
+    }
+    if asked.is_empty() {
         return;
-    }
-    // 整趟持有一把 `Asking::hold_all()`，避免合并区间与单区间分两趟反复抢 `JOURNAL` 写锁。
-    let _all = Asking::hold_all();
-    let (mut asked, mut written) = (Vec::with_capacity(runs.len()), Vec::new());
-    let (mut alone_asked, mut alone_empty) = (0u64, 0u64);
-    let total_pages: usize = runs
-        .iter()
-        .map(|r| resolved[r.end - 1].1.saturating_sub(resolved[r.start].0))
-        .sum();
-    for (a, w, aa, ae) in spread_each(runs.len(), total_pages, |r| {
-        let (mut a, mut w) = (Vec::new(), Vec::new());
-        let (mut aa, mut ae) = (0u64, 0u64);
-        ask_run_unified(&resolved[runs[r].clone()], &mut a, &mut w, &mut aa, &mut ae);
-        (a, w, aa, ae)
-    }) {
-        asked.extend(a);
-        written.extend(w);
-        alone_asked += aa;
-        alone_empty += ae;
-    }
-    if alone_asked > 0 {
-        crate::phase2_prof::inc_by(crate::phase2_prof::c::WATCH_ALONE_ASKED, alone_asked);
-    }
-    if alone_empty > 0 {
-        crate::phase2_prof::inc_by(crate::phase2_prof::c::WATCH_ALONE_EMPTY, alone_empty);
     }
     note_hot(&written);
     if port_journal() {
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
-        j.kept = !asked.is_empty();
+        j.kept = true;
         j.ahead.set(asked);
         return;
     }
@@ -1569,7 +2052,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.notes.note(page, parts, now);
     }
-    j.kept = !asked.is_empty();
+    j.kept = true;
     j.ahead.set(asked);
 }
 
@@ -1700,6 +2183,9 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    if len != 0 {
+        disarm_cold_pages(at / PAGE, at.saturating_add(len).div_ceil(PAGE), true, true, false);
+    }
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {
@@ -1755,48 +2241,101 @@ fn ask_run(pieces: &[(usize, usize, ResolvedRes)], asked: &mut Vec<(usize, usize
     ask_run(b, asked, written);
 }
 
+#[derive(Default)]
+struct AskRunOut {
+    asked: Vec<(usize, usize)>,
+    written: Vec<(usize, u16)>,
+    alone_asked: u64,
+    alone_empty: u64,
+    outcomes: Vec<ColdOutcome>,
+}
+
 /// 统一执行单个批次（含单区间与合并区间）的 `GetWriteWatch`；
 /// 合并查询若意外失败则立即失效对应保留区缓存并二分回退至单区间，保证零漏问。
 fn ask_run_unified(
     pieces: &[(usize, usize, ResolvedRes)],
-    asked: &mut Vec<(usize, usize)>,
-    written: &mut Vec<(usize, u16)>,
-    alone_asked: &mut u64,
-    alone_empty: &mut u64,
+    track_cold: bool,
+    out: &mut AskRunOut,
 ) {
     if pieces.is_empty() {
         return;
     }
     if pieces.len() == 1 {
-        let (first, last, _) = pieces[0];
-        *alone_asked += 1;
+        let (first, last, res) = pieces[0];
+        out.alone_asked += 1;
         #[cfg(feature = "diagnostics")]
         let asking = std::time::Instant::now();
         let found = kernel_written(first, last);
         #[cfg(feature = "diagnostics")]
         alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
         if let Some(pages) = found {
-            if pages.is_empty() {
-                *alone_empty += 1;
+            let empty = pages.is_empty();
+            if empty {
+                out.alone_empty += 1;
             }
-            written.extend(pages);
-            asked.push((first, last));
+            if track_cold && matches!(res, ResolvedRes::Watched(_)) && last - first <= COLD_MAX_PAGES {
+                out.outcomes.push(ColdOutcome { first, last, empty });
+            }
+            out.written.extend(pages);
+            out.asked.push((first, last));
         } else {
             invalidate_watched_res_pages(first, last);
+            disarm_cold_pages(first, last, false, false, true);
         }
         return;
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     if let Some(pages) = kernel_written(first, last) {
-        written.extend(pages);
-        asked.push((first, last));
+        if track_cold {
+            if pages.is_empty() {
+                for &(pf, pl, pr) in pieces {
+                    let span = pl.saturating_sub(pf);
+                    if matches!(pr, ResolvedRes::Watched(_))
+                        && (COLD_MULTI_MIN_PAGES..=COLD_MAX_PAGES).contains(&span)
+                    {
+                        out.outcomes.push(ColdOutcome {
+                            first: pf,
+                            last: pl,
+                            empty: true,
+                        });
+                    }
+                }
+            } else {
+                // `GetWriteWatch` 返回地址按页升序；按双指针扫描每个 `>= 256 KiB` 切片是否命中脏页。
+                let sorted = pages.is_sorted_by_key(|&(p, _)| p);
+                let mut cursor = 0usize;
+                for &(pf, pl, pr) in pieces {
+                    let span = pl.saturating_sub(pf);
+                    if !matches!(pr, ResolvedRes::Watched(_))
+                        || !(COLD_MULTI_MIN_PAGES..=COLD_MAX_PAGES).contains(&span)
+                    {
+                        continue;
+                    }
+                    let empty = if sorted {
+                        while cursor < pages.len() && pages[cursor].0 < pf {
+                            cursor += 1;
+                        }
+                        pages.get(cursor).is_none_or(|&(p, _)| p >= pl)
+                    } else {
+                        !pages.iter().any(|&(p, _)| (pf..pl).contains(&p))
+                    };
+                    out.outcomes.push(ColdOutcome {
+                        first: pf,
+                        last: pl,
+                        empty,
+                    });
+                }
+            }
+        }
+        out.written.extend(pages);
+        out.asked.push((first, last));
         return;
     }
     invalidate_watched_res_pages(first, last);
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run_unified(a, asked, written, alone_asked, alone_empty);
-    ask_run_unified(b, asked, written, alone_asked, alone_empty);
+    ask_run_unified(a, track_cold, out);
+    ask_run_unified(b, track_cold, out);
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -1807,7 +2346,14 @@ fn ask_run_unified(
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
+    if j.ahead.holds(first, last) {
+        return Some((j.ahead_asked, j.notes.range(first, last)));
+    }
+    if cold_clean_range(first, last) {
+        let held = j.notes.hold(shards_of(first, last), false);
+        return Some((next_asking(), held.range(first, last)));
+    }
+    None
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -1839,6 +2385,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             tally(2, 1);
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
+        return Some(fresh());
+    }
+    if cold_clean_range(first, last) {
         return Some(fresh());
     }
     // Renderer port #6: view memory, which the kernel would refuse, and the
@@ -1961,7 +2510,7 @@ fn page_parts_mask(page: usize, start: usize, end: usize) -> u16 {
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
+    let known = published(start, end) || cold_clean_range(first, last);
     #[cfg(feature = "diagnostics")]
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
@@ -2771,6 +3320,9 @@ fn placeholder(block: usize) -> bool {
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     invalidate_watched_res(at, len);
+    if len != 0 {
+        disarm_cold_pages(at / PAGE, at.saturating_add(len).div_ceil(PAGE), true, false, true);
+    }
     forget_holes(at, len);
     if len == 0 || !known_holes() {
         return;
@@ -3996,6 +4548,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
+    disarm_cold_pages(at / BLOCK, last, true, true, false);
     if !light() || PROTECTED.any(at / BLOCK, last) {
         let g = guards_timed();
         let opened = open(&g, at, at.saturating_add(len));
@@ -4055,6 +4608,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     {
         let mut g = guards_timed();
         open(&g, at, at.saturating_add(len));
+        disarm_cold_pages(first, last, true, true, false);
         crate::census::disarm(at, len);
         if len != 0 {
             // Nothing known of them stands while they are left alone.
@@ -4081,6 +4635,7 @@ pub(crate) fn census_arm(f: impl FnOnce(&dyn Fn(usize) -> bool)) {
     let busy = |at: usize| {
         let block = at / BLOCK;
         PROTECTED.any(block, block + 1)
+            || COLD_ARMED.any(block, block + 1)
             || g.protected.contains(block)
             || g.kernel.iter().any(|&(first, last)| (first..last).contains(&block))
     };
@@ -4150,8 +4705,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
-    let mode = page_writes();
     let end = at.saturating_add(len);
+    disarm_cold_pages(at / BLOCK, end.div_ceil(BLOCK), true, true, false);
+    let mode = page_writes();
     if pages {
         WRITTEN[0].fetch_add(1, Relaxed);
         WRITTEN[1].fetch_add(len as u64, Relaxed);
@@ -4491,6 +5047,7 @@ pub fn title_memory_remapped_batch(runs: &[(usize, usize)]) {
         return;
     }
     invalidate_watched_res_batch(runs);
+    disarm_cold_runs_batch(runs, true);
     bump_remap_epoch();
     for &(at, len) in runs {
         crate::host::card_steps::invalidate_mapped_range(at, len);
@@ -4522,6 +5079,7 @@ pub fn title_memory_unmapping_batch(runs: &[(usize, usize)]) {
         return;
     }
     invalidate_watched_res_batch(runs);
+    disarm_cold_runs_batch(runs, false);
     bump_remap_epoch();
     for &(at, len) in runs {
         crate::host::card_steps::invalidate_mapped_range(at, len);
@@ -4568,6 +5126,7 @@ pub fn title_memory_unmapping_batch(runs: &[(usize, usize)]) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     invalidate_watched_res(at, len);
+    disarm_cold_for_free(at, len);
     bump_remap_epoch();
     crate::host::card_steps::invalidate_mapped_range(at, len);
     if len != 0 {
@@ -4733,9 +5292,10 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
-        // A fault of our own copies (`crate::safecopy`): whatever it is, if
+        // A fault of our own copies (`crate::safecopy`, `crate::shadow`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
-        let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
+        let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize)
+            .or_else(|| crate::shadow::failing_exit(r.ExceptionAddress as usize));
         // SAFETY: as above.
         let context = unsafe { (*info).ContextRecord };
         let fail = move |exit: usize| {
@@ -4768,6 +5328,9 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        if COLD_ARMED.any(block, block + 1) && open_cold_faulted(block) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -7282,5 +7845,165 @@ mod rearm_tests {
         // 2 批大跨度（>= 16 MiB）走并行无锁路径同样保序完整。
         let two_big: Vec<usize> = spread_each_with(true, 2, SPREAD_MIN_PAGES, |i| i * 100 + 7);
         assert_eq!(two_big, vec![7, 107]);
+    }
+
+    #[test]
+    fn cold_watch_suppresses_empty_watch_alone_wakes_on_real_write_and_respects_ahead_gap() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        assert_eq!(AHEAD_GAP * PAGE, 8 << 20, "AHEAD_GAP 必须严格锁定为 8 MiB");
+
+        // 两个独立 `MEM_WRITE_WATCH` 保留区：`r_cold`（256 KiB，静止）与 `r_hot`（128 KiB，每轮写入）。
+        // SAFETY: 独立测试分配并在末尾释放。
+        let r_cold = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        let r_hot = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(r_cold != 0 && r_hot != 0);
+
+        // 先触摸并清空初始脏位。
+        // SAFETY: 本测试已提交内存。
+        unsafe {
+            std::ptr::write_bytes(r_cold as *mut u8, 0x11, 4 * PAGE);
+            std::ptr::write_bytes(r_hot as *mut u8, 0x22, 2 * PAGE);
+        }
+        ask_once(&[(r_cold, r_cold + 4 * PAGE), (r_hot, r_hot + 2 * PAGE)]);
+        ask_once_end();
+
+        let cold_first = r_cold / PAGE;
+        let cold_last = cold_first + 4;
+        let hot_first = r_hot / PAGE;
+        let hot_last = hot_first + 2;
+
+        // 连续 `COLD_STREAK_THRESHOLD` 轮：`r_hot` 每轮写入、`r_cold` 静止空问。
+        for round in 0..COLD_STREAK_THRESHOLD {
+            // SAFETY: 已提交内存。
+            unsafe { ((r_hot + 16) as *mut u16).write_volatile(round) };
+            ask_once(&[(r_cold, r_cold + 4 * PAGE), (r_hot, r_hot + 2 * PAGE)]);
+            ask_once_end();
+        }
+        assert!(
+            COLD_CLEAN.all(cold_first, cold_last),
+            "连续空问达阈值的静止 watch_alone 区间应晋升为 COLD_CLEAN"
+        );
+        assert!(
+            !COLD_ARMED.any(hot_first, hot_last),
+            "持续写入的热区间不得进入冷护栏"
+        );
+
+        // 稳态阶段连续 5 次 `ask_once` 必须全部命中 `COLD_CLEAN` 零系统调用跳过。
+        TEST_COLD_HITS.with(|c| c.set(0));
+        for _ in 0..5 {
+            ask_once(&[(r_cold, r_cold + 4 * PAGE)]);
+            assert!(
+                COLD_CLEAN.all(cold_first, cold_last),
+                "无写入期间冷护栏应持续有效"
+            );
+            ask_once_end();
+        }
+        assert_eq!(TEST_COLD_HITS.with(std::cell::Cell::get), 5);
+
+        // 冷->热真实写入（提交进行中竞态验证）：
+        // 先跑一次混合 `ask_once(&[r_cold, r_hot])` 让 `j.kept == true`；随后在不结束提交（未调 `ask_once_end`）
+        // 的状态下直接写入 `r_cold`，验证 `j.ahead` 绝不掩盖冷醒写入，紧接着调 `writes()` 即立即可见脏页。
+        let (before_write, _) = writes(r_cold, r_cold + 4 * PAGE, false).expect("cold range still watched");
+        ask_once(&[(r_cold, r_cold + 4 * PAGE), (r_hot, r_hot + 2 * PAGE)]);
+        let target_addr = r_cold + 2 * PAGE + 128;
+        // SAFETY: 已提交内存；由 `on_write` VEH 透明恢复 `PAGE_READWRITE` 后完成写入。
+        unsafe { (target_addr as *mut u32).write_volatile(0x55AA_1234) };
+        assert_eq!(
+            // SAFETY: 同上。
+            unsafe { (target_addr as *const u32).read_volatile() },
+            0x55AA_1234
+        );
+        assert!(
+            !COLD_CLEAN.any(cold_first, cold_last) && !COLD_ARMED.any(cold_first, cold_last),
+            "单次写故障须整段解除冷护栏，杜绝后续邻页连续故障"
+        );
+        let (_after_write, written) = writes(r_cold, r_cold + 4 * PAGE, false).expect("watched after mid-submit wake");
+        assert!(
+            written.iter().any(|&(p, stamp)| p == cold_first + 2 && stamp > before_write),
+            "提交中冷->热写唤醒后绝不得被 j.ahead 掩盖，必须立即捕获脏页"
+        );
+        ask_once_end();
+
+        // 唤醒 1 次后需指数退避（2x 阈值）才再晋升；再醒第 2 次后达到 `COLD_MAX_WAKES` 永久退出冷护栏。
+        for _ in 0..COLD_STREAK_THRESHOLD {
+            ask_once(&[(r_cold, r_cold + 4 * PAGE)]);
+            ask_once_end();
+        }
+        assert!(
+            !COLD_ARMED.any(cold_first, cold_last),
+            "首次唤醒后未满 2x 退避阈值不得过早重武装"
+        );
+        for _ in 0..COLD_STREAK_THRESHOLD {
+            ask_once(&[(r_cold, r_cold + 4 * PAGE)]);
+            ask_once_end();
+        }
+        assert!(COLD_CLEAN.all(cold_first, cold_last), "满 2x 退避阈值后允许再次武装");
+
+        // 第 2 次唤醒后永久退出冷护栏。
+        // SAFETY: 同上。
+        unsafe { ((r_cold + 64) as *mut u32).write_volatile(0x9988_7766) };
+        assert!(!COLD_ARMED.any(cold_first, cold_last));
+        for _ in 0..(COLD_STREAK_THRESHOLD * 4) {
+            ask_once(&[(r_cold, r_cold + 4 * PAGE)]);
+            ask_once_end();
+        }
+        assert!(
+            !COLD_ARMED.any(cold_first, cold_last),
+            "达到 COLD_MAX_WAKES 上限后必须永久退出冷护栏"
+        );
+
+        // `kernel_writing` 生命周期校验：内核写前必须立即恢复 `PAGE_READWRITE`。
+        // SAFETY: 独立测试分配并在末尾释放。
+        let r_life = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(r_life, 0);
+        // SAFETY: 已提交内存。
+        unsafe { std::ptr::write_bytes(r_life as *mut u8, 0x33, 2 * PAGE) };
+        ask_once(&[(r_life, r_life + 2 * PAGE)]);
+        ask_once_end();
+        for _ in 0..COLD_STREAK_THRESHOLD {
+            ask_once(&[(r_life, r_life + 2 * PAGE)]);
+            ask_once_end();
+        }
+        assert!(COLD_CLEAN.all(r_life / PAGE, r_life / PAGE + 2));
+        {
+            let _kw = kernel_writing(r_life, 2 * PAGE);
+            assert!(!COLD_ARMED.any(r_life / PAGE, r_life / PAGE + 2));
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: 有效输出结构体指针。
+            assert_ne!(unsafe { VirtualQuery(r_life as *const _, &mut info, size_of_val(&info)) }, 0);
+            assert_eq!(info.Protect, PAGE_READWRITE, "kernel_writing 必须先恢复 PAGE_READWRITE");
+        }
+
+        // 清理全部测试分配与冷追踪状态。
+        title_memory_freed(r_cold, 0);
+        title_memory_freed(r_hot, 0);
+        title_memory_freed(r_life, 0);
+        // SAFETY: 释放测试分配。
+        unsafe {
+            VirtualFree(r_cold as *mut _, 0, MEM_RELEASE);
+            VirtualFree(r_hot as *mut _, 0, MEM_RELEASE);
+            VirtualFree(r_life as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

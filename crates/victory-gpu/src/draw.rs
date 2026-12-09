@@ -465,10 +465,22 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+/// 单调递增的 `State` 复位世代号（从 1 起步，确保零初始化的缓存条目 `state_gen == 0` 绝不误命中）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ResetGen(u64);
+
+impl Default for ResetGen {
+    #[inline]
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
 /// Direct-mapped cache entry for an SRV direct-table slot already mirrored,
 /// marked readable, and tabled at `epoch` for `tested_depth` in this list.
 #[derive(Clone, Copy, Default)]
 struct DirectSrvEntry {
+    state_gen: u64,
     handle: u64,
     words: [u32; 3],
     tested_depth: usize,
@@ -480,70 +492,42 @@ struct DirectSrvEntry {
 /// at `epoch` for `tested_depth` in this list (shared across pipelines/tables).
 #[derive(Clone, Copy, Default)]
 struct SrvReadableEntry {
+    state_gen: u64,
     words: [u32; 3],
     tested_depth: usize,
     epoch: u64,
     depth_hit: bool,
 }
 
-/// Direct-mapped cache entry for a non-aliased texture SRV already prepared
-/// (`upload_from_with` + `twin_use_with` + `ensure_state_with`) on this list
-/// at `write_epoch` and `tex_epoch`.
-#[derive(Clone, Copy, Default)]
-struct TexSrvReadyEntry {
-    resource: usize,
-    first_mip: u32,
-    is_tested_depth: bool,
-    tex_epoch: u64,
-    write_epoch: u64,
+/// 提交后由 `list::Detached` 持有的动态描述符槽位批句柄（与 `State` 解耦，
+/// 令 `State` 及其缓存与容器永久驻留 `List` 复用容量，不再整坨移入 `retire`）。
+#[derive(Default)]
+pub(crate) struct DetachedTables {
+    dynamic: Vec<(usize, u32, u32)>,
 }
 
-/// Pre-resolved target cached by `DirectSrvCache` for direct-table UAV slots
-/// (skips `host.mirror`, `view_at`, `placed_texture`, `buffer_copy`, and `slot_tabled`
-/// while strictly replaying UAV write tracking and state barriers).
-#[derive(Clone, Default)]
-enum DirectUavTarget {
-    #[default]
-    None,
-    Buffer {
-        shadow: std::sync::Weak<crate::shadow::Shadow>,
-        address: u64,
-        len: u64,
-        lookup_addr: u64,
-        epochs: (u64, u64, u64),
-    },
-    Texture {
-        resource: usize,
-        epoch: u64,
-    },
+impl DetachedTables {
+    /// 列表在 GPU 落地后立即归还动态描述符槽位（无需等待 `bury_lag` 延迟）。
+    pub(crate) fn release(&mut self) {
+        if !self.dynamic.is_empty() {
+            crate::descriptor::release_dynamic_batch(&self.dynamic);
+            self.dynamic.clear();
+        }
+    }
 }
 
-#[derive(Clone, Default)]
-struct DirectUavEntry {
-    handle: u64,
-    words: [u32; 3],
-    epoch: u64,
-    target: DirectUavTarget,
+impl Drop for DetachedTables {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
-
-enum DirectUavHit {
-    Buffer {
-        shadow: std::sync::Arc<crate::shadow::Shadow>,
-        address: u64,
-        len: u64,
-    },
-    Texture(usize),
-}
-
-const DIRECT_UAV_SLOTS: usize = 512;
 
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
     direct_srv: Option<Box<[DirectSrvEntry]>>,
-    direct_uav: Option<Box<[DirectUavEntry]>>,
     srv_readable: Option<Box<[SrvReadableEntry]>>,
-    tex_srv_ready: Option<Box<[TexSrvReadyEntry]>>,
+    reset_gen: ResetGen,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -683,6 +667,41 @@ impl State {
         Some(first)
     }
 
+    /// 推进单调复位世代号使 `direct_srv`/`srv_readable` O(1) 逻辑失效；极罕见回绕至 0 时清零数组兜底。
+    #[inline]
+    fn advance_reset_gen(&mut self) {
+        let next = self.reset_gen.0.wrapping_add(1);
+        if next == 0 {
+            self.reset_gen = ResetGen(1);
+            if let Some(cache) = &mut self.direct_srv {
+                cache.fill(DirectSrvEntry::default());
+            }
+            if let Some(cache) = &mut self.srv_readable {
+                cache.fill(SrvReadableEntry::default());
+            }
+        } else {
+            self.reset_gen = ResetGen(next);
+        }
+    }
+
+    /// 仅摘取动态描述符槽位交给 `list::Detached` 保活至 GPU 落地，
+    /// 原位清空本轮录制的临时引用并保留 `State` 全部堆缓存与容器容量。
+    pub(crate) fn take_dynamic(&mut self) -> DetachedTables {
+        self.dynamic_slab = None;
+        let dynamic = std::mem::take(&mut self.dynamic);
+        self.fresh_tables.clear();
+        self.cbv_pages.clear();
+        self.cbv_refresh_epoch = (0, 0);
+        self.scratch_base = (0, 0);
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.window = None;
+        self.batch = None;
+        self.advance_reset_gen();
+        self.tables_gone = true;
+        DetachedTables { dynamic }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -709,6 +728,7 @@ impl State {
         self.scratch_base = (0, 0);
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.advance_reset_gen();
         self.tables_gone = true;
     }
 }
@@ -2572,9 +2592,112 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 }
 
 impl State {
+    /// 零分配 O(1) 原地复位：以 `reset_gen` 世代戳令 `direct_srv`/`srv_readable` 逻辑失效，
+    /// 保留全部堆缓存与容器容量，并通过无通配符字段解构由编译器保证所有录制态字段彻底清零、零跨帧串态。
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
-        self.pipeline = pipeline as usize;
+        self.advance_reset_gen();
+        self.clear_host_roots(None);
+        let Self {
+            direct_srv: _,
+            srv_readable: _,
+            reset_gen: _,
+            pipeline: state_pipeline,
+            heaps,
+            graphics,
+            compute,
+            vertex,
+            index,
+            targets,
+            depth,
+            depth_state,
+            topology,
+            topology_set,
+            target_handles,
+            depth_handle,
+            targets_set,
+            incompatible_depth_target,
+            host_targets,
+            viewports,
+            scissors,
+            blend,
+            stencil,
+            depth_bounds,
+            window,
+            batch,
+            fenced,
+            #[cfg(feature = "diagnostics")]
+            user,
+            ambient_tables,
+            host_pipeline,
+            host_roots: _,
+            host_root_val: _,
+            host_root_consts: _,
+            vb_dirty,
+            ib_dirty,
+            host_vb_mask,
+            host_vb_epoch,
+            host_ib_epoch,
+            host_ib_valid,
+            host_heaps,
+            host_heaps_set,
+            fresh_tables,
+            cbv_refresh_epoch,
+            cbv_pages,
+            dynamic,
+            dynamic_slab,
+            root_srv_slots,
+            root_uav_slots,
+            tables_gone,
+            scratch_base,
+        } = self;
+        *state_pipeline = pipeline as usize;
+        *heaps = [0; 2];
+        graphics.clear();
+        compute.clear();
+        *vertex = [VertexView::default(); 32];
+        *index = IndexView::default();
+        targets.clear();
+        *depth = 0;
+        *depth_state = 0;
+        *topology = 0;
+        *topology_set = false;
+        target_handles.clear();
+        *depth_handle = 0;
+        *targets_set = false;
+        *incompatible_depth_target = false;
+        *host_targets = None;
+        viewports.clear();
+        scissors.clear();
+        *blend = None;
+        *stencil = None;
+        *depth_bounds = None;
+        *window = None;
+        *batch = None;
+        *fenced = false;
+        #[cfg(feature = "diagnostics")]
+        user.clear();
+        ambient_tables.clear();
+        *host_pipeline = 0;
+        *vb_dirty = false;
+        *ib_dirty = false;
+        *host_vb_mask = 0;
+        *host_vb_epoch = 0;
+        *host_ib_epoch = 0;
+        *host_ib_valid = false;
+        *host_heaps = [0; 2];
+        *host_heaps_set = false;
+        fresh_tables.clear();
+        *cbv_refresh_epoch = (0, 0);
+        cbv_pages.clear();
+        *dynamic_slab = None;
+        if !dynamic.is_empty() {
+            crate::descriptor::release_dynamic_batch(dynamic);
+            dynamic.clear();
+        }
+        root_srv_slots.clear();
+        root_uav_slots.clear();
+        *tables_gone = false;
+        *scratch_base = (0, 0);
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -5500,7 +5623,8 @@ impl State {
         let cache = self.srv_readable.as_ref()?;
         let slot = ((words[1] ^ words[2].wrapping_mul(0x9E37_79B1)) as usize) & 1023;
         let e = &cache[slot];
-        if e.words == words
+        if e.state_gen == self.reset_gen.0
+            && e.words == words
             && e.tested_depth == tested_depth
             && e.epoch == epoch
             && crate::descriptor::is_view_live(words[1], words[2])
@@ -5513,201 +5637,12 @@ impl State {
 
     #[inline]
     fn note_srv_readable(&mut self, words: [u32; 3], tested_depth: usize, epoch: u64, depth_hit: bool) {
+        let state_gen = self.reset_gen.0;
         let cache = self
             .srv_readable
             .get_or_insert_with(|| vec![SrvReadableEntry::default(); 1024].into_boxed_slice());
         let slot = ((words[1] ^ words[2].wrapping_mul(0x9E37_79B1)) as usize) & 1023;
-        cache[slot] = SrvReadableEntry { words, tested_depth, epoch, depth_hit };
-    }
-
-    #[inline]
-    fn tex_srv_ready_hit(
-        &self,
-        resource: usize,
-        first_mip: u32,
-        is_tested_depth: bool,
-        tex_epoch: u64,
-        write_epoch: u64,
-    ) -> bool {
-        let Some(cache) = self.tex_srv_ready.as_ref() else {
-            return false;
-        };
-        let e = &cache[tex_srv_ready_slot(resource, first_mip, is_tested_depth)];
-        e.resource == resource
-            && e.first_mip == first_mip
-            && e.is_tested_depth == is_tested_depth
-            && e.tex_epoch == tex_epoch
-            && e.write_epoch == write_epoch
-    }
-
-    #[inline]
-    fn note_tex_srv_ready(
-        &mut self,
-        resource: usize,
-        first_mip: u32,
-        is_tested_depth: bool,
-        tex_epoch: u64,
-        write_epoch: u64,
-    ) {
-        let cache = self
-            .tex_srv_ready
-            .get_or_insert_with(|| vec![TexSrvReadyEntry::default(); 1024].into_boxed_slice());
-        let slot = tex_srv_ready_slot(resource, first_mip, is_tested_depth);
-        cache[slot] = TexSrvReadyEntry {
-            resource,
-            first_mip,
-            is_tested_depth,
-            tex_epoch,
-            write_epoch,
-        };
-    }
-
-    #[inline]
-    fn readable_texture_srv_cached(&mut self, list: &HostList, resource: usize, first_mip: u32) {
-        let (tested, _) = TESTED_DEPTH.get();
-        let is_tested_depth = tested != 0 && tested == resource;
-        let tex_epoch = crate::resource::tex_desc_epoch(resource);
-        let epoch = list.write_epoch();
-        if self.tex_srv_ready_hit(resource, first_mip, is_tested_depth, tex_epoch, epoch) {
-            if is_tested_depth {
-                TESTED_DEPTH.set((tested, true));
-            }
-            return;
-        }
-        if readable_texture_srv_core(list, resource, first_mip) {
-            let post_tex_epoch = crate::resource::tex_desc_epoch(resource);
-            let post_epoch = list.write_epoch();
-            self.note_tex_srv_ready(resource, first_mip, is_tested_depth, post_tex_epoch, post_epoch);
-        }
-    }
-
-    #[inline]
-    fn direct_uav_hit(
-        &self,
-        slot: usize,
-        handle: u64,
-        words: [u32; 3],
-        quick_made: bool,
-        is_live: bool,
-    ) -> Option<(DirectUavHit, u64)> {
-        if !quick_made || !is_live {
-            return None;
-        }
-        let cache = self.direct_uav.as_ref()?;
-        let e = &cache[slot];
-        if e.handle != handle || e.words != words {
-            return None;
-        }
-        let hit = match &e.target {
-            DirectUavTarget::Buffer { shadow, address, len, lookup_addr, epochs } => {
-                if crate::shadow::buffer_epochs(*lookup_addr) != *epochs {
-                    return None;
-                }
-                let sh = shadow.upgrade()?;
-                if sh.is_invalidated() {
-                    return None;
-                }
-                DirectUavHit::Buffer { shadow: sh, address: *address, len: *len }
-            }
-            DirectUavTarget::Texture { resource, epoch } => {
-                if crate::resource::tex_desc_epoch(*resource) != *epoch {
-                    return None;
-                }
-                DirectUavHit::Texture(*resource)
-            }
-            DirectUavTarget::None => return None,
-        };
-        Some((hit, e.epoch))
-    }
-
-    #[inline]
-    fn readable_cached(&mut self, list: &HostList, kind: ResourceType, view: &View) {
-        let _ = readable_and_cache_inner(Some(self), list, kind, [0; 3], view);
-    }
-
-    #[inline]
-    fn readable_and_cache(
-        &mut self,
-        list: &HostList,
-        kind: ResourceType,
-        words: [u32; 3],
-        view: &View,
-    ) -> (Option<UavAction>, Option<CachedStaticEntry>) {
-        readable_and_cache_inner(Some(self), list, kind, words, view)
-    }
-
-    fn readable_resolved(
-        &mut self,
-        list: &HostList,
-        kind: ResourceType,
-        target: &crate::descriptor::host::ResolvedTarget,
-    ) -> Option<UavAction> {
-        let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
-        match target {
-            crate::descriptor::host::ResolvedTarget::Buffer { shadow, address, len } => {
-                let sh = shadow.upgrade()?;
-                sh.refresh(list, *address, *len);
-                if kind == ResourceType::Uav {
-                    replay_buffer_uav(list, &sh, *address, *len);
-                    return Some(UavAction::Buffer {
-                        shadow: shadow.clone(),
-                        address: *address,
-                        len: *len,
-                    });
-                }
-                None
-            }
-            crate::descriptor::host::ResolvedTarget::Texture { resource, first_mip, unordered } => {
-                if !*unordered && kind == ResourceType::Srv {
-                    self.readable_texture_srv_cached(list, *resource, *first_mip);
-                    None
-                } else if *unordered && kind == ResourceType::Uav {
-                    replay_texture_uav(list, *resource);
-                    Some(UavAction::Texture(*resource))
-                } else {
-                    None
-                }
-            }
-            crate::descriptor::host::ResolvedTarget::None => None,
-        }
-    }
-
-    fn replay_cached_static_entry(&mut self, list: &HostList, entry: &CachedStaticEntry) -> Option<Option<UavAction>> {
-        if !cached_static_target_valid(entry) {
-            return None;
-        }
-        match &entry.target {
-            CachedStaticTarget::Buffer { shadow, address, len, .. } => {
-                let sh = shadow.upgrade()?;
-                if sh.is_invalidated() {
-                    return None;
-                }
-                let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
-                sh.refresh(list, *address, *len);
-                if entry.kind == ResourceType::Uav {
-                    replay_buffer_uav(list, &sh, *address, *len);
-                    Some(Some(UavAction::Buffer {
-                        shadow: shadow.clone(),
-                        address: *address,
-                        len: *len,
-                    }))
-                } else {
-                    Some(None)
-                }
-            }
-            CachedStaticTarget::Texture { resource, first_mip, unordered, .. } => {
-                let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
-                if !*unordered && entry.kind == ResourceType::Srv {
-                    self.readable_texture_srv_cached(list, *resource, *first_mip);
-                    Some(None)
-                } else if *unordered && entry.kind == ResourceType::Uav {
-                    replay_texture_uav(list, *resource);
-                    Some(Some(UavAction::Texture(*resource)))
-                } else {
-                    None
-                }
-            }
-        }
+        cache[slot] = SrvReadableEntry { state_gen, words, tested_depth, epoch, depth_hit };
     }
 
     #[inline]
@@ -5764,7 +5699,8 @@ impl State {
                     & 1023;
                 if let Some(cache) = self.direct_srv.as_ref() {
                     let e = &cache[slot];
-                    if e.handle == handle
+                    if e.state_gen == self.reset_gen.0
+                        && e.handle == handle
                         && e.words == words
                         && e.tested_depth == tested.0
                         && e.epoch == epoch
@@ -5785,7 +5721,7 @@ impl State {
                         hit
                     } else {
                         TESTED_DEPTH.set((tested.0, false));
-                        self.readable_cached(list, u.kind, &view);
+                        readable(list, u.kind, &view);
                         let depth = TESTED_DEPTH.get().1;
                         TESTED_DEPTH.set((tested.0, tested.1 || depth));
                         self.note_srv_readable(words, tested.0, list.write_epoch(), depth);
@@ -5797,10 +5733,12 @@ impl State {
                     } else {
                         host.slot_tabled(index);
                     }
+                    let state_gen = self.reset_gen.0;
                     let cache = self
                         .direct_srv
                         .get_or_insert_with(|| vec![DirectSrvEntry::default(); 1024].into_boxed_slice());
                     cache[slot] = DirectSrvEntry {
+                        state_gen,
                         handle,
                         words,
                         tested_depth: tested.0,
@@ -5810,61 +5748,9 @@ impl State {
                 }
                 return;
             }
-        } else if u.kind == ResourceType::Uav {
-            // SAFETY: `handle` lies inside the title's live descriptor heap.
-            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-            if words[0] == crate::descriptor::VIEW_TAG {
-                let slot = direct_uav_slot(handle, words);
-                if let Some((hit, cached_epoch)) = self.direct_uav_hit(
-                    slot,
-                    handle,
-                    words,
-                    host.is_quick_made(index, words),
-                    crate::descriptor::is_view_live(words[1], words[2]),
-                ) {
-                    let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
-                    match hit {
-                        DirectUavHit::Buffer { shadow, address, len } => {
-                            if cached_epoch != list.write_epoch() {
-                                shadow.refresh(list, address, len);
-                            }
-                            replay_buffer_uav(list, &shadow, address, len);
-                        }
-                        DirectUavHit::Texture(resource) => {
-                            replay_texture_uav(list, resource);
-                        }
-                    }
-                    if let Some(cache) = self.direct_uav.as_mut() {
-                        cache[slot].epoch = list.write_epoch();
-                    }
-                    return;
-                }
-                if let Some(view) = host.mirror(index, handle, true) {
-                    let (_, cached_entry) = self.readable_and_cache(list, u.kind, words, &view);
-                    if crate::descriptor::host::is_texture_view(&view) {
-                        host.texture_slot_tabled(index, true);
-                    } else {
-                        host.slot_tabled(index);
-                    }
-                    let cache = self
-                        .direct_uav
-                        .get_or_insert_with(|| vec![DirectUavEntry::default(); DIRECT_UAV_SLOTS].into_boxed_slice());
-                    if let Some(target) = cached_entry.and_then(|ce| direct_uav_target_from_cached(ce.target)) {
-                        cache[slot] = DirectUavEntry {
-                            handle,
-                            words,
-                            epoch: list.write_epoch(),
-                            target,
-                        };
-                    } else {
-                        cache[slot] = DirectUavEntry::default();
-                    }
-                }
-                return;
-            }
         }
         if let Some(view) = host.mirror(index, handle, true) {
-            self.readable_cached(list, u.kind, &view);
+            readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -6078,12 +5964,12 @@ impl State {
                                 if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                                     let prev = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((depth_before.0, false));
-                                    self.readable_cached(list, kind, &view);
+                                    readable(list, kind, &view);
                                     let hit = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((depth_before.0, prev || hit));
                                     self.note_srv_readable(w, depth_before.0, list.write_epoch(), hit);
                                 } else {
-                                    self.readable_cached(list, kind, &view);
+                                    readable(list, kind, &view);
                                 }
                             }
                         }
@@ -6110,9 +5996,9 @@ impl State {
                             }
                             let prev = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, false));
-                            if self.replay_cached_static_entry(list, entry).is_none() {
+                            if replay_cached_static_entry(list, entry).is_none() {
                                 if let Some(view) = crate::descriptor::view_words(entry.words) {
-                                    let (_, refreshed) = self.readable_and_cache(list, entry.kind, entry.words, &view);
+                                    let (_, refreshed) = readable_and_cache(list, entry.kind, entry.words, &view);
                                     if let Some(new_entry) = refreshed {
                                         *entry = new_entry;
                                     } else {
@@ -6126,11 +6012,11 @@ impl State {
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
                             self.note_srv_readable(entry.words, depth_before.0, list.write_epoch(), hit);
                         } else {
-                            let act = match self.replay_cached_static_entry(list, entry) {
+                            let act = match replay_cached_static_entry(list, entry) {
                                 Some(act) => act,
                                 None => {
                                     if let Some(view) = crate::descriptor::view_words(entry.words) {
-                                        let (act, refreshed) = self.readable_and_cache(list, entry.kind, entry.words, &view);
+                                        let (act, refreshed) = readable_and_cache(list, entry.kind, entry.words, &view);
                                         if let Some(new_entry) = refreshed {
                                             *entry = new_entry;
                                         } else {
@@ -6176,7 +6062,7 @@ impl State {
                             if let Some(view) = crate::descriptor::view_words(w) {
                                 let prev = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((depth_before.0, false));
-                                let (_, cached_entry) = self.readable_and_cache(list, u.kind, w, &view);
+                                let (_, cached_entry) = readable_and_cache(list, u.kind, w, &view);
                                 let hit = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((depth_before.0, prev || hit));
                                 self.note_srv_readable(w, depth_before.0, list.write_epoch(), hit);
@@ -6193,7 +6079,7 @@ impl State {
                             continue;
                         }
                         if let Some(view) = crate::descriptor::view_words(w) {
-                            let (act, cached_entry) = self.readable_and_cache(list, u.kind, w, &view);
+                            let (act, cached_entry) = readable_and_cache(list, u.kind, w, &view);
                             if let Some(act) = act {
                                 collected_uavs.push(act);
                             } else if u.kind == ResourceType::Uav {
@@ -6234,12 +6120,12 @@ impl State {
                         if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                             let prev = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, false));
-                            self.readable_cached(list, kind, &view);
+                            readable(list, kind, &view);
                             let hit = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
                             self.note_srv_readable(w, depth_before.0, list.write_epoch(), hit);
                         } else {
-                            self.readable_cached(list, kind, &view);
+                            readable(list, kind, &view);
                         }
                     }
                 }
@@ -6406,7 +6292,7 @@ impl State {
                         if let Some(kind) = kind {
                             let prev = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, false));
-                            let (act, cached_entry) = this.readable_and_cache(list, kind, words, &view);
+                            let (act, cached_entry) = readable_and_cache(list, kind, words, &view);
                             let hit = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
                             if hit && used_kind.is_some() {
@@ -6654,7 +6540,7 @@ impl State {
                                             } else if let Some(target) = resolved.as_ref() {
                                                 let prev = TESTED_DEPTH.get().1;
                                                 TESTED_DEPTH.set((depth_before.0, false));
-                                                let _ = self.readable_resolved(list, kind, target);
+                                                let _ = readable_resolved(list, kind, target);
                                                 let hit = TESTED_DEPTH.get().1;
                                                 TESTED_DEPTH.set((depth_before.0, prev || hit));
                                                 if hit && used_kind.is_some() {
@@ -6665,7 +6551,7 @@ impl State {
                                                 self.note_srv_readable(words, depth_before.0, ep, hit);
                                             }
                                         } else if let Some(target) = resolved.as_ref() {
-                                            if let Some(act) = self.readable_resolved(list, kind, target) {
+                                            if let Some(act) = readable_resolved(list, kind, target) {
                                                 if used_kind.is_some() && kind == ResourceType::Uav {
                                                     collected_uavs.push(act);
                                                 }
@@ -7708,31 +7594,42 @@ fn cached_static_target_valid(entry: &CachedStaticEntry) -> bool {
     }
 }
 
-#[inline]
-fn tex_srv_ready_slot(resource: usize, first_mip: u32, is_tested_depth: bool) -> usize {
-    let h = ((resource as u64) >> 4)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ u64::from(first_mip).wrapping_mul(0x517C_C1B7_2722_0A95)
-        ^ u64::from(is_tested_depth);
-    ((h ^ (h >> 32)) as usize) & 1023
-}
-
-#[inline]
-fn direct_uav_slot(handle: u64, words: [u32; 3]) -> usize {
-    (((handle >> 5) ^ u64::from(words[1]) ^ u64::from(words[2]).wrapping_mul(0x9E37_79B1)) as usize)
-        & (DIRECT_UAV_SLOTS - 1)
-}
-
-#[inline]
-fn direct_uav_target_from_cached(target: CachedStaticTarget) -> Option<DirectUavTarget> {
-    match target {
-        CachedStaticTarget::Buffer { shadow, address, len, lookup_addr, epochs } => {
-            Some(DirectUavTarget::Buffer { shadow, address, len, lookup_addr, epochs })
+/// 重放 `FreshTable` 缓存的静态 SRV/UAV 条目；任一校验失效（视图释放/分片代变更/Shadow 已失效）返回 `None` 走回退重解析。
+fn replay_cached_static_entry(list: &HostList, entry: &CachedStaticEntry) -> Option<Option<UavAction>> {
+    if !cached_static_target_valid(entry) {
+        return None;
+    }
+    match &entry.target {
+        CachedStaticTarget::Buffer { shadow, address, len, .. } => {
+            let sh = shadow.upgrade()?;
+            if sh.is_invalidated() {
+                return None;
+            }
+            let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
+            sh.refresh(list, *address, *len);
+            if entry.kind == ResourceType::Uav {
+                replay_buffer_uav(list, &sh, *address, *len);
+                Some(Some(UavAction::Buffer {
+                    shadow: shadow.clone(),
+                    address: *address,
+                    len: *len,
+                }))
+            } else {
+                Some(None)
+            }
         }
-        CachedStaticTarget::Texture { resource, unordered: true, epoch, .. } => {
-            Some(DirectUavTarget::Texture { resource, epoch })
+        CachedStaticTarget::Texture { resource, first_mip, unordered, .. } => {
+            let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
+            if !*unordered && entry.kind == ResourceType::Srv {
+                readable_texture_srv(list, *resource, *first_mip);
+                Some(None)
+            } else if *unordered && entry.kind == ResourceType::Uav {
+                replay_texture_uav(list, *resource);
+                Some(Some(UavAction::Texture(*resource)))
+            } else {
+                None
+            }
         }
-        CachedStaticTarget::Texture { .. } => None,
     }
 }
 
@@ -7862,9 +7759,9 @@ fn replay_buffer_uav(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Sha
     }
 }
 
-/// 执行纹理 SRV 读取准备；返回 `true` 仅当非别名纹理且已持有有效宿主副本并完成状态切换，可安全记入 `State::tex_srv_ready`。
+/// 执行纹理 SRV 读取准备（别名拷贝、`upload_from_with`、`twin_use_with` 与状态切换）。
 #[inline]
-fn readable_texture_srv_core(list: &HostList, resource: usize, first_mip: u32) -> bool {
+fn readable_texture_srv(list: &HostList, resource: usize, first_mip: u32) {
     let this = resource as This;
     let aliased = crate::resource::alias_of(this)
         .is_some_and(|source| crate::texture::alias(list, this, source));
@@ -7873,7 +7770,7 @@ fn readable_texture_srv_core(list: &HostList, resource: usize, first_mip: u32) -
         if tested != 0 && tested == resource {
             TESTED_DEPTH.set((tested, true));
         }
-        return false;
+        return;
     };
     if !aliased && copy.flags() & 0x7 == 0 {
         crate::texture::upload_from_with(list, this, &copy, first_mip);
@@ -7899,7 +7796,6 @@ fn readable_texture_srv_core(list: &HostList, resource: usize, first_mip: u32) -
         }
     }
     crate::list::ensure_state_with(list, copy, state);
-    !aliased
 }
 
 #[inline]
@@ -7916,14 +7812,49 @@ fn replay_texture_uav(list: &HostList, resource: usize) {
     }
 }
 
-/// 供非 `State` 路径（如 `heap_textures` 上传）执行未缓存的完整 `readable` 准备。
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
-    let _ = readable_and_cache_inner(None, list, kind, [0; 3], view);
+/// 利用 `ListViews` 预解析目标执行读取/写入准备，免去二次 `view_at`、`placed_texture` 与 `buffer_copy`。
+fn readable_resolved(
+    list: &HostList,
+    kind: ResourceType,
+    target: &crate::descriptor::host::ResolvedTarget,
+) -> Option<UavAction> {
+    let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
+    match target {
+        crate::descriptor::host::ResolvedTarget::Buffer { shadow, address, len } => {
+            let sh = shadow.upgrade()?;
+            sh.refresh(list, *address, *len);
+            if kind == ResourceType::Uav {
+                replay_buffer_uav(list, &sh, *address, *len);
+                return Some(UavAction::Buffer {
+                    shadow: shadow.clone(),
+                    address: *address,
+                    len: *len,
+                });
+            }
+            None
+        }
+        crate::descriptor::host::ResolvedTarget::Texture { resource, first_mip, unordered } => {
+            if !*unordered && kind == ResourceType::Srv {
+                readable_texture_srv(list, *resource, *first_mip);
+                None
+            } else if *unordered && kind == ResourceType::Uav {
+                replay_texture_uav(list, *resource);
+                Some(UavAction::Texture(*resource))
+            } else {
+                None
+            }
+        }
+        crate::descriptor::host::ResolvedTarget::None => None,
+    }
 }
 
-/// 执行完整 `readable` 准备，并顺带返回可供 `FreshTable` / `DirectUavCache` 复用的 [`CachedStaticEntry`]。
-fn readable_and_cache_inner(
-    state: Option<&mut State>,
+/// 执行完整 `readable` 准备（无需静态缓存条目时调用）。
+fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    let _ = readable_and_cache(list, kind, [0; 3], view);
+}
+
+/// 执行完整 `readable` 准备，并顺带返回可供 `FreshTable` 复用的 [`CachedStaticEntry`]。
+fn readable_and_cache(
     list: &HostList,
     kind: ResourceType,
     words: [u32; 3],
@@ -7969,11 +7900,7 @@ fn readable_and_cache_inner(
                 (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            if let Some(st) = state {
-                st.readable_texture_srv_cached(list, *resource, first);
-            } else {
-                let _ = readable_texture_srv_core(list, *resource, first);
-            }
+            readable_texture_srv(list, *resource, first);
             if want_cache && cached_target.is_none() {
                 let mip_deferred = placed.is_some()
                     && crate::resource::made_copy(*resource as This).is_some_and(|c| c.base > first);
@@ -9150,107 +9077,178 @@ mod tests {
     }
 
     #[test]
-    fn tex_srv_ready_hits_same_epoch_and_invalidates_across_write_mip_depth_and_tex_epoch() {
-        use super::State;
-
-        let mut state = State::default();
-        let res = 0x4000_1000usize;
-        assert!(!state.tex_srv_ready_hit(res, 0, false, 7, 100));
-
-        state.note_tex_srv_ready(res, 0, false, 7, 100);
-        assert!(state.tex_srv_ready_hit(res, 0, false, 7, 100));
-        // 推进 `write_epoch`（任意写/RTV/DSV/UAV/屏障）立即失效。
-        assert!(!state.tex_srv_ready_hit(res, 0, false, 7, 101));
-        // 推进 `tex_desc_epoch`（副本重建/驱逐/升清/瓦片/预填充）立即失效。
-        assert!(!state.tex_srv_ready_hit(res, 0, false, 8, 100));
-        // 不同 `first_mip` 绝不误命中。
-        assert!(!state.tex_srv_ready_hit(res, 2, false, 7, 100));
-        // 深度读状态切换（`SHADER_RESOURCE` vs `DEPTH_READ | SHADER_RESOURCE`）绝不误命中。
-        assert!(!state.tex_srv_ready_hit(res, 0, true, 7, 100));
-
-        // 单独登记深度读条目后可命中，且 `State::reset` 完整清零。
-        state.note_tex_srv_ready(res, 0, true, 7, 100);
-        assert!(state.tex_srv_ready_hit(res, 0, true, 7, 100));
-        state.reset(std::ptr::null_mut());
-        assert!(!state.tex_srv_ready_hit(res, 0, false, 7, 100));
-        assert!(!state.tex_srv_ready_hit(res, 0, true, 7, 100));
-    }
-
-    #[test]
-    fn direct_uav_cache_validates_buffer_texture_epochs_and_fresh_table_mirror_skip() {
+    fn state_reset_reuses_capacity_and_invalidates_caches_via_reset_gen() {
         use super::{
-            DIRECT_UAV_SLOTS, DirectUavEntry, DirectUavHit, DirectUavTarget, State,
-            direct_uav_slot, fresh_table_needs_mirror_after,
+            DirectSrvEntry, FreshTable, ResetGen, Root, State, cached_static_target_valid,
+            fresh_table_needs_mirror_after, CachedStaticEntry, CachedStaticTarget,
         };
+        use victory_shader::native::ResourceType;
 
-        // 1. `FreshTable` 新表址 `mirror_after` 跳检条件：`used_tex && !quick_tex_ready`。
+        // 1. 保留 `FreshTable` 新表址 `mirror_after` 跳检与 `!sh.is_invalidated()` 校验。
         assert!(!fresh_table_needs_mirror_after(false, false));
         assert!(!fresh_table_needs_mirror_after(false, true));
         assert!(!fresh_table_needs_mirror_after(true, true));
         assert!(fresh_table_needs_mirror_after(true, false));
 
-        // 2. `DirectUavCache` 缓冲 UAV：命中校验 `handle`/`words`/`quick_made`/`is_live`/`buffer_epochs`/`!is_invalidated`。
-        let mut state = State::default();
+        // Inline constant record (`kind = 1` in top 2 bits of generation) 恒满足 `is_view_live`。
+        let live_words = [crate::descriptor::VIEW_TAG, 0x100, (1u32 << 30) | 7];
+        assert!(crate::descriptor::is_view_live(live_words[1], live_words[2]));
+
         let addr_buf = 0x7B10_0000_0000u64;
         let sh = crate::shadow::Shadow::unbacked(addr_buf, std::ptr::null_mut(), 0x1_0000, false);
-        let handle_buf = 0x5000_0020u64;
-        let words_buf = [crate::descriptor::VIEW_TAG, 42, 1];
-        let slot_buf = direct_uav_slot(handle_buf, words_buf);
-        let buf_ep = crate::shadow::buffer_epochs(addr_buf);
-        let cache = state
-            .direct_uav
-            .get_or_insert_with(|| vec![DirectUavEntry::default(); DIRECT_UAV_SLOTS].into_boxed_slice());
-        cache[slot_buf] = DirectUavEntry {
-            handle: handle_buf,
-            words: words_buf,
-            epoch: 55,
-            target: DirectUavTarget::Buffer {
+        let static_entry = CachedStaticEntry {
+            kind: ResourceType::Uav,
+            words: live_words,
+            target: CachedStaticTarget::Buffer {
                 shadow: std::sync::Arc::downgrade(&sh),
-                address: addr_buf + 128,
-                len: 512,
+                address: addr_buf + 64,
+                len: 256,
                 lookup_addr: addr_buf,
-                epochs: buf_ep,
+                epochs: crate::shadow::buffer_epochs(addr_buf),
             },
         };
-
-        let (hit, cached_ep) = state
-            .direct_uav_hit(slot_buf, handle_buf, words_buf, true, true)
-            .expect("live direct UAV buffer must hit");
-        assert_eq!(cached_ep, 55);
-        match hit {
-            DirectUavHit::Buffer { shadow, address, len } => {
-                assert!(std::sync::Arc::ptr_eq(&shadow, &sh));
-                assert_eq!((address, len), (addr_buf + 128, 512));
-            }
-            DirectUavHit::Texture(_) => panic!("expected buffer UAV hit"),
-        }
-        assert!(state.direct_uav_hit(slot_buf, handle_buf, words_buf, false, true).is_none());
-        assert!(state.direct_uav_hit(slot_buf, handle_buf, words_buf, true, false).is_none());
-
-        // `Shadow::invalidate()` 立即令缓存失效。
+        assert!(cached_static_target_valid(&static_entry));
         sh.invalidate();
-        assert!(state.direct_uav_hit(slot_buf, handle_buf, words_buf, true, true).is_none());
+        assert!(!cached_static_target_valid(&static_entry));
 
-        // 3. `DirectUavCache` 纹理 UAV：校验 `tex_desc_epoch` 推进即失效。
-        let fake_tex = 0x4200_0080usize;
-        let tex_ep = crate::resource::tex_desc_epoch(fake_tex);
-        let handle_tex = 0x5000_0040u64;
-        let words_tex = [crate::descriptor::VIEW_TAG, 43, 1];
-        let slot_tex = direct_uav_slot(handle_tex, words_tex);
-        state.direct_uav.as_mut().unwrap()[slot_tex] = DirectUavEntry {
-            handle: handle_tex,
-            words: words_tex,
-            epoch: 77,
-            target: DirectUavTarget::Texture { resource: fake_tex, epoch: tex_ep },
+        // 2. 初始 `reset_gen == 1`：零初始化缓存槽（`state_gen == 0`）绝不误命中。
+        let mut state = State::default();
+        assert_eq!(state.reset_gen, ResetGen(1));
+        assert!(state.srv_readable_hit(live_words, 0x2000, 11).is_none());
+
+        state.note_srv_readable(live_words, 0x2000, 11, true);
+        assert_eq!(state.srv_readable_hit(live_words, 0x2000, 11), Some(true));
+        let srv_rd_ptr = state.srv_readable.as_ref().unwrap().as_ptr();
+
+        let direct_cache = state
+            .direct_srv
+            .get_or_insert_with(|| vec![DirectSrvEntry::default(); 1024].into_boxed_slice());
+        direct_cache[5] = DirectSrvEntry {
+            state_gen: state.reset_gen.0,
+            handle: 0x5000_0020,
+            words: live_words,
+            tested_depth: 0x2000,
+            epoch: 11,
+            depth_hit: true,
         };
-        let (tex_hit, tex_cached_ep) = state
-            .direct_uav_hit(slot_tex, handle_tex, words_tex, true, true)
-            .expect("live direct UAV texture must hit");
-        assert_eq!(tex_cached_ep, 77);
-        assert!(matches!(tex_hit, DirectUavHit::Texture(r) if r == fake_tex));
+        let direct_srv_ptr = state.direct_srv.as_ref().unwrap().as_ptr();
 
-        crate::resource::bump_tex_desc_epoch(fake_tex);
-        assert!(state.direct_uav_hit(slot_tex, handle_tex, words_tex, true, true).is_none());
+        // 填充各类容器与标量状态以验证零重分配复用与全字段清零。
+        state.heaps = [0x1111, 0x2222];
+        state.graphics.push(Root::Table(0x3333));
+        state.compute.push(Root::View(0x4444));
+        state.targets.push(0x5555);
+        state.target_handles.push(0x6666);
+        state.ambient_tables.push((1, 32));
+        state.cbv_pages.insert((0x7777, 3));
+        state.fresh_tables.insert(
+            (0x8888, 4, 1, 2),
+            FreshTable {
+                first: 8,
+                last_table: 0x9999,
+                texture_slots: vec![0],
+                srv_epoch: 5,
+                srv_ready: Vec::new(),
+                uav_plan: (0, 0),
+                uavs: None,
+                static_plans: Vec::new(),
+            },
+        );
+        state.fenced = true;
+        state.vb_dirty = true;
+        state.ib_dirty = true;
+        state.host_pipeline = 0xaaaa;
+        state.host_heaps_set = true;
+        state.host_root_val[0][0] = (1, 0xbbbb);
+        state.host_root_consts[0][0].0 = 4;
+        state.tables_gone = true;
+        state.scratch_base = (0xcccc, 0xdddd);
+
+        let cap_fresh = state.fresh_tables.capacity();
+        let cap_cbv = state.cbv_pages.capacity();
+        let cap_gfx = state.graphics.capacity();
+        let cap_cmp = state.compute.capacity();
+        let cap_tgt = state.targets.capacity();
+
+        // 3. `State::reset` 必须保留底层堆指针与容器容量，同时令世代戳失效并复位全部录制状态。
+        let next_pso = 0x1234usize as crate::object::This;
+        state.reset(next_pso);
+        assert_eq!(state.reset_gen, ResetGen(2));
+        assert_eq!(state.pipeline, 0x1234);
+        assert_eq!(state.srv_readable.as_ref().unwrap().as_ptr(), srv_rd_ptr);
+        assert_eq!(state.direct_srv.as_ref().unwrap().as_ptr(), direct_srv_ptr);
+        assert!(state.srv_readable_hit(live_words, 0x2000, 11).is_none());
+        assert_ne!(state.direct_srv.as_ref().unwrap()[5].state_gen, state.reset_gen.0);
+
+        assert!(state.fresh_tables.is_empty() && state.fresh_tables.capacity() >= cap_fresh);
+        assert!(state.cbv_pages.is_empty() && state.cbv_pages.capacity() >= cap_cbv);
+        assert!(state.graphics.is_empty() && state.graphics.capacity() >= cap_gfx);
+        assert!(state.compute.is_empty() && state.compute.capacity() >= cap_cmp);
+        assert!(state.targets.is_empty() && state.targets.capacity() >= cap_tgt);
+        assert!(state.target_handles.is_empty() && state.ambient_tables.is_empty());
+        assert_eq!(state.heaps, [0; 2]);
+        assert!(!state.fenced && !state.vb_dirty && !state.ib_dirty && !state.host_heaps_set && !state.tables_gone);
+        assert_eq!(state.host_pipeline, 0);
+        assert_eq!(state.host_root_val[0][0], (0, 0));
+        assert_eq!(state.host_root_consts[0][0].0, 0);
+        assert_eq!(state.scratch_base, (0, 0));
+
+        // 4. `reset_gen` 回绕保护（`u64::MAX -> 1`）必须清零缓存避免陈旧世代重新碰撞。
+        state.reset_gen = ResetGen(u64::MAX);
+        state.note_srv_readable(live_words, 0x2000, 11, true);
+        state.direct_srv.as_mut().unwrap()[5].state_gen = 1;
+        state.reset(std::ptr::null());
+        assert_eq!(state.reset_gen, ResetGen(1));
+        assert!(state.srv_readable_hit(live_words, 0x2000, 11).is_none());
+        assert_eq!(state.direct_srv.as_ref().unwrap()[5].state_gen, 0);
+    }
+
+    #[test]
+    fn take_dynamic_detaches_only_slots_and_preserves_state_capacity() {
+        use super::{DirectSrvEntry, FreshTable, State};
+
+        let live_words = [crate::descriptor::VIEW_TAG, 0x101, (1u32 << 30) | 9];
+        let mut state = State::default();
+        state.note_srv_readable(live_words, 0, 7, false);
+        state
+            .direct_srv
+            .get_or_insert_with(|| vec![DirectSrvEntry::default(); 1024].into_boxed_slice());
+        state.fresh_tables.insert(
+            (0x1000, 2, 3, 4),
+            FreshTable {
+                first: 0,
+                last_table: 0x2000,
+                texture_slots: Vec::new(),
+                srv_epoch: 7,
+                srv_ready: Vec::new(),
+                uav_plan: (0, 0),
+                uavs: None,
+                static_plans: Vec::new(),
+            },
+        );
+        // 未注册测试堆址在 `release_dynamic_batch` 中被安全过滤，不解引用。
+        state.dynamic.push((0xDEAD_BEEF, 0, 128));
+        state.dynamic_slab = Some((0xDEAD_BEEF, 16, 112));
+
+        let srv_rd_ptr = state.srv_readable.as_ref().unwrap().as_ptr();
+        let direct_srv_ptr = state.direct_srv.as_ref().unwrap().as_ptr();
+        let cap_fresh = state.fresh_tables.capacity();
+
+        let mut detached = state.take_dynamic();
+        assert_eq!(detached.dynamic, vec![(0xDEAD_BEEF, 0, 128)]);
+        assert!(state.dynamic.is_empty());
+        assert!(state.dynamic_slab.is_none());
+        assert!(state.tables_gone);
+        assert!(state.fresh_tables.is_empty() && state.fresh_tables.capacity() >= cap_fresh);
+        assert_eq!(state.srv_readable.as_ref().unwrap().as_ptr(), srv_rd_ptr);
+        assert_eq!(state.direct_srv.as_ref().unwrap().as_ptr(), direct_srv_ptr);
+        assert!(state.srv_readable_hit(live_words, 0, 7).is_none());
+
+        // `DetachedTables::release()` 释放动态槽但不触碰也不销毁驻留于 `List` 的 `State`。
+        detached.release();
+        assert!(detached.dynamic.is_empty());
+        assert_eq!(state.srv_readable.as_ref().unwrap().as_ptr(), srv_rd_ptr);
+        assert_eq!(state.direct_srv.as_ref().unwrap().as_ptr(), direct_srv_ptr);
     }
 }
 

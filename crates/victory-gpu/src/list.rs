@@ -195,7 +195,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+    tables: crate::draw::DetachedTables,
 }
 
 #[cfg(windows)]
@@ -208,7 +208,7 @@ impl Detached {
     /// has completed, without waiting for the full `bury_lag` (64 submissions)
     /// allocator delay: preventing dynamic slot exhaustion at ~10k draws/frame.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        self.tables.release();
     }
 }
 
@@ -251,8 +251,14 @@ struct Pool {
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
 /// their preludes and buffers, 12 % of the submitting thread in the opening,
-/// profile cpu-1). `VICTORY_LIST_IDLE_MOST=N`: N instead of 512, from 16 to
-/// 4096.
+/// profile cpu-1). `VICTORY_LIST_IDLE_MOST=N`: N instead of the RAM-tier default
+/// (512 on limited RAM, 1024 on abundant RAM), from 16 to 4096.
+#[cfg(any(windows, test))]
+fn idle_most_for(override_val: Option<usize>, limited_ram: bool) -> usize {
+    let default_cap = if limited_ram { 512 } else { 1024 };
+    override_val.map_or(default_cap, |n| n.clamp(16, 4096))
+}
+
 #[cfg(windows)]
 fn idle_most() -> usize {
     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -260,7 +266,7 @@ fn idle_most() -> usize {
         let set = std::env::var("VICTORY_LIST_IDLE_MOST")
             .ok()
             .and_then(|v| v.trim().parse().ok());
-        set.map_or(512, |n: usize| n.clamp(16, 4096))
+        idle_most_for(set, crate::residency::limited_host_ram())
     })
 }
 
@@ -361,6 +367,9 @@ pub(crate) fn trim_idle(keep: usize) {
         }
         idle.low = idle.low.min(idle.lists.len());
     }
+    for Idle(host, _) in &dropped {
+        host.mark_landed_for_retire();
+    }
     drop(dropped);
 }
 
@@ -374,9 +383,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         return;
     }
     keep_idle(
-        lists.into_iter().map(|Detached { host, _uploads, _state }| {
+        lists.into_iter().map(|Detached { host, _uploads, tables }| {
             // The descriptor slots and the upload memory its commands named.
-            drop(_state);
+            drop(tables);
             drop(_uploads);
             host
         }),
@@ -395,9 +404,9 @@ pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
         return;
     }
     keep_idle(
-        lists.into_iter().map(|Detached { host, _uploads, _state }| {
+        lists.into_iter().map(|Detached { host, _uploads, tables }| {
             let held = host.take_held();
-            crate::host::retire((held, _uploads, _state));
+            crate::host::retire((held, _uploads, tables));
             host
         }),
         ran,
@@ -416,16 +425,28 @@ fn keep_idle(lists: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) 
             || host.should_retire()
             || IDLE.lock().unwrap_or_else(|e| e.into_inner()).lists.len() >= limit
         {
+            // 调用前提已核实：`keep_idle` 仅由 `recycle`（同步执行已过 fence / 未执行）
+            // 与 `recycle_landed`（异步落地已过 fence）调用，退役前可安全标记即时回池。
+            host.mark_landed_for_retire();
             continue;
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.lists.len() < limit && idle.bytes + bytes <= IDLE_BYTES {
-            idle.lists.push(Idle(host, bytes));
-            idle.bytes += bytes;
+        let overflow = {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.lists.len() < limit && idle.bytes + bytes <= IDLE_BYTES {
+                idle.lists.push(Idle(host, bytes));
+                idle.bytes += bytes;
+                None
+            } else {
+                Some(host)
+            }
+        };
+        if let Some(host) = overflow {
+            host.mark_landed_for_retire();
+            drop(host);
         }
     }
     let window = trim_ms();
@@ -447,6 +468,9 @@ fn keep_idle(lists: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) 
         idle.since_ms = now;
         gone
     };
+    for Idle(host, _) in &gone {
+        host.mark_landed_for_retire();
+    }
     drop(gone);
 }
 
@@ -568,7 +592,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let tables = list.state.lock().unwrap_or_else(|e| e.into_inner()).take_dynamic();
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -578,7 +602,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     Detached {
                         host: part.host,
                         _uploads: Vec::new(),
-                        _state: Default::default(),
+                        tables: Default::default(),
                     },
                 )
             })
@@ -588,7 +612,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             Detached {
                 host,
                 _uploads: uploads,
-                _state: state,
+                tables,
             },
         ));
         let mut last = None;
@@ -628,15 +652,18 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
-        let (host, uploads, state) = unsafe {
+        let (host, uploads, tables) = unsafe {
             let Some(host) = (*list).host.take() else {
                 continue;
             };
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
-            (host, uploads, state)
+            let tables = (*list)
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_dynamic();
+            (host, uploads, tables)
         };
         order.push(taken.len());
         taken.push((
@@ -644,7 +671,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             Detached {
                 host,
                 _uploads: uploads,
-                _state: state,
+                tables,
             },
         ));
     }
@@ -2571,6 +2598,49 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn idle_most_for_distinguishes_limited_and_abundant_ram() {
+        assert_eq!(idle_most_for(None, true), 512);
+        assert_eq!(idle_most_for(None, false), 1024);
+        assert_eq!(idle_most_for(Some(8), false), 16);
+        assert_eq!(idle_most_for(Some(8192), true), 4096);
+        assert_eq!(idle_most_for(Some(768), true), 768);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_tables_release_does_not_destroy_list_state_capacity() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        assert_eq!(
+            create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+            S_OK
+        );
+        // SAFETY: `list` 刚由 `create_list` 构造且由本测试独占。
+        let state_mutex = unsafe { &(*list.cast::<List>()).state };
+        let mut tables = {
+            let mut st = state_mutex.lock().unwrap();
+            st.set_table(false, 0, 0x1000);
+            st.set_table(true, 0, 0x2000);
+            st.take_dynamic()
+        };
+        tables.release();
+        // `create_list` 返回录制打开态的宿主命令列表，须先 `close` 再 `reset`（符合 D3D12 生命周期）。
+        assert_eq!(close(list), S_OK);
+        // `State` 仍驻留于 `List`：经 `reset` 后继续复用且状态已清零（无宿主 GPU 单测下亦直接验证 `State::reset`）。
+        assert_eq!(reset(list, allocator, null), S_OK);
+        state_mutex.lock().unwrap().reset(null);
+        assert_eq!(close(list), S_OK);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+    }
 
     #[test]
     fn trim_count_keeps_the_floor_and_the_step() {

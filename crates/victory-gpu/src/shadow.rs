@@ -3016,6 +3016,61 @@ std::arch::global_asm!(
 );
 
 #[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".globl victory_shadow_copy_avx2",
+    ".globl victory_shadow_copy_avx2_quad_at",
+    ".globl victory_shadow_copy_avx2_quad_after",
+    ".globl victory_shadow_copy_avx2_one_at",
+    ".globl victory_shadow_copy_avx2_one_after",
+    ".globl victory_shadow_copy_avx2_failed",
+    // Win64 ABI leaf (volatile registers only: rax, rcx, rdx, r8..r10, ymm0..ymm3; no stack writes):
+    //   rcx = title  (*const u8, may fault on read)
+    //   rdx = dst    (*mut u8, exclusively owned valid writable buffer, len >= blocks * 32)
+    //   r8  = blocks (usize, count of 32-byte blocks)
+    // Returns:
+    //   rax = done_blocks (blocks 0..rax are completely copied into `dst`;
+    //                      on source read fault at block k, blocks k..blocks have not touched `dst`)
+    "victory_shadow_copy_avx2:",
+    "xor r10d, r10d",
+    "mov r9, r8",
+    "and r9, -4",
+    "cmp r10, r9",
+    "jae 4f",
+    "2:",
+    "victory_shadow_copy_avx2_quad_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vmovdqu ymm1, ymmword ptr [rcx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rcx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rcx + 96]",
+    "victory_shadow_copy_avx2_quad_after:",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "vmovdqu ymmword ptr [rdx + 32], ymm1",
+    "vmovdqu ymmword ptr [rdx + 64], ymm2",
+    "vmovdqu ymmword ptr [rdx + 96], ymm3",
+    "add rcx, 128",
+    "add rdx, 128",
+    "add r10, 4",
+    "cmp r10, r9",
+    "jb 2b",
+    "4:",
+    "cmp r10, r8",
+    "jae 6f",
+    "victory_shadow_copy_avx2_one_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "victory_shadow_copy_avx2_one_after:",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "add rcx, 32",
+    "add rdx, 32",
+    "inc r10",
+    "jmp 4b",
+    "6:",
+    "victory_shadow_copy_avx2_failed:",
+    "vzeroupper",
+    "mov rax, r10",
+    "ret",
+);
+
+#[cfg(target_arch = "x86_64")]
 unsafe extern "system" {
     fn victory_shadow_take_words(title: *const u8, held: *mut u8, blocks: usize, masks: *mut u8) -> usize;
     fn victory_shadow_take_words_pair_at();
@@ -3023,20 +3078,35 @@ unsafe extern "system" {
     fn victory_shadow_take_words_one_at();
     fn victory_shadow_take_words_one_after();
     fn victory_shadow_take_words_failed();
+    fn victory_shadow_copy_avx2(title: *const u8, dst: *mut u8, blocks: usize) -> usize;
+    fn victory_shadow_copy_avx2_quad_at();
+    fn victory_shadow_copy_avx2_quad_after();
+    fn victory_shadow_copy_avx2_one_at();
+    fn victory_shadow_copy_avx2_one_after();
+    fn victory_shadow_copy_avx2_failed();
 }
 
-/// 供 `crate::watch` 向量化异常处理器判定故障指令是否来自本模块直读融合比对核。
+/// 供 `crate::watch` 向量化异常处理器判定故障指令是否来自本模块直读融合比对核或直拷 AVX2 核。
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
-        let in_pair = (victory_shadow_take_words_pair_at as *const () as usize
+        let in_take = (victory_shadow_take_words_pair_at as *const () as usize
             ..victory_shadow_take_words_pair_after as *const () as usize)
-            .contains(&at);
-        let in_one = (victory_shadow_take_words_one_at as *const () as usize
-            ..victory_shadow_take_words_one_after as *const () as usize)
-            .contains(&at);
-        if in_pair || in_one {
+            .contains(&at)
+            || (victory_shadow_take_words_one_at as *const () as usize
+                ..victory_shadow_take_words_one_after as *const () as usize)
+                .contains(&at);
+        if in_take {
             return Some(victory_shadow_take_words_failed as *const () as usize);
+        }
+        let in_copy = (victory_shadow_copy_avx2_quad_at as *const () as usize
+            ..victory_shadow_copy_avx2_quad_after as *const () as usize)
+            .contains(&at)
+            || (victory_shadow_copy_avx2_one_at as *const () as usize
+                ..victory_shadow_copy_avx2_one_after as *const () as usize)
+                .contains(&at);
+        if in_copy {
+            return Some(victory_shadow_copy_avx2_failed as *const () as usize);
         }
     }
     None
@@ -3176,6 +3246,91 @@ unsafe fn direct_word_runs_put(at: usize, held: &mut [u8], title: &mut Vec<u8>) 
         off += sub_len;
     }
     runs
+}
+
+/// 是否允许启用本模块 VEH 保护的 AVX2 直读/直拷快径（依赖 `safecopy::on()` 安装 VEH、默认拷贝模式与 AVX2）。
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn can_direct_avx2() -> bool {
+    if !crate::safecopy::on() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::mode() != 0 {
+        return false;
+    }
+    std::arch::is_x86_feature_detected!("avx2")
+}
+
+/// 在常驻可读客体页上以 VEH 保护的 128 B 展开 AVX2 核直接拷贝至 `dst`（替代 `copy_mapped` / `rep movsb`）；
+/// `dst` 可为 WB `shared_buffer` / `CardCpu::Cpu` 或 WC `window_mapped`（`rem >= 128` 时对齐目标地址至 32 B 以满行合并写入）；
+/// 源页发生未提交空洞、`PAGE_NOACCESS` 或 `PAGE_GUARD` 读故障时精确返回已完成块数，仅将故障 4 KiB 页回退至 `copy_mapped`。
+///
+/// # Safety
+/// 调用方须保证已检测 `can_direct_avx2()`（确保 VEH 已安装且 AVX2 可用），
+/// 且 `dst` 指向至少 `len` 字节、与客体区间 `[src, src + len)` 互不重叠的独占可写宿主内存。
+#[cfg(target_arch = "x86_64")]
+unsafe fn direct_copy_into_slice(dst: *mut u8, src: usize, len: usize) {
+    let mut off = 0usize;
+    while off < len {
+        let rem = len - off;
+        if rem < 32 {
+            // SAFETY: `dst.add(off)` 拥有 `rem` 字节独占可写区间；源读故障由 `safecopy` VEH 截获。
+            if !unsafe { crate::safecopy::copy(dst.add(off), (src + off) as *const u8, rem) } {
+                // SAFETY: 同上。
+                crate::host::copy_mapped(unsafe { dst.add(off) }, (src + off) as *const u8, rem, false);
+            }
+            break;
+        }
+        if rem >= 128 {
+            let dst_misalign = (dst as usize).wrapping_add(off) & 31;
+            if dst_misalign != 0 {
+                let head = 32 - dst_misalign;
+                // SAFETY: `head < 32 < rem`，`dst.add(off)` 独占可写；源读故障由 `safecopy` VEH 截获。
+                if unsafe { crate::safecopy::copy(dst.add(off), (src + off) as *const u8, head) } {
+                    off += head;
+                } else {
+                    let fault_addr = src + off;
+                    let max_probe_end = fault_addr.saturating_add(head - 1);
+                    let fallback_end = ((max_probe_end / KERNEL_PAGE).saturating_add(1))
+                        .saturating_mul(KERNEL_PAGE);
+                    let fallback_len = fallback_end.saturating_sub(fault_addr).min(rem).max(1);
+                    // SAFETY: `off + fallback_len <= len`。
+                    crate::host::copy_mapped(
+                        unsafe { dst.add(off) },
+                        fault_addr as *const u8,
+                        fallback_len,
+                        false,
+                    );
+                    off += fallback_len;
+                    continue;
+                }
+            }
+        }
+        let rem = len - off;
+        let blocks = rem / 32;
+        // SAFETY: `dst.add(off)` 至少有 `blocks * 32` 字节独占可写；源读故障由 `watch::on_write`
+        // 通过 `failing_exit` 跳转至 `victory_shadow_copy_avx2_failed` 并返回精确已完成块数。
+        let done_blocks = unsafe {
+            victory_shadow_copy_avx2((src + off) as *const u8, dst.add(off), blocks)
+        };
+        off += done_blocks * 32;
+        if done_blocks < blocks {
+            let fault_addr = src + off;
+            let max_probe_end = fault_addr.saturating_add(127);
+            let fallback_end = ((max_probe_end / KERNEL_PAGE).saturating_add(1))
+                .saturating_mul(KERNEL_PAGE);
+            let fallback_len = fallback_end.saturating_sub(fault_addr).min(len - off).max(1);
+            // SAFETY: `off + fallback_len <= len`。
+            crate::host::copy_mapped(
+                unsafe { dst.add(off) },
+                fault_addr as *const u8,
+                fallback_len,
+                false,
+            );
+            off += fallback_len;
+        }
+    }
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -5864,20 +6019,9 @@ impl Shadow {
         let start = self.start as usize;
         let upcheck = crate::host::upcheck::on();
         #[cfg(target_arch = "x86_64")]
-        let can_direct = !whole
-            && !upcheck
-            && crate::safecopy::on()
-            && {
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::copystat::mode() == 0
-                }
-                #[cfg(not(feature = "diagnostics"))]
-                {
-                    true
-                }
-            }
-            && std::arch::is_x86_feature_detected!("avx2");
+        let can_direct_copy = !upcheck && can_direct_avx2();
+        #[cfg(target_arch = "x86_64")]
+        let can_direct = !whole && can_direct_copy;
         let mut stats_total = 0u64;
         let mut stats_same = 0u64;
         let mut stats_changed = 0u64;
@@ -5894,7 +6038,15 @@ impl Shadow {
                 let was = upcheck.then(|| held.to_vec());
                 stats_total += n as u64;
                 if whole {
-                    // 整页首拷直写 `held`（未映射页由 `copy_mapped` 直接填零），省去 64 KiB `TITLE` 中转拷贝。
+                    // 整页首拷直写 `held`（未映射页由 VEH 回退 `copy_mapped` 填零），省去 64 KiB `TITLE` 中转拷贝与 `rep movsb`。
+                    #[cfg(target_arch = "x86_64")]
+                    if can_direct_copy {
+                        // SAFETY: 已验证 `can_direct_avx2()`（VEH 就绪且 AVX2 可用），`held` 独占可写且与客体地址不重叠。
+                        unsafe { direct_copy_into_slice(held.as_mut_ptr(), at, n) };
+                    } else {
+                        crate::host::copy_mapped(held.as_mut_ptr(), at as *const u8, n, false);
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
                     crate::host::copy_mapped(held.as_mut_ptr(), at as *const u8, n, false);
                     self.changed(at - start, at - start + n);
                     out_card_runs.push((at - start, at - start + n));
@@ -5988,6 +6140,15 @@ impl Shadow {
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
         } else {
+            #[cfg(target_arch = "x86_64")]
+            if can_direct_avx2() {
+                // SAFETY: `at` 位于 `self.data` 独占可写映射 `[from - start, to - start)` 内且与客体内存互不重叠，
+                // `can_direct_avx2()` 已确保 `safecopy::on()`（VEH 已安装）与 AVX2 可用。
+                unsafe { direct_copy_into_slice(at, from, to - from) };
+            } else {
+                crate::host::copy_mapped(at, from as *const u8, to - from, false);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
@@ -9407,6 +9568,198 @@ mod sharded_buffer_tests {
             0
         );
         assert_ne!(info.Protect & PAGE_GUARD, 0, "PAGE_GUARD 触发回退后必须保持重新武装");
+
+        // SAFETY: 释放测试分配。
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn copy_into_avx2_matches_copy_mapped_across_lengths_and_alignments() {
+        use super::{KERNEL_PAGE, PAGE, Shadow};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        const LEN: usize = 2 * PAGE;
+        // SAFETY: 独立测试分配并在末尾释放。
+        let region = unsafe {
+            VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert!(region != 0 && region.is_multiple_of(PAGE));
+
+        let src_bytes: Vec<u8> = (0..LEN)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 5) ^ 0x5A) & 0xff) as u8)
+            .collect();
+        // SAFETY: 已提交内存。
+        unsafe { std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), region as *mut u8, LEN) };
+
+        // 构造含额外头部偏移的目标缓冲，分别测试 32 B 对齐与非对齐目标指针（覆盖 WB 与 WC 对齐剥离分支）。
+        for dst_bias in [0usize, 1, 7, 16, 31] {
+            for carded in [false, true] {
+                let mut dst_buf = vec![0xA5u8; LEN + 64];
+                let mut ref_buf = vec![0xA5u8; LEN + 64];
+                // SAFETY: `dst_bias + LEN <= dst_buf.len()`。
+                let shadow = Shadow::unbacked(
+                    region as u64,
+                    unsafe { dst_buf.as_mut_ptr().add(dst_bias) },
+                    LEN as u64,
+                    carded,
+                );
+
+                // 覆盖 0、<32、32..128、128 边界、跨 4 KiB、跨 64 KiB 及整段 128 KiB 的多种偏移/长度组合。
+                let cases: &[(usize, usize)] = &[
+                    (0, 0),
+                    (0, 1),
+                    (3, 15),
+                    (5, 31),
+                    (0, 32),
+                    (1, 33),
+                    (13, 63),
+                    (0, 64),
+                    (19, 95),
+                    (0, 127),
+                    (0, 128),
+                    (7, 129),
+                    (31, 255),
+                    (17, 256),
+                    (KERNEL_PAGE - 19, 45),
+                    (KERNEL_PAGE - 64, 192),
+                    (11, KERNEL_PAGE - 1),
+                    (0, KERNEL_PAGE),
+                    (23, KERNEL_PAGE + 27),
+                    (PAGE - 131, 290),
+                    (0, PAGE),
+                    (0, LEN),
+                ];
+
+                for &(off, len) in cases {
+                    dst_buf.fill(0xA5);
+                    ref_buf.fill(0xA5);
+                    let mut dirty = Vec::new();
+                    let copied = shadow.copy_into(region + off, region + off + len, &mut dirty);
+                    assert_eq!(copied, len);
+                    if carded && len > 0 {
+                        assert_eq!(dirty, vec![(off, off + len)]);
+                    } else {
+                        assert!(dirty.is_empty());
+                    }
+                    // SAFETY: `dst_bias + off + len <= ref_buf.len()`。
+                    crate::host::copy_mapped(
+                        unsafe { ref_buf.as_mut_ptr().add(dst_bias + off) },
+                        (region + off) as *const u8,
+                        len,
+                        false,
+                    );
+                    assert_eq!(
+                        dst_buf, ref_buf,
+                        "copy_into 字节不匹配: dst_bias={dst_bias} carded={carded} off={off} len={len}"
+                    );
+                }
+            }
+        }
+
+        // SAFETY: 释放测试分配。
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn copy_into_avx2_falls_back_safely_on_unmapped_noaccess_and_guard_pages() {
+        use super::{KERNEL_PAGE, PAGE, Shadow};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+            PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+
+        // 预留 64 KiB，按 4 KiB 构造：页 0 可读写、页 1 未提交空洞、页 2 NOACCESS、页 3 PAGE_GUARD、页 4/5 可读写。
+        // SAFETY: 独立测试分配并在末尾释放。
+        let region = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE)
+        } as usize;
+        assert!(region != 0 && region.is_multiple_of(PAGE));
+        let commit = |page_idx: usize, protect: u32| {
+            // SAFETY: 在本测试保留区内按 4 KiB 页提交。
+            let p = unsafe {
+                VirtualAlloc((region + page_idx * KERNEL_PAGE) as *const _, KERNEL_PAGE, MEM_COMMIT, protect)
+            };
+            assert!(!p.is_null());
+        };
+        commit(0, PAGE_READWRITE);
+        commit(2, PAGE_NOACCESS);
+        commit(3, PAGE_READWRITE);
+        commit(4, PAGE_READWRITE);
+        commit(5, PAGE_READWRITE);
+
+        // SAFETY: 页 0、4、5 为已提交可读写的独立测试页。
+        unsafe {
+            for i in 0..KERNEL_PAGE {
+                ((region + i) as *mut u8).write_volatile(((i * 7 + 3) & 0xff) as u8);
+                ((region + 4 * KERNEL_PAGE + i) as *mut u8).write_volatile(((i * 11 + 5) & 0xff) as u8);
+                ((region + 5 * KERNEL_PAGE + i) as *mut u8).write_volatile(((i * 13 + 9) & 0xff) as u8);
+            }
+        }
+        let mut old = 0u32;
+        // SAFETY: 将已提交页 3 设为 `PAGE_GUARD`。
+        assert_ne!(
+            unsafe {
+                VirtualProtect(
+                    (region + 3 * KERNEL_PAGE) as *const _,
+                    KERNEL_PAGE,
+                    PAGE_READWRITE | PAGE_GUARD,
+                    &mut old,
+                )
+            },
+            0
+        );
+
+        const SPAN: usize = 6 * KERNEL_PAGE;
+
+        // 1. 整段对齐拷贝：页 0/4/5 完整还原，页 1（未提交）/ 页 2（NOACCESS）/ 页 3（PAGE_GUARD）安全回退为零。
+        let mut dst = vec![0x5Au8; SPAN];
+        let shadow = Shadow::unbacked(region as u64, dst.as_mut_ptr(), SPAN as u64, true);
+        let mut dirty = Vec::new();
+        assert_eq!(shadow.copy_into(region, region + SPAN, &mut dirty), SPAN);
+        assert_eq!(dirty, vec![(0, SPAN)]);
+        for (i, &b) in dst[..KERNEL_PAGE].iter().enumerate() {
+            assert_eq!(b, ((i * 7 + 3) & 0xff) as u8);
+            assert_eq!(dst[4 * KERNEL_PAGE + i], ((i * 11 + 5) & 0xff) as u8);
+            assert_eq!(dst[5 * KERNEL_PAGE + i], ((i * 13 + 9) & 0xff) as u8);
+        }
+        assert!(dst[KERNEL_PAGE..4 * KERNEL_PAGE].iter().all(|&b| b == 0));
+
+        // 2. 跨 4 KiB 故障边界的非对齐拷贝（覆盖 128 B quad 加载与 32 B 对齐剥离跨入未提交/NOACCESS/PAGE_GUARD 场景）。
+        let mut dst_unaligned = vec![0x7Cu8; SPAN + 32];
+        // SAFETY: `7 + SPAN <= dst_unaligned.len()`。
+        let shadow_u = Shadow::unbacked(
+            region as u64,
+            unsafe { dst_unaligned.as_mut_ptr().add(7) },
+            SPAN as u64,
+            false,
+        );
+        let from_u = region + KERNEL_PAGE - 64;
+        let to_u = region + 5 * KERNEL_PAGE + 93;
+        dirty.clear();
+        assert_eq!(shadow_u.copy_into(from_u, to_u, &mut dirty), to_u - from_u);
+        assert!(dirty.is_empty());
+        let slice_u = &dst_unaligned[7 + (KERNEL_PAGE - 64)..7 + (5 * KERNEL_PAGE + 93)];
+        for (i, &b) in slice_u[..64].iter().enumerate() {
+            assert_eq!(b, (((KERNEL_PAGE - 64 + i) * 7 + 3) & 0xff) as u8);
+        }
+        assert!(slice_u[64..64 + 3 * KERNEL_PAGE].iter().all(|&b| b == 0));
+        for (i, &b) in slice_u[64 + 3 * KERNEL_PAGE..64 + 4 * KERNEL_PAGE].iter().enumerate() {
+            assert_eq!(b, ((i * 11 + 5) & 0xff) as u8);
+        }
+        for (i, &b) in slice_u[64 + 4 * KERNEL_PAGE..64 + 4 * KERNEL_PAGE + 93].iter().enumerate() {
+            assert_eq!(b, ((i * 13 + 9) & 0xff) as u8);
+        }
+
+        // 3. 页 3 的 `PAGE_GUARD` 标志在两次拷贝触发回退后必须仍处于重新武装状态。
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: 有效输出结构体指针。
+        assert_ne!(
+            unsafe { VirtualQuery((region + 3 * KERNEL_PAGE) as *const _, &mut info, size_of_val(&info)) },
+            0
+        );
+        assert_ne!(info.Protect & PAGE_GUARD, 0, "PAGE_GUARD 触发 copy_into 回退后必须保持重新武装");
 
         // SAFETY: 释放测试分配。
         unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };

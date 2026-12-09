@@ -1750,6 +1750,21 @@ mod tests {
         assert_eq!(dst, [0; 4]);
     }
 
+    #[test]
+    fn host_list_retire_resets_staggers_and_respects_emergency_and_ram_tier() {
+        // 紧急压力下全档立即收敛至 8 次复位。
+        assert_eq!(super::host_list_retire_resets(0, true, true), 8);
+        assert_eq!(super::host_list_retire_resets(777, true, false), 8);
+        // 16–32 GiB 受限内存档：1024 + (id & 511)，范围 [1024, 1535] 且单调交错。
+        assert_eq!(super::host_list_retire_resets(0, false, true), 1024);
+        assert_eq!(super::host_list_retire_resets(511, false, true), 1535);
+        assert_eq!(super::host_list_retire_resets(512, false, true), 1024);
+        // 充裕内存档：4096 + (id & 1023)，范围 [4096, 5119]。
+        assert_eq!(super::host_list_retire_resets(0, false, false), 4096);
+        assert_eq!(super::host_list_retire_resets(1023, false, false), 5119);
+        assert_eq!(super::host_list_retire_resets(1024, false, false), 4096);
+    }
+
     /// Zeros for a title destination that went meanwhile are no fault.
     #[test]
     fn zeros_where_nothing_is_are_lost() {
@@ -1887,6 +1902,19 @@ struct PooledBudget {
     alloc_size: u64,
 }
 
+impl PooledBudget {
+    /// 列表已确认过 GPU fence（或未执行）退役时，跳过 `bury_lag` 即时归还至 `ready` 桶。
+    fn return_ready(&mut self) {
+        if let Some(buffer) = self.buffer.take()
+            && self.alloc_size > 0
+            && self.data != 0
+            && references(&buffer) == 1
+        {
+            shared_pool::give_ready(buffer, self.data as *mut u8, self.alloc_size);
+        }
+    }
+}
+
 impl Drop for PooledBudget {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take()
@@ -1905,6 +1933,18 @@ struct PooledUav {
     buffer: Option<ID3D12Resource>,
     cap: u64,
     pool_alloc: u64,
+}
+
+impl PooledUav {
+    /// 列表已确认过 GPU fence（或未执行）退役时，跳过 `bury_lag` 即时归还至 `SPARE_UAV.ready`。
+    fn return_ready(&mut self) {
+        if let Some(buffer) = self.buffer.take()
+            && self.pool_alloc > 0
+            && references(&buffer) == 1
+        {
+            shared_pool::give_uav_ready(buffer, self.pool_alloc);
+        }
+    }
 }
 
 impl Drop for PooledUav {
@@ -1975,8 +2015,10 @@ pub(crate) struct HostList {
     /// Monotonic identifier unique to the current recording of this list
     /// (assigned on creation and bumped on [`HostList::reset`]).
     recording_id: std::sync::atomic::AtomicU64,
+    list_id: u64,
     resets: std::sync::atomic::AtomicU32,
     oom_retired: AtomicBool,
+    landed_for_retire: AtomicBool,
     /// Set when `pass_plane` runs mid-list inside `twin_use` so the next draw
     /// or dispatch restores the host command-list state `record_plane_pass`
     /// clobbered (heaps, root signature, PSO, render targets, viewport,
@@ -1992,6 +2034,44 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        if !self.landed_for_retire.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(Some(b)) = self.budget.get_mut() {
+            b.return_ready();
+        }
+        if let Some(Some(u)) = self.card_budget.get_mut() {
+            u.return_ready();
+        }
+        if let Some(u) = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            u.return_ready();
+        }
+        if !emergency_pressure() {
+            let args = self.batch_args.get_mut().unwrap_or_else(|e| e.into_inner());
+            let left = std::mem::take(&mut args.1);
+            let mut buffers = std::mem::take(&mut args.0);
+            if left == 0 && !buffers.is_empty() {
+                buffers.retain(|b| references(b) == 1);
+                give_batch_buffers(buffers);
+            }
+        }
+    }
+}
+
+/// 计算单个 `HostList` 的交错退役复位阈值，避免同批列表同步触顶退休并严守 16 GB RAM 红线。
+#[inline]
+fn host_list_retire_resets(list_id: u64, emergency: bool, limited_host_ram: bool) -> u32 {
+    if emergency {
+        8
+    } else if limited_host_ram {
+        1024 + (list_id & 511) as u32
+    } else {
+        4096 + (list_id & 1023) as u32
+    }
 }
 
 /// A list's prelude: an allocator and a closed list (used by card-work / relay fetch).
@@ -5514,6 +5594,8 @@ impl Host {
                 ),
             );
         }
+        static NEXT_LIST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let list_id = NEXT_LIST_ID.fetch_add(1, Ordering::Relaxed);
         Ok(HostList {
             allocator,
             list: rec::Rec::new(list),
@@ -5534,8 +5616,10 @@ impl Host {
             epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
             write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
             recording_id: std::sync::atomic::AtomicU64::new(next_epoch()),
+            list_id,
             resets: std::sync::atomic::AtomicU32::new(0),
             oom_retired: AtomicBool::new(false),
+            landed_for_retire: AtomicBool::new(false),
             plane_clobbered: AtomicBool::new(false),
             _alive: Counted::new(),
             #[cfg(feature = "diagnostics")]
@@ -8359,11 +8443,20 @@ impl HostList {
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
     }
 
+    /// 标记本列表已确认 GPU 落地或未执行且即将退役，令 `Drop` 免 `bury_lag` 即时回池。
+    pub(crate) fn mark_landed_for_retire(&self) {
+        self.landed_for_retire.store(true, Ordering::Release);
+    }
+
     pub(crate) fn should_retire(&self) -> bool {
         if self.oom_retired.load(Ordering::Relaxed) {
             return true;
         }
-        let max_resets = if emergency_pressure() { 8 } else { 1024 };
+        let max_resets = host_list_retire_resets(
+            self.list_id,
+            emergency_pressure(),
+            crate::residency::limited_host_ram(),
+        );
         self.resets.load(Ordering::Relaxed) >= max_resets
     }
 
@@ -8375,6 +8468,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.landed_for_retire.store(false, Ordering::Release);
         self.resets.fetch_add(1, Ordering::Relaxed);
         self.recording_id.store(next_epoch(), Ordering::Relaxed);
         self.changed_something();

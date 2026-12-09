@@ -693,6 +693,31 @@ impl<B: Clone> Pool<B> {
         }
     }
 
+    /// 仅用于高压失衡救灾：先让到期静置块归位，再把全部已整块排空的空闲堆移出返回，
+    /// 由调用方在释放池锁后析构，避免在池锁内触发 WDDM 堆销毁抖动。
+    fn reclaim_empty_now(&mut self, now: u64) -> (Vec<B>, u64) {
+        while let Some(&(ready, piece)) = self.resting.front()
+            && ready <= now
+        {
+            self.resting.pop_front();
+            if let Some(block) = self.blocks[piece.block].as_mut() {
+                block.free.give(piece.start, piece.len);
+                block.free_bytes += piece.len;
+                self.unavailable -= piece.len;
+            }
+        }
+        let mut released = Vec::new();
+        for slot in &mut self.blocks {
+            if slot.as_ref().is_some_and(|b| b.free.whole(self.block_size))
+                && let Some(block) = slot.take()
+            {
+                released.push(block.memory);
+            }
+        }
+        let freed = released.len() as u64 * self.block_size;
+        (released, freed)
+    }
+
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
@@ -880,29 +905,68 @@ pub(crate) fn try_block_free_bytes() -> BlockFreeSnapshot {
     BlockFreeSnapshot { large, small }
 }
 
-/// Returns whether an already-occupied texture-pool block has a reusable free
-/// hole for `(size, alignment)` without creating a new WDDM heap or touching
-/// whole-empty spare blocks.
-pub(crate) fn has_reusable_hole(size: u64, alignment: u64) -> bool {
+/// 大小双纹理池（64 MiB 大池 / 16 MiB 小池）各自的非空块可复用空洞探测结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DualPoolHoles {
+    pub(crate) large: bool,
+    pub(crate) small: bool,
+}
+
+/// 独立探测大小双纹理池各自既有非空块内是否存在可复用空洞（零锁嵌套、绝不跨池误报）。
+pub(crate) fn dual_pool_holes(large_size: u64, small_size: u64, alignment: u64) -> DualPoolHoles {
     if !on() {
-        return false;
+        return DualPoolHoles { large: false, small: false };
     }
     let t = now();
-    if is_small_texture_size(size) {
-        let small_hit = {
-            let ripe = Ripe::now_small();
-            let mut pool = lock(&TEXTURES_SMALL);
-            pool.rested(t);
-            pool.has_non_empty_hole(size, alignment, ripe)
-        };
-        if small_hit {
-            return true;
-        }
+    let large = {
+        let ripe = Ripe::now();
+        let mut pool = lock(&TEXTURES);
+        pool.rested(t);
+        pool.has_non_empty_hole(large_size, alignment, ripe)
+    };
+    let small = {
+        let ripe = Ripe::now_small();
+        let mut pool = lock(&TEXTURES_SMALL);
+        pool.rested(t);
+        pool.has_non_empty_hole(small_size, alignment, ripe)
+    };
+    DualPoolHoles { large, small }
+}
+
+/// 高压失衡救灾：仅在 `!allow_new_texture_heap_lately()`（禁止新 WDDM 堆）期间生效，
+/// 非阻塞尝试释放富余侧纹理池（`release_small == true` 释放 16 MiB 小池，`false` 释放 64 MiB 大池）
+/// 的全部已整块排空空闲堆以归还 WDDM 物理显存，在池锁外析构堆句柄。
+///
+/// 严格防乒乓不变量（兼容 `fcbab530`）：`allow_new_texture_heap_lately() == true` 时直接返回 `0`，
+/// 绝不与 `take_ripe` 的预建空堆逻辑同时触发。
+pub(crate) fn try_release_empty_blocks_from(release_small: bool) -> u64 {
+    if !on() || crate::resource::allow_new_texture_heap_lately() {
+        return 0;
     }
-    let ripe = Ripe::now();
-    let mut pool = lock(&TEXTURES);
-    pool.rested(t);
-    pool.has_non_empty_hole(size, alignment, ripe)
+    let t = now();
+    let (released, freed) = if release_small {
+        let mut pool = match TEXTURES_SMALL.try_lock() {
+            Ok(pool) => pool,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return 0,
+        };
+        let res = pool.reclaim_empty_now(t);
+        let (w, f) = pool.spare_and_fragmented_room();
+        record_small_tex_room(w, f);
+        res
+    } else {
+        let mut pool = match TEXTURES.try_lock() {
+            Ok(pool) => pool,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return 0,
+        };
+        let res = pool.reclaim_empty_now(t);
+        let (w, f) = pool.spare_and_fragmented_room();
+        record_large_tex_room(w, f);
+        res
+    };
+    drop(released);
+    freed
 }
 
 /// Texture blocks (large + small) and the bytes their pieces hold (resting ones too),
@@ -1419,7 +1483,15 @@ pub(crate) unsafe fn texture_in_block(
         })?
     } else {
         // 黄金不变量：高压空洞复用态下严格仅在本池查找现有非空块空洞，绝不让小纹理跨池写入 64 MiB 大块。
-        lock(pool_mutex).take_existing_non_empty(size, align, now_ms, ripe)?
+        let taken = lock(pool_mutex).take_existing_non_empty(size, align, now_ms, ripe);
+        match taken {
+            Some(hit) => hit,
+            None => {
+                // 必须在释放 `pool_mutex` 后再通知 `resource`（后者可能非阻塞尝试释放另一侧池的整空块），杜绝锁序环。
+                crate::resource::note_pool_hole_miss(is_small);
+                return None;
+            }
+        }
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
@@ -2784,5 +2856,68 @@ void main() {
         assert_eq!(tight.blocks(), 5);
         assert_eq!(kept.len(), 19);
         assert_eq!(kept2.len(), 5);
+    }
+
+    #[test]
+    fn dual_pool_hole_checks_and_high_pressure_empty_reclaim_prevent_ping_pong() {
+        const MIB: u64 = 1 << 20;
+        const KIB: u64 = 1 << 10;
+        static TEST_LARGE_SPARES: AtomicUsize = AtomicUsize::new(2);
+        static TEST_SMALL_SPARES: AtomicUsize = AtomicUsize::new(4);
+
+        let mut large: Pool<u32> = Pool::with_block_size(BLOCK, 4, REST, &TEST_LARGE_SPARES);
+        let mut small: Pool<u32> = Pool::with_block_size(BLOCK_SMALL, 8, REST, &TEST_SMALL_SPARES);
+        let next_id = std::cell::Cell::new(0u32);
+        let make = || {
+            next_id.set(next_id.get() + 1);
+            Some(next_id.get())
+        };
+
+        // 1. 大池 1 个 64 MiB 块全部占满（2×32 MiB，0 空洞）；
+        //    小池：块 0 占用 12 MiB（留 4 MiB 空洞），块 1 占满后于 t=0 释放，块 2 占满后于 t=REST 释放。
+        let _l_a = large.take(BLOCK / 2, 64 * KIB, 0, make).unwrap();
+        let _l_b = large.take(BLOCK / 2, 64 * KIB, 0, make).unwrap();
+        assert_eq!(large.blocks(), 1);
+
+        let (s_keep1, _, _) = small.take(BLOCK_SMALL / 2, 64 * KIB, 0, make).unwrap();
+        let (s_keep2, _, _) = small.take(4 * MIB, 64 * KIB, 0, make).unwrap();
+        let (s_a1, _, _) = small.take(BLOCK_SMALL / 2, 64 * KIB, 0, make).unwrap();
+        let (s_a2, _, _) = small.take(BLOCK_SMALL / 2, 64 * KIB, 0, make).unwrap();
+        let (s_b1, _, _) = small.take(BLOCK_SMALL / 2, 64 * KIB, 0, make).unwrap();
+        let (s_b2, _, _) = small.take(BLOCK_SMALL / 2, 64 * KIB, 0, make).unwrap();
+        assert_eq!(small.blocks(), 3);
+        small.give(s_a1, 0);
+        small.give(s_a2, 0);
+        small.give(s_b1, REST);
+        small.give(s_b2, REST);
+        small.rested(REST);
+
+        // 独立探测：大池无 512 KiB 空洞，小池有 64 KiB 空洞，两者绝不互相遮蔽。
+        assert!(!large.has_non_empty_hole(512 * KIB, 64 * KIB, Ripe::ALL));
+        assert!(small.has_non_empty_hole(64 * KIB, 64 * KIB, Ripe::ALL));
+        assert_eq!(small.blocks(), 3);
+
+        // 2. 高压失衡救灾 `reclaim_empty_now`：仅释放已到期且整块全空的块，不动非空块也不动仍在静置期的块。
+        let (released1, freed1) = small.reclaim_empty_now(REST);
+        assert_eq!(released1.len(), 1);
+        assert_eq!(freed1, BLOCK_SMALL);
+        assert_eq!(small.blocks(), 2);
+
+        // 3. 静置期满后再次 `reclaim_empty_now`：释放新成熟空块，仅留非空块。
+        let (released2, freed2) = small.reclaim_empty_now(REST * 2);
+        assert_eq!(released2.len(), 1);
+        assert_eq!(freed2, BLOCK_SMALL);
+        assert_eq!(small.blocks(), 1);
+
+        // 4. 压力退出后恢复正常 `take_ripe`（兼容 `fcbab530`）：按 `ahead` 正常补建熟块后不再振荡。
+        let (s_after, _, _) = small
+            .take_ripe(256 * KIB, 64 * KIB, REST * 2, Ripe { started: 10, finished: 9, ahead: 1 }, make)
+            .unwrap();
+        assert_eq!(small.blocks(), 2);
+        let (s_after2, _, _) = small
+            .take_ripe(256 * KIB, 64 * KIB, REST * 2, Ripe { started: 11, finished: 10, ahead: 1 }, make)
+            .unwrap();
+        assert_eq!(small.blocks(), 2);
+        let _ = (s_keep1, s_keep2, s_after, s_after2);
     }
 }

@@ -2326,12 +2326,111 @@ fn effective_vram_usage(memory: Option<[u64; 4]>) -> u64 {
     vram_pressure_snapshot_with(memory, true).effective_used_bytes
 }
 
-/// 判断纹理上传队列是否可继续推进：
-/// - 常规压力下：有效显存占用必须低于 `room_pct`；
-/// - 原始物理显存高压回差态下：新 64 MiB WDDM 堆已被 `allow_new_texture_heap_lately` 严格禁止，
-///   只要物理显存低于紧急空洞复用上限（95%）且既有非空块中存在现成空洞，
-///   即允许零 WDDM 增量的池内空洞复用，不再在 88% 缓冲红线处一刀切误杀。
+/// 高压空洞复用态下出现空洞耗尽的纹理池侧，用于在 `let_go_idle` 定向优先驱逐并触发富余侧整空块释放。
 #[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StarvedPool {
+    None,
+    Large,
+    Small,
+}
+
+#[cfg(windows)]
+static STARVED_POOL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(windows)]
+static LAST_SURPLUS_RELEASE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 大小双纹理池独立空洞探针尺寸（避免 64 KiB 小池空洞遮蔽 512 KiB+ 大纹理所需的大池空洞）。
+#[cfg(windows)]
+const LARGE_HOLE_PROBE_BYTES: u64 = 512 << 10;
+#[cfg(windows)]
+const SMALL_HOLE_PROBE_BYTES: u64 = 64 << 10;
+
+#[cfg(windows)]
+fn note_starved_pool(starved: StarvedPool) {
+    let code = match starved {
+        StarvedPool::None => 0,
+        StarvedPool::Large => 1,
+        StarvedPool::Small => 2,
+    };
+    STARVED_POOL.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn current_starved_pool() -> StarvedPool {
+    match STARVED_POOL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => StarvedPool::Large,
+        2 => StarvedPool::Small,
+        _ => StarvedPool::None,
+    }
+}
+
+#[cfg(windows)]
+fn maybe_release_surplus_empty_blocks(release_small: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if allow_new_texture_heap_lately() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let prev = LAST_SURPLUS_RELEASE_MS.load(Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < 100 {
+        return;
+    }
+    if LAST_SURPLUS_RELEASE_MS
+        .compare_exchange(prev, now.max(1), Relaxed, Relaxed)
+        .is_ok()
+    {
+        let _ = crate::pool::try_release_empty_blocks_from(release_small);
+    }
+}
+
+/// 高压空洞复用态下本侧纹理池未命中既有非空块空洞时调用（调用方已释放本侧池锁）：
+/// 登记饥饿侧并按 100 ms 节流尝试把富余侧已排空的整块堆归还 WDDM。
+#[cfg(windows)]
+pub(crate) fn note_pool_hole_miss(is_small: bool) {
+    note_starved_pool(if is_small {
+        StarvedPool::Small
+    } else {
+        StarvedPool::Large
+    });
+    maybe_release_surplus_empty_blocks(!is_small);
+}
+
+/// 按纹理池侧独立判断是否存在可推进上传的显存/空洞空间：
+/// - 常规压力下：有效显存占用必须低于 `room_pct`；
+/// - 原始物理显存高压回差态下：新 WDDM 堆已被 `allow_new_texture_heap_lately` 严格禁止，
+///   仅当物理显存低于紧急空洞复用上限（95%）且**对应目标池**既有非空块内存在现成空洞时放行，
+///   避免 16 MiB 小池富余空洞误报掩盖 64 MiB 大池空洞枯竭（或反之）。
+#[cfg(windows)]
+fn pool_hole_allows_tier(
+    snap: VramPressureSnapshot,
+    room_pct: u64,
+    holes: crate::pool::DualPoolHoles,
+    is_small: bool,
+) -> bool {
+    if snap.budget_bytes == 0 {
+        return true;
+    }
+    if !snap.raw_high_pressure {
+        return snap.effective_used_bytes < snap.budget_bytes / 100 * room_pct;
+    }
+    let tier_hole = if is_small { holes.small } else { holes.large };
+    snap.raw_used_bytes < snap.budget_bytes / 100 * RAW_HOLE_REUSE_REDLINE_PCT && tier_hole
+}
+
+/// 上传队列主准入判定（`room_now`）：高压回差态下以大池空洞（`holes.large`）为门槛，
+/// 防止 16 MiB 小池富余遮蔽 64 MiB 大池枯竭而令绑定队列在 `deferred` 路径持续空转。
+#[cfg(windows)]
+fn room_allows_with_dual_holes(
+    snap: VramPressureSnapshot,
+    room_pct: u64,
+    holes: crate::pool::DualPoolHoles,
+) -> bool {
+    pool_hole_allows_tier(snap, room_pct, holes, false)
+}
+
+/// 判断纹理上传队列是否可继续推进（历史单布尔接口，保留供既有单测调用）。
+#[cfg(all(windows, test))]
 fn room_allows_with_pool_hole(
     snap: VramPressureSnapshot,
     room_pct: u64,
@@ -2571,10 +2670,23 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
             // room for them (`crate::shadow::ram_tight`).
             let percent = if crate::shadow::ram_tight() { room_percent().saturating_sub(3) } else { room_percent() };
             let snap = vram_pressure_snapshot(memory);
-            let has_pool_hole = snap.raw_high_pressure
+            let holes = if snap.raw_high_pressure
                 && snap.raw_used_bytes < snap.budget_bytes / 100 * RAW_HOLE_REUSE_REDLINE_PCT
-                && crate::pool::has_reusable_hole(64 * 1024, 64 * 1024);
-            room_allows_with_pool_hole(snap, percent, has_pool_hole)
+            {
+                crate::pool::dual_pool_holes(LARGE_HOLE_PROBE_BYTES, SMALL_HOLE_PROBE_BYTES, 64 * 1024)
+            } else {
+                crate::pool::DualPoolHoles { large: false, small: false }
+            };
+            if !snap.raw_high_pressure || snap.allow_new_texture_heap || (holes.large && holes.small) {
+                note_starved_pool(StarvedPool::None);
+            } else if !holes.large && holes.small {
+                note_starved_pool(StarvedPool::Large);
+                maybe_release_surplus_empty_blocks(true);
+            } else if holes.large && !holes.small {
+                note_starved_pool(StarvedPool::Small);
+                maybe_release_surplus_empty_blocks(false);
+            }
+            room_allows_with_dual_holes(snap, percent, holes)
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -3087,38 +3199,93 @@ fn can_evict_host_copy(
 }
 
 /// 计算大小双池驱逐阶段一的排序键 `(尾块优先级, 反转空闲指标, 最久未用时间戳)`：
-/// - **Tier 0**：64 MiB 大纹理池中空闲 `>= 32 MiB`（半空以上）的稀疏尾块排最前，按空闲 MiB 降序，
-///   清空 1 块即可向 WDDM 归还整整 64 MiB 物理显存；
-/// - **Tier 1**：64 MiB 大池 `[16, 32) MiB` 空闲块与 16 MiB 小池 `>= 8 MiB`（半空以上）尾块次之，按空闲占比降序；
-/// - **Tier 2**：高密块与非池化独立纹理按纯 LRU 年龄排序。
+/// - `StarvedPool::None`：与既有聚块规则一致（`LARGE >= 32 MiB` 尾块 > `LARGE >= 16 MiB` / `SMALL >= 8 MiB` > 高密/非池化 LRU）；
+/// - `StarvedPool::Large`：高压大池枯竭时除大池尾块外，亦将高密/满载 `LARGE` 块（Tier 2）排在高密 `SMALL` 与非池化（Tier 3）之前，
+///   同时保持富余侧 `SMALL >= 8 MiB` 尾块在 Tier 1 以加速排空归还 WDDM；
+/// - `StarvedPool::Small`：高压小池枯竭时优先排空 `SMALL` 尾块（Tier 0/1）及满载 `SMALL` 块（Tier 2），
+///   同时保持富余侧 `LARGE >= 32 MiB` 尾块在 Tier 1。
 #[cfg(windows)]
+#[inline]
+fn eviction_sort_key_for_pool_directed(
+    encoded_block: u32,
+    block_free: &crate::pool::BlockFreeSnapshot,
+    used_low32: u32,
+    starved: StarvedPool,
+) -> (u8, u64, u32) {
+    const LARGE_HALF_EMPTY: u64 = 32 << 20;
+    const LARGE_QUARTER_EMPTY: u64 = 16 << 20;
+    const SMALL_HALF_EMPTY: u64 = crate::pool::BLOCK_SMALL / 2;
+    const SMALL_QUARTER_EMPTY: u64 = crate::pool::BLOCK_SMALL / 4;
+
+    let Some((is_small, _)) = crate::pool::decode_pool_block(encoded_block) else {
+        let tail_tier = if starved == StarvedPool::None { 2 } else { 3 };
+        return (tail_tier, 0, used_low32);
+    };
+    let free_bytes = block_free.free_for(encoded_block).map_or(0, |(_, f)| f);
+    match starved {
+        StarvedPool::None => {
+            if !is_small {
+                if free_bytes >= LARGE_HALF_EMPTY {
+                    (0, u64::MAX - (free_bytes >> 20), used_low32)
+                } else if free_bytes >= LARGE_QUARTER_EMPTY {
+                    let pct = free_bytes.saturating_mul(100) / (64 << 20);
+                    (1, u64::MAX - pct, used_low32)
+                } else {
+                    (2, 0, used_low32)
+                }
+            } else if free_bytes >= SMALL_HALF_EMPTY {
+                let pct = free_bytes.saturating_mul(100) / crate::pool::BLOCK_SMALL;
+                (1, u64::MAX - pct, used_low32)
+            } else {
+                (2, 0, used_low32)
+            }
+        }
+        StarvedPool::Large => {
+            if !is_small {
+                if free_bytes >= LARGE_HALF_EMPTY {
+                    (0, u64::MAX - (free_bytes >> 20), used_low32)
+                } else if free_bytes >= LARGE_QUARTER_EMPTY {
+                    let pct = free_bytes.saturating_mul(100) / (64 << 20);
+                    (1, u64::MAX - pct, used_low32)
+                } else {
+                    (2, u64::MAX - (free_bytes >> 20), used_low32)
+                }
+            } else if free_bytes >= SMALL_HALF_EMPTY {
+                let pct = free_bytes.saturating_mul(100) / crate::pool::BLOCK_SMALL;
+                (1, u64::MAX - pct, used_low32)
+            } else {
+                (3, 0, used_low32)
+            }
+        }
+        StarvedPool::Small => {
+            if is_small {
+                if free_bytes >= SMALL_HALF_EMPTY {
+                    let pct = free_bytes.saturating_mul(100) / crate::pool::BLOCK_SMALL;
+                    (0, u64::MAX - pct, used_low32)
+                } else if free_bytes >= SMALL_QUARTER_EMPTY {
+                    let pct = free_bytes.saturating_mul(100) / crate::pool::BLOCK_SMALL;
+                    (1, u64::MAX - pct, used_low32)
+                } else {
+                    (2, u64::MAX - (free_bytes >> 16), used_low32)
+                }
+            } else if free_bytes >= LARGE_HALF_EMPTY {
+                let pct = free_bytes.saturating_mul(100) / (64 << 20);
+                (1, u64::MAX - pct, used_low32)
+            } else {
+                (3, 0, used_low32)
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
 #[inline]
 fn eviction_sort_key_for_pool(
     encoded_block: u32,
     block_free: &crate::pool::BlockFreeSnapshot,
     used_low32: u32,
 ) -> (u8, u64, u32) {
-    const LARGE_HALF_EMPTY: u64 = 32 << 20;
-    const LARGE_QUARTER_EMPTY: u64 = 16 << 20;
-    const SMALL_HALF_EMPTY: u64 = crate::pool::BLOCK_SMALL / 2;
-    let Some((is_small, free_bytes)) = block_free.free_for(encoded_block) else {
-        return (2, 0, used_low32);
-    };
-    if !is_small {
-        if free_bytes >= LARGE_HALF_EMPTY {
-            (0, u64::MAX - (free_bytes >> 20), used_low32)
-        } else if free_bytes >= LARGE_QUARTER_EMPTY {
-            let pct = free_bytes.saturating_mul(100) / (64 << 20);
-            (1, u64::MAX - pct, used_low32)
-        } else {
-            (2, 0, used_low32)
-        }
-    } else if free_bytes >= SMALL_HALF_EMPTY {
-        let pct = free_bytes.saturating_mul(100) / crate::pool::BLOCK_SMALL;
-        (1, u64::MAX - pct, used_low32)
-    } else {
-        (2, 0, used_low32)
-    }
+    eviction_sort_key_for_pool_directed(encoded_block, block_free, used_low32, StarvedPool::None)
 }
 
 #[cfg(all(windows, test))]
@@ -3193,6 +3360,11 @@ pub(crate) fn let_go_idle() {
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     // 在获取 `LIVE_TEXTURES` 之前非阻塞采样大小双纹理池各块空闲字节（高压与非压力态均按块聚拢排空），严禁形成锁序环。
     let block_free = crate::pool::try_block_free_bytes();
+    let starved = if allow_new_texture_heap_lately() {
+        StarvedPool::None
+    } else {
+        current_starved_pool()
+    };
     // 仅遍历活副本索引 `LIVE_TEXTURES`（避开 90%+ `made.is_none()` 死壳与诊断 `TEXTURES` 长锁）；
     // 紧急或高压态阻塞获取（`LIVE_TEXTURES` 仅由 ~100 ns 的插入/移除持有，绝不被 `census` 占用），
     // 防止高压清扫被并发创建短暂碰撞而白白跳过一整拍；常规非压力态仍用 `try_lock`。
@@ -3274,7 +3446,7 @@ pub(crate) fn let_go_idle() {
                 };
             if long_idle || stale {
                 let blk = r.host.pool_block.load(Relaxed);
-                let key = eviction_sort_key_for_pool(blk, &block_free, (used & 0xffff_ffff) as u32);
+                let key = eviction_sort_key_for_pool_directed(blk, &block_free, (used & 0xffff_ffff) as u32, starved);
                 candidates.push((key, at, stale));
             }
         }
@@ -3401,6 +3573,10 @@ pub(crate) fn let_go_idle() {
     // 整批推入一次 `retire`，避免数百张纹理逐个加锁与装箱放大扫表尾延迟。
     if !to_retire.is_empty() {
         crate::host::retire(to_retire);
+    }
+    // 高压失衡态下在锁外尝试将富余侧已排空成熟的整块堆即时归还 WDDM（严格受 `!allow_new_texture_heap_lately()` 门控）。
+    if starved != StarvedPool::None && !allow_new_texture_heap_lately() {
+        let _ = crate::pool::try_release_empty_blocks_from(starved == StarvedPool::Large);
     }
     if most != u64::MAX {
         let (next_streak, enter_cooldown) = advance_pressure_sweep_streak_with_cut(
@@ -7591,5 +7767,86 @@ float4 lit() : SV_Target { return 1.0; }
             }
         }
         assert!(unaffected >= 58, "expected isolated single-shard bump, only {unaffected}/63 untouched");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dual_pool_hole_admission_never_masks_large_starvation_with_small_holes() {
+        const MIB: u64 = 1 << 20;
+        let budget = 15_000 * MIB;
+        let used_90 = budget * 90 / 100;
+        let snap_high = compute_vram_pressure(budget, used_90, 0, 900 * MIB, 0, 0, 0, false);
+        assert!(snap_high.raw_high_pressure);
+        assert!(!snap_high.allow_new_texture_heap);
+
+        let small_only = crate::pool::DualPoolHoles { large: false, small: true };
+        let large_only = crate::pool::DualPoolHoles { large: true, small: false };
+        let both = crate::pool::DualPoolHoles { large: true, small: true };
+        let none = crate::pool::DualPoolHoles { large: false, small: false };
+
+        // 16 MiB 小池存在数百 MiB 空洞时，绝不能掩盖 64 MiB 大池空洞枯竭。
+        assert!(!room_allows_with_dual_holes(snap_high, DEFAULT_TEXTURE_ROOM_PCT, small_only));
+        assert!(pool_hole_allows_tier(snap_high, DEFAULT_TEXTURE_ROOM_PCT, small_only, true));
+        assert!(!pool_hole_allows_tier(snap_high, DEFAULT_TEXTURE_ROOM_PCT, large_only, true));
+        assert!(room_allows_with_dual_holes(snap_high, DEFAULT_TEXTURE_ROOM_PCT, large_only));
+        assert!(room_allows_with_dual_holes(snap_high, DEFAULT_TEXTURE_ROOM_PCT, both));
+        assert!(!room_allows_with_dual_holes(snap_high, DEFAULT_TEXTURE_ROOM_PCT, none));
+
+        // 95% 紧急空洞红线以上即便双池均有空洞也必须严格拒绝。
+        let used_95 = budget / 100 * RAW_HOLE_REUSE_REDLINE_PCT;
+        let snap_95 = compute_vram_pressure(budget, used_95, 0, 900 * MIB, 0, 0, 0, true);
+        assert!(!room_allows_with_dual_holes(snap_95, DEFAULT_TEXTURE_ROOM_PCT, both));
+        assert!(!pool_hole_allows_tier(snap_95, DEFAULT_TEXTURE_ROOM_PCT, both, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directed_eviction_sort_key_prioritizes_starved_pool_including_full_blocks() {
+        const MIB: u64 = 1 << 20;
+        let snap = crate::pool::BlockFreeSnapshot {
+            large: vec![40 * MIB, 20 * MIB, 0],
+            small: vec![12 * MIB, 6 * MIB, 0],
+        };
+        let l_tail = crate::pool::encode_pool_block(0, false);
+        let l_mid = crate::pool::encode_pool_block(1, false);
+        let l_full = crate::pool::encode_pool_block(2, false);
+        let s_tail = crate::pool::encode_pool_block(0, true);
+        let s_mid = crate::pool::encode_pool_block(1, true);
+        let s_full = crate::pool::encode_pool_block(2, true);
+        let standalone = u32::MAX;
+
+        // 大池饥饿：大池尾块（Tier 0）< 富余小池尾块/中空大块（Tier 1）< 满载大块（Tier 2）< 满载小块与非池化（Tier 3）。
+        let k_l_tail = eviction_sort_key_for_pool_directed(l_tail, &snap, 999, StarvedPool::Large);
+        let k_s_tail = eviction_sort_key_for_pool_directed(s_tail, &snap, 900, StarvedPool::Large);
+        let k_l_mid = eviction_sort_key_for_pool_directed(l_mid, &snap, 800, StarvedPool::Large);
+        let k_l_full = eviction_sort_key_for_pool_directed(l_full, &snap, 500, StarvedPool::Large);
+        let k_s_full = eviction_sort_key_for_pool_directed(s_full, &snap, 1, StarvedPool::Large);
+        let k_alone = eviction_sort_key_for_pool_directed(standalone, &snap, 2, StarvedPool::Large);
+        assert!(k_l_tail < k_s_tail);
+        assert!(k_s_tail < k_l_mid);
+        assert!(k_l_mid < k_l_full);
+        assert!(k_l_full < k_s_full);
+        assert!(k_l_full < k_alone);
+
+        // 小池饥饿：小池尾块（Tier 0）< 富余大池尾块/中空小块（Tier 1）< 满载小块（Tier 2）< 满载大块与非池化（Tier 3）。
+        let ks_s_tail = eviction_sort_key_for_pool_directed(s_tail, &snap, 999, StarvedPool::Small);
+        let ks_l_tail = eviction_sort_key_for_pool_directed(l_tail, &snap, 900, StarvedPool::Small);
+        let ks_s_mid = eviction_sort_key_for_pool_directed(s_mid, &snap, 800, StarvedPool::Small);
+        let ks_s_full = eviction_sort_key_for_pool_directed(s_full, &snap, 500, StarvedPool::Small);
+        let ks_l_full = eviction_sort_key_for_pool_directed(l_full, &snap, 1, StarvedPool::Small);
+        let ks_alone = eviction_sort_key_for_pool_directed(standalone, &snap, 2, StarvedPool::Small);
+        assert!(ks_s_tail < ks_l_tail);
+        assert!(ks_l_tail < ks_s_mid);
+        assert!(ks_s_mid < ks_s_full);
+        assert!(ks_s_full < ks_l_full);
+        assert!(ks_s_full < ks_alone);
+
+        // 无失衡时与原有默认聚块排序完全等价。
+        for blk in [l_tail, l_mid, l_full, s_tail, s_mid, s_full, standalone] {
+            assert_eq!(
+                eviction_sort_key_for_pool_directed(blk, &snap, 42, StarvedPool::None),
+                eviction_sort_key_for_pool(blk, &snap, 42)
+            );
+        }
     }
 }

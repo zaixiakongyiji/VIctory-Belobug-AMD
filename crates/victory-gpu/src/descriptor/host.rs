@@ -225,13 +225,31 @@ impl DynamicBits {
     }
 
     /// Whether slot `index` is marked taken. `None` when `index` is past the mask.
-    #[cfg(feature = "diagnostics")]
     fn occupied(&self, index: usize) -> Option<bool> {
         if index >= self.len {
             return None;
         }
         let word = *self.words.get(index >> 6)?;
         Some(word & (1u64 << (index & 63)) != 0)
+    }
+
+    #[inline]
+    fn is_set(&self, index: usize) -> bool {
+        self.occupied(index).unwrap_or(false)
+    }
+
+    #[inline]
+    fn set_bit(&mut self, index: usize) {
+        if index < self.len {
+            self.words[index >> 6] |= 1u64 << (index & 63);
+        }
+    }
+
+    #[inline]
+    fn clear_bit(&mut self, index: usize) {
+        if index < self.len {
+            self.words[index >> 6] &= !(1u64 << (index & 63));
+        }
     }
 
     fn set_range(&mut self, first: usize, n: usize) {
@@ -305,6 +323,8 @@ pub(crate) struct HostHeap {
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    /// Lock-free count mirror of `away.len()` so `texture_slot_here` skips locking when empty.
+    away_len: std::sync::atomic::AtomicU32,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -317,9 +337,16 @@ pub(crate) struct HostHeap {
     /// Raw COM pointer mirror of `kept` for lock-free same-resource fast-path
     /// on exclusively-owned dynamic slots (`index >= self.count`).
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, DynamicBits)>,
+    /// Last frame on which incremental `kept` reclamation ran for this heap.
+    kept_sweep_frame: std::sync::atomic::AtomicU64,
+    /// Rolling cursor across `0..self.dynamic` for idle dynamic-slot `kept` reclamation.
+    kept_dyn_cursor: std::sync::atomic::AtomicU32,
+    /// Rolling cursor across `0..self.count` for dead title-slot `kept` reclamation.
+    kept_title_cursor: std::sync::atomic::AtomicU32,
+    /// Where the search for free dynamic slots starts, which are taken
+    /// (by lists not yet reset), and which free slots have already stayed
+    /// unused across one full `kept` sweep cycle (`idle_seen`).
+    next: Mutex<(u32, DynamicBits, DynamicBits)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -783,6 +810,34 @@ fn record_key(handle: u64) -> u64 {
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
 }
+
+/// 经由 `read_into` 安全读取标题描述符槽位的记录键；页未映射时返回 `None`，非视图记录返回 `Some(0)`。
+fn safe_record_key(handle: u64) -> Option<u64> {
+    if handle == 0 {
+        return None;
+    }
+    let mut raw = [0u8; 12];
+    if !crate::host::read_into(handle as *const u8, &mut raw) {
+        return None;
+    }
+    let tag = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let i = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let generation = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    Some(if tag == VIEW_TAG {
+        u64::from(generation) << 32 | u64::from(i)
+    } else {
+        0
+    })
+}
+
+/// 增量 `HostHeap::kept` 回收每帧限额常量：确保无锁快跳为主、每帧耗时 < 50 µs 且永不挤占动态槽余量。
+const DYN_KEPT_SCAN_BUDGET: u32 = 4096;
+const DYN_KEPT_CLEAR_LIMIT: usize = 256;
+const DYN_KEPT_MIN_FREE: u32 = 4096;
+const TITLE_KEPT_SCAN_BUDGET: u32 = 1024;
+const TITLE_KEPT_RECLAIM_LIMIT: usize = 64;
+const TITLE_KEPT_LIVE_PROBES: usize = 64;
+const TITLE_KEPT_MAPPED_PROBES: usize = 32;
 
 /// Levels on demand (`crate::tiles`): where the placed textures start
 /// whose last upload left a held level without tiles (the card had no
@@ -1297,6 +1352,10 @@ pub(crate) struct DueSlot {
 
 /// 长期未映射僵尸槽的连续未命中阈值（`looks >= 4 && mapped == 0 && checked.fingerprint == 0`）。
 pub(crate) const ZOMBIE_LOOKS_THRESHOLD: u8 = 4;
+/// 长期未映射僵尸槽转入休眠（移出 `by_due` 定时轮询、仅留 `slots` 映射待重映射/覆写 1 帧唤醒）的阈值。
+pub(crate) const ZOMBIE_DORMANT_LOOKS: u8 = 16;
+/// 休眠僵尸槽的 `due` 哨兵值：凡 `due == DORMANT_DUE` 的条目不驻留 `by_due`，彻底退出周期轮询。
+const DORMANT_DUE: u64 = u64::MAX;
 /// 存在 `fresh`/`partly` 积压时，单轮允许轮询的僵尸槽上限（严格按 `by_due` 到期先后 FIFO）。
 pub(crate) const ZOMBIE_POLL_QUOTA_WITH_FRESH: usize = 256;
 /// 长期未映射僵尸槽的退避下限/上限帧数，以及按槽位散列打散的掩码（`index % 32`）。
@@ -1395,11 +1454,16 @@ impl TextureQueue {
         }
     }
 
-    fn insert(&mut self, index: u32, waiting: Waiting) {
+    fn insert(&mut self, index: u32, mut waiting: Waiting) {
+        if waiting.due == DORMANT_DUE {
+            waiting.due = DORMANT_DUE - 1;
+        }
         let new_due = waiting.due;
         let (nw, np) = Self::count_delta(&waiting);
         if let Some(old) = self.slots.insert(index, waiting) {
-            self.by_due.remove(&(old.due, index));
+            if old.due != DORMANT_DUE {
+                self.by_due.remove(&(old.due, index));
+            }
             let (ow, op) = Self::count_delta(&old);
             self.waiting_mem = self.waiting_mem - ow + nw;
             self.partly_count = self.partly_count - op + np;
@@ -1413,7 +1477,9 @@ impl TextureQueue {
 
     fn take_out(&mut self, index: u32) -> bool {
         if let Some(old) = self.slots.remove(&index) {
-            self.by_due.remove(&(old.due, index));
+            if old.due != DORMANT_DUE {
+                self.by_due.remove(&(old.due, index));
+            }
             let (ow, op) = Self::count_delta(&old);
             self.waiting_mem -= ow;
             self.partly_count -= op;
@@ -1435,8 +1501,12 @@ impl TextureQueue {
         let new_due = w.due;
         let (nw, np) = Self::count_delta(w);
         if new_due != old_due {
-            self.by_due.remove(&(old_due, index));
-            self.by_due.insert((new_due, index));
+            if old_due != DORMANT_DUE {
+                self.by_due.remove(&(old_due, index));
+            }
+            if new_due != DORMANT_DUE {
+                self.by_due.insert((new_due, index));
+            }
         }
         self.waiting_mem = self.waiting_mem - ow + nw;
         self.partly_count = self.partly_count - op + np;
@@ -1578,23 +1648,32 @@ impl TextureQueue {
 
     /// Nothing to upload at slot `index` now:
     /// - 短期未映射（`looks < 4`）或部分已映射（`mapped > 0`）沿用 `most`（`VICTORY_TEXTURE_LOOK_MS`）快退避；
-    /// - 长期未映射僵尸槽（`looks >= 4 && mapped == 0`）升级至 `zombie_most`（`64..=256` 帧）并叠加
-    ///   `index % 32` 错峰，避免低帧率下万级僵尸槽同帧集中惊群。
+    /// - 长期未映射僵尸槽（`4 <= looks < 16 && mapped == 0`）升级至 `zombie_most`（`64..=256` 帧）并叠加
+    ///   `index % 32` 错峰，避免低帧率下万级僵尸槽同帧集中惊群；
+    /// - 持续未映射达 `ZOMBIE_DORMANT_LOOKS`（16）且 `mapped == 0 && checked.fingerprint == 0` 时移出
+    ///   `by_due` 进入休眠（`due = DORMANT_DUE`），仍保留于 `slots` 与 `Spans`，由 `REMAPPED`/`written`/`changed`
+    ///   1 帧即时唤醒归队，彻底消除 5 小时后 `bk` 与红黑树膨胀。
     fn later_with_cap(&mut self, index: u32, write: u64, frame: u64, most: u64, zombie_most: u64) {
         self.update_same(index, write, |w| {
             if w.mapped == 0 {
                 w.checked = TextureRecheck::default();
             }
-            let wait = if w.mapped > 0 || w.looks < ZOMBIE_LOOKS_THRESHOLD {
-                (1u64 << w.looks.min(16)).min(most.max(1))
-            } else {
-                let cap = zombie_most.clamp(ZOMBIE_BACKOFF_MIN_FRAMES, ZOMBIE_BACKOFF_MAX_FRAMES);
-                let base = (1u64 << w.looks.saturating_add(2).min(16)).clamp(ZOMBIE_BACKOFF_MIN_FRAMES, cap);
-                base.saturating_add(u64::from(index) & ZOMBIE_STAGGER_MASK)
-            };
-            w.due = frame.saturating_add(wait);
-            w.looks = w.looks.saturating_add(1);
+            let prev_looks = w.looks;
+            let next_looks = prev_looks.saturating_add(1);
+            w.looks = next_looks;
             w.away = crate::host::now_ms();
+            if w.mapped == 0 && w.checked.fingerprint == 0 && next_looks >= ZOMBIE_DORMANT_LOOKS {
+                w.due = DORMANT_DUE;
+            } else {
+                let wait = if w.mapped > 0 || prev_looks < ZOMBIE_LOOKS_THRESHOLD {
+                    (1u64 << prev_looks.min(16)).min(most.max(1))
+                } else {
+                    let cap = zombie_most.clamp(ZOMBIE_BACKOFF_MIN_FRAMES, ZOMBIE_BACKOFF_MAX_FRAMES);
+                    let base = (1u64 << prev_looks.saturating_add(2).min(16)).clamp(ZOMBIE_BACKOFF_MIN_FRAMES, cap);
+                    base.saturating_add(u64::from(index) & ZOMBIE_STAGGER_MASK)
+                };
+                w.due = frame.saturating_add(wait).min(DORMANT_DUE - 1);
+            }
         });
     }
 
@@ -1608,7 +1687,8 @@ impl TextureQueue {
     /// room again ([`TextureQueue::room`]).
     fn hold(&mut self, index: u32, write: u64, due: u64) {
         if self.update_same(index, write, |w| {
-            w.due = w.due.max(due);
+            let clamped = due.min(DORMANT_DUE - 1);
+            w.due = if w.due == DORMANT_DUE { clamped } else { w.due.max(clamped) };
         }) {
             self.held.insert(index, write);
         }
@@ -2253,9 +2333,13 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
+            away_len: std::sync::atomic::AtomicU32::new(0),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
-            next: Mutex::new((0, DynamicBits::new(extra as usize))),
+            kept_sweep_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            kept_dyn_cursor: std::sync::atomic::AtomicU32::new(0),
+            kept_title_cursor: std::sync::atomic::AtomicU32::new(0),
+            next: Mutex::new((0, DynamicBits::new(extra as usize), DynamicBits::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2384,7 +2468,7 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
+        let (next, taken, idle_seen) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n_usize = n as usize;
@@ -2420,6 +2504,7 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken.set_range(first, n_usize);
+        idle_seen.clear_range(first, first + n_usize);
         self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n_usize) % end) as u32;
         Some(self.count + first as u32)
@@ -2804,10 +2889,12 @@ impl HostHeap {
                 Some(&(was, since)) if was == key && now.saturating_sub(since) < wait => return false,
                 Some(&(was, _)) if was == key => {
                     away.remove(&index);
+                    self.away_len.store(away.len() as u32, std::sync::atomic::Ordering::Release);
                 }
                 _ if wait == 0 => {}
                 _ => {
                     away.insert(index, (key, now));
+                    self.away_len.store(away.len() as u32, std::sync::atomic::Ordering::Release);
                     return false;
                 }
             }
@@ -3144,9 +3231,12 @@ impl HostHeap {
     /// The memory of the texture title slot `index` views is there (again):
     /// see [`HostHeap::texture_slot_gone`].
     pub(crate) fn texture_slot_here(&self, index: u32) {
+        if self.away_len.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
         let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
-        if !away.is_empty() {
-            away.remove(&index);
+        if away.remove(&index).is_some() {
+            self.away_len.store(away.len() as u32, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -3448,6 +3538,7 @@ impl HostHeap {
         let end = (at + n).min(self.dynamic) as usize;
         if (at as usize) < end {
             let given = guard.1.clear_range(at as usize, end);
+            guard.2.clear_range(at as usize, end);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
@@ -3468,11 +3559,310 @@ impl HostHeap {
             let end = (at + n).min(self.dynamic) as usize;
             if (at as usize) < end {
                 given_total = given_total.saturating_add(guard.1.clear_range(at as usize, end));
+                guard.2.clear_range(at as usize, end);
             }
         }
         if given_total > 0 {
             self.free.fetch_add(given_total, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// 每帧至多触发一次增量 `kept` 保活资源清扫（分别处理跨周期未复用动态槽与已确证死亡标题槽）。
+    pub(crate) fn sweep_kept_once_per_frame(&self, frame: u64, title_start: u64, step: u64) -> (usize, usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        if self.sampler {
+            return (0, 0);
+        }
+        if self.kept_sweep_frame.load(Relaxed) == frame {
+            return (0, 0);
+        }
+        if self.kept_sweep_frame.swap(frame, AcqRel) == frame {
+            return (0, 0);
+        }
+        self.sweep_kept_incremental(
+            frame,
+            title_start,
+            step,
+            DYN_KEPT_SCAN_BUDGET,
+            DYN_KEPT_CLEAR_LIMIT,
+            TITLE_KEPT_SCAN_BUDGET,
+            TITLE_KEPT_RECLAIM_LIMIT,
+        )
+    }
+
+    /// 增量回收 `HostHeap::kept` 滞留的 COM 引用，同时严守 0 GPU UAF 与 0 误清常驻 bindless 资源：
+    /// 1) 动态槽（`index >= self.count`）：经 `kept_raw != 0` 无锁预筛 + `idle_seen` 整轮宽限后独占认领，
+    ///    覆写 `StaticNulls` 空描述符、清 `kept`/`kept_raw` 并归还动态位图，旧资源经 `retire_resource` 延后释放；
+    /// 2) 标题槽（`index < self.count`）：仅清扫 100% 证实死亡的槽位（`!is_view_live`、标题堆已清零或非近期
+    ///    覆写改道、未映射流式 placed 纹理经 `texture_slot_gone` 宽限卸载、或未映射 CBV），绝不触碰仍映射的常驻视图。
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_kept_incremental(
+        &self,
+        frame: u64,
+        title_start: u64,
+        step: u64,
+        dyn_scan: u32,
+        dyn_clear: usize,
+        title_scan: u32,
+        title_reclaim: usize,
+    ) -> (usize, usize) {
+        let dyn_freed = self.sweep_idle_dynamic_kept(dyn_scan, dyn_clear);
+        let title_freed = self.sweep_dead_title_kept(frame, title_start, step, title_scan, title_reclaim);
+        (dyn_freed, title_freed)
+    }
+
+    /// 增量回收跨整轮扫描仍空闲未复用的动态槽（`self.count .. self.count + self.dynamic`）中的 `kept` 引用：
+    /// 首次见空闲仅置 `idle_seen` 位以保全 `dynamic_prefer` 热槽零 `AddRef` 复用；下一轮仍空闲则独占认领后
+    /// 覆写静态空描述符、清零 `kept`/`kept_raw`、归还槽位并经 `retire_resource` 延后释放 COM 引用。
+    fn sweep_idle_dynamic_kept(&self, scan_budget: u32, clear_limit: usize) -> usize {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if self.sampler || self.dynamic == 0 || scan_budget == 0 || clear_limit == 0 {
+            return 0;
+        }
+        let total = self.dynamic;
+        let min_free = DYN_KEPT_MIN_FREE.min(total / 2);
+        if self.free.load(Relaxed) <= min_free {
+            return 0;
+        }
+        let start = self.kept_dyn_cursor.load(Relaxed) % total;
+        let scan = scan_budget.min(total);
+        let mut candidates: Vec<u32> = Vec::new();
+        let mut advanced = 0u32;
+        for step_i in 0..scan {
+            advanced = step_i + 1;
+            let rel = (start + step_i) % total;
+            let idx = (self.count + rel) as usize;
+            if self.kept_raw[idx].load(Acquire) != 0 {
+                candidates.push(rel);
+                if candidates.len() >= clear_limit {
+                    break;
+                }
+            }
+        }
+        self.kept_dyn_cursor.store((start + advanced) % total, Relaxed);
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut claimed: Vec<u32> = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let avail_free = self.free.load(Relaxed);
+            let claim_cap = avail_free.saturating_sub(min_free) as usize;
+            if claim_cap > 0 {
+                for rel in candidates {
+                    let r = rel as usize;
+                    if guard.1.is_set(r) {
+                        guard.2.clear_bit(r);
+                    } else if !guard.2.is_set(r) {
+                        guard.2.set_bit(r);
+                    } else if claimed.len() < claim_cap {
+                        guard.1.set_bit(r);
+                        guard.2.clear_bit(r);
+                        claimed.push(rel);
+                    }
+                }
+                if !claimed.is_empty() {
+                    self.free.fetch_sub(claimed.len() as u32, Relaxed);
+                }
+            }
+        }
+        if claimed.is_empty() {
+            return 0;
+        }
+        claimed.sort_unstable();
+        let mut batch = CopyBatch::new();
+        let mut to_retire: Vec<ID3D12Resource> = Vec::with_capacity(claimed.len());
+        let static_null = static_null_tex2d_srv();
+        for &rel in &claimed {
+            let index = self.count + rel;
+            if let Some(src) = static_null {
+                batch.push_main(self, index, src);
+            } else {
+                null_view(self.at(index));
+                self.put(index);
+            }
+            self.clear_twin_batched(index, Some(&mut batch));
+            if let Some(old) = self.keep_swap(index, None) {
+                to_retire.push(old);
+            }
+        }
+        batch.flush(self);
+        let mut release_ranges: Vec<(u32, u32)> = Vec::new();
+        let mut i = 0usize;
+        while i < claimed.len() {
+            let start_rel = claimed[i];
+            let mut end_rel = start_rel + 1;
+            i += 1;
+            while i < claimed.len() && claimed[i] == end_rel {
+                end_rel += 1;
+                i += 1;
+            }
+            release_ranges.push((self.count + start_rel, end_rel - start_rel));
+        }
+        self.release_batch(&release_ranges);
+        let reclaimed = to_retire.len();
+        for old in to_retire {
+            crate::host::retire_resource(old);
+        }
+        if reclaimed > 0 {
+            crate::host::flush_retired_tls();
+        }
+        reclaimed
+    }
+
+    /// 增量回收标题可见堆槽位（`0..self.count`）中 100% 证实已失活的 `kept` 资源：
+    /// - 利用 `kept_raw[idx] == 0` 无锁秒跳空槽，单轮严格限制扫描数、活跃探查数、映射探测数与回收数；
+    /// - 仅处理：① `!is_view_live`（资源已释放/遗忘）；② 标题堆记录已清零或非近期改写；
+    ///   ③ 流式 placed 纹理全 mip 未映射（交由 `texture_slot_gone` 按 `VICTORY_TEXTURE_AWAY_MS` 安全卸载）；
+    ///   ④ `View::Constant` 目标内存完全未映射。绝不误清仍有效映射的常驻 bindless 纹理/LUT/缓冲。
+    fn sweep_dead_title_kept(
+        &self,
+        frame: u64,
+        title_start: u64,
+        step: u64,
+        scan_budget: u32,
+        reclaim_limit: usize,
+    ) -> usize {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if self.sampler || self.count == 0 || scan_budget == 0 || reclaim_limit == 0 {
+            return 0;
+        }
+        let total = self.count;
+        let start = self.kept_title_cursor.load(Relaxed) % total;
+        let scan = scan_budget.min(total);
+        let mut advanced = 0u32;
+        let mut reclaimed = 0usize;
+        let mut live_probes = 0usize;
+        let mut mapped_probes = 0usize;
+
+        for step_i in 0..scan {
+            if reclaimed >= reclaim_limit || live_probes >= TITLE_KEPT_LIVE_PROBES {
+                break;
+            }
+            advanced = step_i + 1;
+            let index = (start + step_i) % total;
+            if self.kept_raw[index as usize].load(Acquire) == 0 {
+                continue;
+            }
+            let Some(made_key) = self.made.get(index).filter(|&k| k != 0) else {
+                // `made == 0 && kept_raw != 0` 为全局共享 1×1 `neutral()` 灰图替身，非池内纹理/缓冲。
+                continue;
+            };
+            live_probes += 1;
+            let (i, generation) = (made_key as u32, (made_key >> 32) as u32);
+            if !super::is_view_live(i, generation) {
+                if self.reclaim_dead_title_slot(index, made_key, NULL_TEX2D_SRV, None, true, || {
+                    !super::is_view_live(i, generation)
+                }) {
+                    reclaimed += 1;
+                }
+                continue;
+            }
+            if title_start != 0 && step != 0 {
+                let handle = title_start.saturating_add(u64::from(index).saturating_mul(step));
+                if let Some(cur_key) = safe_record_key(handle) {
+                    if cur_key == 0 {
+                        if self.reclaim_dead_title_slot(index, made_key, NULL_TEX2D_SRV, None, true, || {
+                            safe_record_key(handle) == Some(0)
+                        }) {
+                            reclaimed += 1;
+                        }
+                        continue;
+                    }
+                    if cur_key != made_key {
+                        if !self.tabled_lately(index, frame) {
+                            let before_raw = self.kept_raw[index as usize].load(Acquire);
+                            let _ = self.mirror(index, handle, false);
+                            if self.kept_raw[index as usize].load(Acquire) != before_raw {
+                                reclaimed += 1;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            if mapped_probes >= TITLE_KEPT_MAPPED_PROBES {
+                continue;
+            }
+            let Some(view) = view_at(i, generation) else {
+                continue;
+            };
+            match view {
+                View::Placed(false, resource, desc) if resource[0] != 1 => {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    let first = crate::resource::first_mip(&desc);
+                    let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                    if address != 0 && len > 0 {
+                        mapped_probes += 1;
+                        if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
+                            if self.texture_slot_gone(index) {
+                                reclaimed += 1;
+                            }
+                        } else {
+                            self.texture_slot_here(index);
+                        }
+                    }
+                }
+                View::Constant(address, size) if address != 0 && size > 0 => {
+                    mapped_probes += 1;
+                    let check_len = (size as usize).clamp(1, 64 << 10);
+                    if crate::texture::mapped_bytes(address as *const u8, check_len) == 0 {
+                        let fallback = View::Constant(0, 0);
+                        if self.reclaim_dead_title_slot(index, made_key, NULL_CBV, Some(&fallback), false, || {
+                            crate::texture::mapped_bytes(address as *const u8, check_len) == 0
+                        }) {
+                            reclaimed += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.kept_title_cursor.store((start + advanced) % total, Relaxed);
+        if reclaimed > 0 {
+            crate::host::flush_retired_tls();
+        }
+        reclaimed
+    }
+
+    /// 持 `Made` 槽锁二次校验并回收单个已证死亡的标题槽位：先清 `quick`/`made`、覆写 `StaticNulls` 空描述符
+    /// 并清 raw twin，再摘出 `kept` 旧资源于释放 `Made` 锁后交由 `retire_resource` 延后至 GPU fence 释放。
+    fn reclaim_dead_title_slot(
+        &self,
+        index: u32,
+        expected_key: u64,
+        null_kind: u8,
+        fallback_view: Option<&View>,
+        clear_meta: bool,
+        still_dead: impl FnOnce() -> bool,
+    ) -> bool {
+        if index >= self.count || expected_key == 0 || self.sampler {
+            return false;
+        }
+        let old = {
+            let _held = self.made.lock(index);
+            if self.made.get(index) != Some(expected_key) || !still_dead() {
+                return false;
+            }
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+            if !self.null_kind_is(index, null_kind) {
+                self.write_static_null(index, null_kind, fallback_view, None);
+            }
+            self.clear_twin(index);
+            let old = self.keep_swap(index, None);
+            if clear_meta {
+                let _ = self.note_buffer(index, None, false);
+            }
+            old
+        };
+        if let Some(res) = old {
+            self.texture_slot_here(index);
+            crate::host::retire_resource(res);
+            true
+        } else {
+            false
         }
     }
 
@@ -9452,14 +9842,235 @@ mod tests {
             assert!(heap.keep_swap(2, None).is_none());
         }
     }
+
+    /// 验证 `TextureQueue` 长期未映射僵尸槽达 `ZOMBIE_DORMANT_LOOKS`（16）后自动移出 `by_due` 休眠，
+    /// 彻底脱离定时轮询；同时 `partly` 永不休眠，且 `changed()`（`REMAPPED`）与 `written()` 均能 1 帧复活归队。
+    #[test]
+    fn texture_queue_dormant_zombie_eviction_and_one_frame_wakeup() {
+        let mut q = TextureQueue::default();
+
+        // 槽 100 / 101：长期未映射僵尸槽，连续 15 轮仍在 `by_due`，第 16 轮转入休眠并移出 `by_due`。
+        q.written(100, 1, 1, false);
+        q.written(101, 1, 1, false);
+        let w100 = q.slots[&100].write;
+        let w101 = q.slots[&101].write;
+        let mut f = 1u64;
+        for step in 1..ZOMBIE_DORMANT_LOOKS {
+            q.later_with_cap(100, w100, f, 3, ZOMBIE_BACKOFF_MIN_FRAMES);
+            q.later_with_cap(101, w101, f, 3, ZOMBIE_BACKOFF_MIN_FRAMES);
+            assert_eq!(q.slots[&100].looks, step);
+            assert_ne!(q.slots[&100].due, DORMANT_DUE);
+            assert!(q.by_due.contains(&(q.slots[&100].due, 100)));
+            f = q.slots[&100].due;
+        }
+        assert_eq!(q.by_due.len(), 2);
+
+        // 第 16 轮未命中：两个槽均进入休眠（`due == DORMANT_DUE`），从 `by_due` 摘除但保留在 `slots` 中。
+        q.later_with_cap(100, w100, f, 3, ZOMBIE_BACKOFF_MIN_FRAMES);
+        q.later_with_cap(101, w101, f, 3, ZOMBIE_BACKOFF_MIN_FRAMES);
+        assert_eq!(q.slots[&100].looks, ZOMBIE_DORMANT_LOOKS);
+        assert_eq!(q.slots[&100].due, DORMANT_DUE);
+        assert_eq!(q.slots[&101].due, DORMANT_DUE);
+        assert_eq!(q.slots.len(), 2);
+        assert!(q.by_due.is_empty(), "休眠僵尸槽必须移出 by_due");
+        let (due_max, census_max, fresh_max) = q.all_due_and_census(u64::MAX, true);
+        assert_eq!(census_max[0], 2);
+        assert_eq!(census_max[1], 0, "休眠僵尸槽在任意帧（含 u64::MAX）均不应被轮询唤醒");
+        assert_eq!(fresh_max, 0);
+        assert!(TextureQueue::in_order(due_max, 64).is_empty());
+
+        // 槽 200：`partly`（`mapped > 0`）即使连续 20 次 `later_with_cap` 也永不休眠。
+        q.written(200, 10, 10, false);
+        let w200 = q.slots[&200].write;
+        q.partly(200, w200, 10, 4096);
+        for step in 0..20u64 {
+            q.later_with_cap(200, w200, 10 + step * 4, 3, ZOMBIE_BACKOFF_MIN_FRAMES);
+        }
+        assert_ne!(q.slots[&200].due, DORMANT_DUE);
+        assert_eq!(q.by_due.len(), 1);
+        q.remove(200);
+        assert!(q.by_due.is_empty());
+
+        // 槽 100 经 `changed()`（模拟 `REMAPPED` 页面映射到达）1 帧即时复活入桶 1（`fresh`）。
+        q.changed(100, 500, 501);
+        assert_eq!(q.slots[&100].looks, 0);
+        assert_eq!(q.slots[&100].due, 501);
+        assert!(q.by_due.contains(&(501, 100)));
+        let (due_501, census_501, fresh_501) = q.all_due_and_census(501, true);
+        assert_eq!(census_501[1], 1);
+        assert_eq!(fresh_501, 1);
+        assert_eq!(TextureQueue::in_order(due_501, 16)[0].index, 100);
+
+        // 槽 101 经 `written()`（模拟标题覆写描述符）1 帧复活入桶 1。
+        q.written(101, 502, 502, false);
+        assert_eq!(q.slots[&101].looks, 0);
+        assert_eq!(q.slots[&101].due, 502);
+        assert!(q.by_due.contains(&(502, 101)));
+
+        // 再把槽 101 送回休眠后执行 `remove(101)`，验证计数与 `queued` 位图无残留漂移。
+        let w101_b = q.slots[&101].write;
+        for step in 0..ZOMBIE_DORMANT_LOOKS {
+            q.later_with_cap(101, w101_b, 502 + u64::from(step), 1, ZOMBIE_BACKOFF_MIN_FRAMES);
+        }
+        assert_eq!(q.slots[&101].due, DORMANT_DUE);
+        q.remove(101);
+        q.remove(100);
+        assert!(q.slots.is_empty());
+        assert!(q.by_due.is_empty());
+        assert_eq!(q.waiting_mem, 0);
+        assert_eq!(q.partly_count, 0);
+    }
+
+    /// 验证 `HostHeap::kept` 增量安全回收：
+    /// 1) 动态槽（`index >= count`）：在飞态不触碰；释放后首轮置 `idle_seen` 宽限（保留热复用），
+    ///    被重分配则重置宽限；跨整轮持续空闲后独占认领、覆写静态空描述符、清零 `kept`/`kept_raw` 并归还；
+    /// 2) 标题槽（`index < count`）：活跃映射视图绝不误清；`forget()` 失活或标题清零后精准置空并释出 `kept`，
+    ///    清零 `quick`/`made` 以便后续复触达无缝重建。
+    #[test]
+    fn host_heap_kept_reclaims_idle_dynamic_and_dead_title_slots_safely() {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let Some(host) = host() else { return };
+        let Some(heap) = HostHeap::new(false, 8) else { return };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let mut buf: Option<ID3D12Resource> = None;
+        // SAFETY: 创建 256 B 测试缓冲以验证 `kept` 引用计数回收路径。
+        if unsafe {
+            host.device.CreateCommittedResource(
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buf,
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let res = buf.unwrap();
+
+        // 1. 动态槽：在飞态绝不清理。
+        let d = heap.dynamic(2).expect("alloc 2 dynamic slots");
+        assert_eq!(d, heap.count);
+        heap.keep_ref(d, Some(&res));
+        heap.keep_ref(d + 1, Some(&res));
+        assert_ne!(heap.kept_raw[d as usize].load(Acquire), 0);
+        assert_eq!(heap.sweep_idle_dynamic_kept(64, 64), 0);
+        heap.kept_dyn_cursor.store(0, Relaxed);
+        assert_eq!(heap.sweep_idle_dynamic_kept(64, 64), 0);
+        assert_ne!(heap.kept_raw[d as usize].load(Acquire), 0);
+
+        // 释放后第 1 轮扫描仅置 `idle_seen` 宽限（保留热复用），不清理 `kept`。
+        heap.release(d, 2);
+        heap.kept_dyn_cursor.store(0, Relaxed);
+        assert_eq!(heap.sweep_idle_dynamic_kept(64, 64), 0);
+        assert_eq!(heap.kept_dyn_cursor.load(Relaxed), 64 % heap.dynamic);
+        assert_ne!(heap.kept_raw[d as usize].load(Acquire), 0);
+
+        // 若在宽限期内被 `dynamic_prefer` 复用并再次释放，`idle_seen` 重置，下一轮仍保留。
+        let d_reused = heap.dynamic_prefer(2, Some(d)).expect("reuse dynamic slots");
+        assert_eq!(d_reused, d);
+        heap.release(d_reused, 2);
+        heap.kept_dyn_cursor.store(0, Relaxed);
+        assert_eq!(heap.sweep_idle_dynamic_kept(64, 64), 0);
+        assert_ne!(heap.kept_raw[d as usize].load(Acquire), 0);
+
+        // 跨整轮未被复用：第 2 轮扫描独占认领、清零 `kept`/`kept_raw` 并归还动态槽。
+        heap.kept_dyn_cursor.store(0, Relaxed);
+        let dyn_freed = heap.sweep_idle_dynamic_kept(64, 64);
+        assert_eq!(dyn_freed, 2);
+        assert_eq!(heap.kept_raw[d as usize].load(Acquire), 0);
+        assert_eq!(heap.kept_raw[(d + 1) as usize].load(Acquire), 0);
+        assert!(heap.kept_in(d).is_none());
+        assert_eq!(heap.free.load(Relaxed), heap.dynamic);
+
+        // 2. 标题槽：活跃视图受保护；`forget()` 失活与标题堆清零均被安全回收并清 `quick`/`made`。
+        let fake_res_a = 0x77A0_1001usize;
+        let fake_res_b = 0x77A0_1002usize;
+        let words_a = super::super::words_for(View::Shader(fake_res_a, None));
+        let words_b = super::super::words_for(View::Shader(fake_res_b, None));
+        let key_a = u64::from(words_a[1]) << 32 | u64::from(words_a[0]);
+        let key_b = u64::from(words_b[1]) << 32 | u64::from(words_b[0]);
+        let mut title_mem = [[0u32; 8]; 8]; // 32 B/槽，对齐标题描述符步长
+        title_mem[1][0] = VIEW_TAG;
+        title_mem[1][1] = words_a[0];
+        title_mem[1][2] = words_a[1];
+        title_mem[2][0] = VIEW_TAG;
+        title_mem[2][1] = words_b[0];
+        title_mem[2][2] = words_b[1];
+        let step = 32u64;
+
+        heap.made.set(1, key_a);
+        heap.quick_is(1, key_a);
+        heap.keep_ref(1, Some(&res));
+        heap.made.set(2, key_b);
+        heap.quick_is(2, key_b);
+        heap.keep_ref(2, Some(&res));
+
+        // 活跃且记录匹配：绝不误清。
+        heap.kept_title_cursor.store(0, Relaxed);
+        let title_start = title_mem.as_ptr() as u64;
+        assert_eq!(heap.sweep_dead_title_kept(100, title_start, step, 8, 8), 0);
+        assert_ne!(heap.kept_raw[1].load(Acquire), 0);
+        assert_ne!(heap.kept_raw[2].load(Acquire), 0);
+        assert!(heap.made(1) && heap.made(2));
+
+        // 槽 1 资源 `forget()` 失活 -> 精准回收并清零 `quick`/`made`/`kept_raw`；槽 2 仍活跃不动。
+        super::super::forget(fake_res_a);
+        heap.kept_title_cursor.store(0, Relaxed);
+        let title_start = title_mem.as_ptr() as u64;
+        assert_eq!(heap.sweep_dead_title_kept(101, title_start, step, 8, 8), 1);
+        assert_eq!(heap.kept_raw[1].load(Acquire), 0);
+        assert!(!heap.made(1));
+        assert!(!heap.is_quick_made(1, [VIEW_TAG, words_a[0], words_a[1]]));
+        assert_ne!(heap.kept_raw[2].load(Acquire), 0);
+
+        // 槽 2 被标题堆清零（`cur_key == 0`）-> 精准回收；清零后允许重新镜像恢复。
+        title_mem[2][0] = 0;
+        title_mem[2][1] = 0;
+        title_mem[2][2] = 0;
+        heap.kept_title_cursor.store(0, Relaxed);
+        let title_start = title_mem.as_ptr() as u64;
+        assert_eq!(heap.sweep_dead_title_kept(102, title_start, step, 8, 8), 1);
+        assert_eq!(heap.kept_raw[2].load(Acquire), 0);
+        assert!(!heap.made(2));
+        assert!(!heap.is_quick_made(2, [VIEW_TAG, words_b[0], words_b[1]]));
+
+        // 复触达重镜像验证：恢复标题记录并 `keep_ref` 后可正常再次进入活跃态，且不被误回收。
+        title_mem[2][0] = VIEW_TAG;
+        title_mem[2][1] = words_b[0];
+        title_mem[2][2] = words_b[1];
+        heap.made.set(2, key_b);
+        heap.quick_is(2, key_b);
+        heap.keep_ref(2, Some(&res));
+        assert!(heap.is_quick_texture_ready(2, [VIEW_TAG, words_b[0], words_b[1]]));
+        heap.kept_title_cursor.store(0, Relaxed);
+        assert_eq!(heap.sweep_dead_title_kept(103, title_mem.as_ptr() as u64, step, 8, 8), 0);
+        assert_ne!(heap.kept_raw[2].load(Acquire), 0);
+
+        super::super::forget(fake_res_b);
+    }
 }
 
 /// 标题槽位当前静态空描述符种类（`HostHeap::null_kind`）：
-/// `0` = 非空/真实视图/中性图/特化空视图；`1` = 2D 空纹理 SRV；`2` = 空缓冲 SRV；`3` = 空缓冲 UAV。
+/// `0` = 非空/真实视图/中性图/特化空视图；`1` = 2D 空纹理 SRV；`2` = 空缓冲 SRV；`3` = 空缓冲 UAV；`4` = 空 CBV。
 const NULL_NONE: u8 = 0;
 const NULL_TEX2D_SRV: u8 = 1;
 const NULL_BUFFER_SRV: u8 = 2;
 const NULL_BUFFER_UAV: u8 = 3;
+const NULL_CBV: u8 = 4;
 
 /// 判定 `view` 的回退空描述符是否与 `StaticNulls` 中 3 种预烘焙空视图之一逐位等价：
 /// 仅当 `neutral_for` / `null_for` 必然产出该静态空视图（绝不命中 `neutral_at` 灰图或特化维度空视图）时返回 `Some(kind)`。
@@ -9561,6 +10172,7 @@ fn static_null_handle(kind: u8) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         NULL_TEX2D_SRV => static_null_tex2d_srv(),
         NULL_BUFFER_SRV => static_null_buffer_srv(),
         NULL_BUFFER_UAV => static_null_buffer_uav(),
+        NULL_CBV => static_null_cbv(),
         _ => None,
     }
 }

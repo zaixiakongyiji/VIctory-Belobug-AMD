@@ -275,6 +275,11 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 });
                 let early = !asked;
                 let _ = std::panic::catch_unwind(move || sync_heaps_inner(early));
+                // 先释放 `Over` 立即唤醒 `victory-submit`，再在空闲后台线程执行每帧一次的轻量 `kept` 增量回收。
+                drop(_over);
+                if !early {
+                    let _ = std::panic::catch_unwind(sweep_heaps_kept);
+                }
                 crate::phase2_prof::flush_tls();
             }
         });
@@ -393,6 +398,32 @@ impl Drop for SyncedHeaps {
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     sync_heaps_inner(false);
+    sweep_heaps_kept();
+}
+
+/// 每帧至多触发一次着色器可见视图堆的增量 `HostHeap::kept` 保活引用清扫：
+/// - 回收跨周期未复用的空闲动态槽（`index >= count`）保活资源；
+/// - 回收标题槽（`index < count`）中已证失活/清零/未映射流式纹理的宿主资源，绝不触碰常驻映射视图。
+#[cfg(windows)]
+fn sweep_heaps_kept() {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    static LAST_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST_FRAME.load(Relaxed) == frame || LAST_FRAME.swap(frame, AcqRel) == frame {
+        return;
+    }
+    let heaps = crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_HEAPS_R, &SHADER_HEAPS);
+    for &(start, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
+            continue;
+        };
+        host.sweep_kept_once_per_frame(frame, start, u64::from(step));
+    }
 }
 
 /// 区分正式提交轮次（`early == false`）与预扫描轮次（`early == true`）：
@@ -1573,8 +1604,8 @@ fn live_generation(i: u32) -> u32 {
     unsafe { (*ptr)[idx & (GEN_CHUNK_SIZE - 1)].load(Acquire) }
 }
 
-const TLS_SHAPE_SLOTS: usize = 4096;
-const TLS_ENTRY_SLOTS: usize = 8192;
+const TLS_SHAPE_SLOTS: usize = 16384;
+const TLS_ENTRY_SLOTS: usize = 16384;
 const TLS_VIEW_WORDS_BUCKETS: usize = 4096;
 
 #[derive(Clone, Default)]
@@ -3372,5 +3403,34 @@ mod tests {
             }
             done.store(true, Ordering::Release);
         });
+    }
+
+    /// 验证 `TlsViewsCache` 扩容至 `16384` 后可堆上无栈溢初始化，
+    /// 并容纳 `> 8192` 个不同 `shape_id` 与表项而不发生 `4096/8192` 直映碰撞抖动。
+    #[test]
+    fn tls_views_cache_16384_capacity_holds_over_8192_distinct_shapes_and_entries() {
+        let mut cache = TlsViewsCache::new();
+        assert_eq!(cache.shapes.len(), 16384);
+        assert_eq!(cache.entries.len(), 16384);
+        assert_eq!(cache.shapes.len(), TLS_SHAPE_SLOTS);
+        assert_eq!(cache.entries.len(), TLS_ENTRY_SLOTS);
+
+        // 连续写入 12,000 个不同 `shape_id`（覆盖 5 小时 11k+ 视图规模），验证全部无碰撞保留。
+        for id in 0..12_000u32 {
+            let mut r = [0u32; 14];
+            r[0] = id;
+            let shape: Shape = (false, r, [0u32; 14]);
+            cache.shapes[(id as usize) & (TLS_SHAPE_SLOTS - 1)] = Some((id, shape));
+        }
+        for id in 0..12_000u32 {
+            let slot = cache.shapes[(id as usize) & (TLS_SHAPE_SLOTS - 1)];
+            assert_eq!(slot.map(|(got, _)| got), Some(id), "shape {id} 不应在 16384 容量内被覆盖");
+        }
+
+        // `i = 100` 与 `i = 100 + 8192` 在旧 `8192` 直映表必撞桶，扩容至 `16384` 后分属不同桶。
+        let g = 1usize;
+        let b1 = (100usize ^ g.wrapping_mul(0x9E37_79B9)) & (TLS_ENTRY_SLOTS - 1);
+        let b2 = ((100usize + 8192) ^ g.wrapping_mul(0x9E37_79B9)) & (TLS_ENTRY_SLOTS - 1);
+        assert_ne!(b1, b2);
     }
 }

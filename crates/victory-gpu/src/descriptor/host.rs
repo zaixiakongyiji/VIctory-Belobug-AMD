@@ -3562,13 +3562,12 @@ impl HostHeap {
             }
             return ListedOutcome::Fallback;
         };
-        let from_free = reuse_at.is_none() && !views.free_slots.is_empty();
-        // 若 CPU 堆无剩余槽位且无空闲回收槽，先安全刷空当前批次再整表回绕归零（绝不触发 `LISTVIEWS_FULL` 回退）。
+        let mut from_free = reuse_at.is_none() && !views.free_slots.is_empty();
+        // 若 CPU 堆无剩余槽位且无空闲回收槽，先安全刷空当前批次并优先剪枝回收 `free_slots`；
+        // 仅当剪枝后仍无可用槽位时才兜底整表清零，避免重场景每 ~13 帧误清长期稳定缓存。
         if reuse_at.is_none() && !from_free && views.next_slot + 2 > ListViews::SLOTS {
             batch.flush(self);
-            views.made.clear();
-            views.free_slots.clear();
-            views.next_slot = 0;
+            from_free = views.recover_when_full();
         }
         let at = reuse_at
             .or_else(|| views.free_slots.last().copied())
@@ -4913,71 +4912,87 @@ impl HostHeap {
 
             let twins_on = !self.twins.is_empty();
             let qm = quick_mirror();
-            let mut staged_items: Vec<StagedBuf> = Vec::with_capacity(slots.len());
+            let mut dead_slots: Vec<(usize, u32, u64)> = Vec::new();
+            let mut to_stage: Vec<(usize, u32, u64, u64, View)> = Vec::with_capacity(slots.len());
             let mut raced: Vec<(usize, u32)> = Vec::new();
-            let mut stage_pos = 0u32;
 
-            {
+            // 阶段 A（`HBP_MIRROR` 计时外）：过滤 `copied_tabled` 跳过项、处理 `quick` 命中（仅计入 `HBP_BUF_COPY`），
+            // 分流真正需要镜像/清理的缓冲与死槽，避免将跳过项和内层 `buffer_copy` 双重计入 `HBP_MIRROR`。
+            for (out_pos, &index) in slots.iter().enumerate() {
+                if self.copied_tabled(index, frame) {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED);
+                    continue;
+                }
+                if index >= self.count {
+                    continue;
+                }
+                let Some(handle) = heap.handle(index) else {
+                    continue;
+                };
+                // SAFETY: `handle` 是标题描述符堆有效槽位。
+                let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if tag == VIEW_TAG
+                    && qm
+                    && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+                    && let Some(view) = view_at(i, generation)
+                {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_MIRRORED);
+                    if let Some((shadow, address, len)) = {
+                        let _p2_bc = crate::phase2_prof::span(crate::phase2_prof::t::HBP_BUF_COPY);
+                        buffer_copy(&view)
+                    } {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_COPIED);
+                        let written = picked_on
+                            && crate::draw::view_kind(&view) == Some(victory_shader::native::ResourceType::Uav);
+                        results[out_pos].1 = Some(((shadow, address, address + len), key, written));
+                    }
+                    continue;
+                }
+                let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+                let Some(view) = view else {
+                    dead_slots.push((out_pos, index, handle));
+                    continue;
+                };
+                if view_stride(&view).is_none() {
+                    // 非缓冲视图（如纹理）直接走单槽 `mirror` 保留 `show_new_later`/`keep_views` 语义。
+                    raced.push((out_pos, index));
+                    continue;
+                }
+                to_stage.push((out_pos, index, handle, key, view));
+            }
+
+            let mut resolved_post: Vec<(usize, u64, View, Option<BufferResolved>)> =
+                Vec::with_capacity(to_stage.len());
+
+            // 阶段 B（精确 `HBP_MIRROR` 口径）：仅计时死槽清理、缓冲描述符暂存构造与升序锁批拷贝刷出。
+            if !dead_slots.is_empty() || !to_stage.is_empty() {
                 let _p2_m = crate::phase2_prof::span(crate::phase2_prof::t::HBP_MIRROR);
-                for (out_pos, &index) in slots.iter().enumerate() {
-                    if self.copied_tabled(index, frame) {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED);
-                        continue;
-                    }
-                    if index >= self.count {
-                        continue;
-                    }
-                    let Some(handle) = heap.handle(index) else {
-                        continue;
-                    };
+                for (out_pos, index, handle) in dead_slots {
+                    // 死槽/空槽：单槽加锁清理并传 `from_hbp = true`，不再把死槽回灌 `self.changed`。
+                    let held = self.made.lock(index);
                     // SAFETY: `handle` 是标题描述符堆有效槽位。
-                    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                    let key = u64::from(generation) << 32 | u64::from(i);
-                    if tag == VIEW_TAG
-                        && qm
-                        && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
-                        && let Some(view) = view_at(i, generation)
-                    {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_MIRRORED);
-                        if let Some((shadow, address, len)) = {
-                            let _p2_bc = crate::phase2_prof::span(crate::phase2_prof::t::HBP_BUF_COPY);
-                            buffer_copy(&view)
-                        } {
-                            crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_COPIED);
-                            let written = picked_on
-                                && crate::draw::view_kind(&view) == Some(victory_shader::native::ResourceType::Uav);
-                            results[out_pos].1 = Some(((shadow, address, address + len), key, written));
-                        }
-                        continue;
-                    }
-                    let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-                    let Some(view) = view else {
-                        // 死槽/空槽：单槽加锁清理并传 `from_hbp = true`，不再把死槽回灌 `self.changed`。
-                        let held = self.made.lock(index);
-                        let [t2, i2, g2] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                        if t2 == VIEW_TAG && view_at(i2, g2).is_some() {
-                            drop(held);
-                            raced.push((out_pos, index));
-                            continue;
-                        }
-                        let shown = self.made.get(index).unwrap_or(0);
-                        if shown != 0 {
-                            self.quick_is(index, 0);
-                            self.made.set(index, 0);
-                            self.make_null(index);
-                        }
-                        let _ = self.note_buffer_inner(index, None, true, true);
+                    let [t2, i2, g2] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                    if t2 == VIEW_TAG && view_at(i2, g2).is_some() {
                         drop(held);
-                        continue;
-                    };
-                    if view_stride(&view).is_none() {
-                        // 非缓冲视图（如纹理）直接走单槽 `mirror` 保留 `show_new_later`/`keep_views` 语义。
                         raced.push((out_pos, index));
                         continue;
                     }
+                    let shown = self.made.get(index).unwrap_or(0);
+                    if shown != 0 {
+                        self.quick_is(index, 0);
+                        self.made.set(index, 0);
+                        self.make_null(index);
+                    }
+                    let _ = self.note_buffer_inner(index, None, true, true);
+                    drop(held);
+                }
+
+                let mut staged_items: Vec<StagedBuf> = Vec::with_capacity(to_stage.len());
+                for (stage_pos, (out_pos, index, handle, key, view)) in to_stage.into_iter().enumerate() {
+                    let stage_pos = stage_pos as u32;
                     let h_main = stage.slot_handle(stage_pos * 2);
                     let h_twin = stage.slot_handle(stage_pos * 2 + 1);
-                    stage_pos += 1;
                     let twin_dst = twins_on.then_some(h_twin);
                     let (kept, buf_info, has_twin) = match make_twinned_resolved(&view, h_main, twin_dst) {
                         Some((kept, buf_info)) => (kept, buf_info, twinned(&view) && twins_on),
@@ -5015,8 +5030,6 @@ impl HostHeap {
                     let mut batch = CopyBatch::new();
                     let mut flushed_quick: Vec<(u32, u64)> = Vec::with_capacity(staged_items.len());
                     let mut all_stale: Vec<(u32, Vec<(u32, u64)>)> = Vec::new();
-                    let mut resolved_post: Vec<(usize, u64, View, Option<BufferResolved>)> =
-                        Vec::with_capacity(staged_items.len());
 
                     for item in staged_items {
                         if super::record_key(item.handle) != item.key {
@@ -5062,19 +5075,21 @@ impl HostHeap {
                     for (idx, stale) in all_stale {
                         self.unmake_stale(idx, stale);
                     }
-                    for (out_pos, key, view, buf_info) in resolved_post {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_MIRRORED);
-                        let resolved = buf_info.or_else(|| {
-                            let _p2_bc = crate::phase2_prof::span(crate::phase2_prof::t::HBP_BUF_COPY);
-                            buffer_copy(&view)
-                        });
-                        if let Some((shadow, address, len)) = resolved {
-                            crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_COPIED);
-                            let written = picked_on
-                                && crate::draw::view_kind(&view) == Some(victory_shader::native::ResourceType::Uav);
-                            results[out_pos].1 = Some(((shadow, address, address + len), key, written));
-                        }
-                    }
+                }
+            }
+
+            // 阶段 C（`HBP_MIRROR` 计时外）：产出已解析的缓冲范围（兜底 `buffer_copy` 仅计入 `HBP_BUF_COPY`）。
+            for (out_pos, key, view, buf_info) in resolved_post {
+                crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_MIRRORED);
+                let resolved = buf_info.or_else(|| {
+                    let _p2_bc = crate::phase2_prof::span(crate::phase2_prof::t::HBP_BUF_COPY);
+                    buffer_copy(&view)
+                });
+                if let Some((shadow, address, len)) = resolved {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_COPIED);
+                    let written = picked_on
+                        && crate::draw::view_kind(&view) == Some(victory_shader::native::ResourceType::Uav);
+                    results[out_pos].1 = Some(((shadow, address, address + len), key, written));
                 }
             }
 
@@ -8339,16 +8354,21 @@ mod tests {
 
     #[test]
     fn list_views_cross_frame_prune_and_recording_guard() {
-        // 未满 16 帧且条目数未超软上限时不触发剪枝。
-        assert!(!should_prune_list_views(10, 0, 1000));
-        assert!(should_prune_list_views(16, 0, 1000));
-        assert!(should_prune_list_views(5, 4, ListViews::PRUNE_SOFT_LIMIT + 1));
+        // 1. 同帧绝对不再重复剪枝（即使 `len` 远超软上限），根治每帧上万次 `retain()` 空转风暴。
+        assert!(!should_prune_list_views(5, 5, ListViews::PRUNE_SOFT_LIMIT + 5000));
+        assert!(!should_prune_list_views(100, 100, ListViews::SLOTS as usize));
 
-        // 120 帧内活跃保留，超过 120 帧判定过期。
+        // 2. 超软上限按 `PRUNE_SOFT_INTERVAL_FRAMES (2)` 节流；未超软上限按 `PRUNE_INTERVAL_FRAMES (16)` 节流。
+        assert!(!should_prune_list_views(5, 4, ListViews::PRUNE_SOFT_LIMIT + 1));
+        assert!(should_prune_list_views(6, 4, ListViews::PRUNE_SOFT_LIMIT + 1));
+        assert!(!should_prune_list_views(15, 0, 1000));
+        assert!(should_prune_list_views(16, 0, 1000));
+
+        // 3. 120 帧内活跃保留，超过 120 帧判定过期。
         assert!(!list_view_expired(200, 80, ListViews::PRUNE_IDLE_FRAMES));
         assert!(list_view_expired(201, 80, ListViews::PRUNE_IDLE_FRAMES));
 
-        // 跨列表 `recording_id` 与跨帧 `tabled.frame` 隔离检查。
+        // 4. 跨列表 `recording_id` 与跨帧 `tabled.frame` 隔离检查。
         let listed = Listed {
             kind: Some(victory_shader::native::ResourceType::Srv),
             texture: true,
@@ -8359,6 +8379,169 @@ mod tests {
         };
         assert_ne!(listed.ready.0, 102);
         assert_ne!(listed.tabled.map(|t| t.0), Some(51));
+    }
+
+    #[test]
+    fn list_views_prune_reclaims_dead_and_transient_cbvs_preserving_stable_and_same_frame() {
+        type Map = std::collections::HashMap<
+            [u32; 3],
+            ListView,
+            std::hash::BuildHasherDefault<crate::host::AddressHash>,
+        >;
+        let mk_entry = |at: u32, view: View, cbv_direct: u8, resolved: ResolvedTarget, last_frame: u64| ListView {
+            view,
+            at,
+            twin: cbv_direct != 0,
+            kept: None,
+            epoch: ListViewEpoch::None,
+            resolved,
+            listed: Listed {
+                kind: None,
+                texture: cbv_direct == 0,
+                cbv_direct,
+                cbv_size: 256,
+                ready: (0, 0, 0, false),
+                tabled: None,
+            },
+            mip_deferred: false,
+            last_frame,
+        };
+
+        let frame = 500u64;
+        let mut made: Map = Default::default();
+        let mut free_slots = Vec::new();
+        let mut next_at = 0u32;
+        let mut push_one = |k: [u32; 3], view: View, cbv_direct: u8, resolved: ResolvedTarget, last_frame: u64| {
+            let at = next_at;
+            next_at += 2;
+            made.insert(k, mk_entry(at, view, cbv_direct, resolved, last_frame));
+            at
+        };
+
+        // 填充超过 `PRUNE_SOFT_LIMIT` 的稳定活跃条目（上一帧刚命中）以确保进入第二遍软上限收紧。
+        let mut stable_keys = Vec::new();
+        for i in 0..(ListViews::PRUNE_SOFT_LIMIT as u32 + 10) {
+            let k = [VIEW_TAG, i + 1, 1];
+            push_one(k, View::Shader(i as usize + 1, None), 0, ResolvedTarget::None, frame - 1);
+            if i < 4 {
+                stable_keys.push(k);
+            }
+        }
+        // 死视图（即使当帧访问也必须回收）
+        let dead_key = [VIEW_TAG, 90_001, 1];
+        let dead_at = push_one(dead_key, View::Shader(1, None), 0, ResolvedTarget::None, frame);
+        // 失活 Shadow 的缓冲条目（`Weak::strong_count() == 0`）
+        let dead_buf_key = [VIEW_TAG, 90_002, 1];
+        let dead_buf_at = push_one(
+            dead_buf_key,
+            View::Shader(2, None),
+            0,
+            ResolvedTarget::Buffer { shadow: std::sync::Weak::new(), address: 0x1000, len: 64 },
+            frame,
+        );
+        // 121 帧超期老条目
+        let old_key = [VIEW_TAG, 90_003, 1];
+        let old_at = push_one(old_key, View::Shader(3, None), 0, ResolvedTarget::None, frame - 121);
+        // 17 帧非 CBV 闲置条目（超软上限紧缩回收）
+        let tight_idle_key = [VIEW_TAG, 90_004, 1];
+        let tight_idle_at = push_one(tight_idle_key, View::Shader(4, None), 0, ResolvedTarget::None, frame - 17);
+        // 2 帧前的瞬态 CBV（软上限下优先回收）
+        let cbv_tag_gen = (super::super::CONSTANT << super::super::KIND_SHIFT) | 1;
+        let old_cbv_key = [VIEW_TAG, 90_005, cbv_tag_gen];
+        let old_cbv_at = push_one(old_cbv_key, View::Constant(0x2000, 256), 1, ResolvedTarget::None, frame - 2);
+        // 1 帧前的活跃 CBV（保留）
+        let recent_cbv_key = [VIEW_TAG, 90_006, cbv_tag_gen];
+        push_one(recent_cbv_key, View::Constant(0x3000, 256), 1, ResolvedTarget::None, frame - 1);
+        // 当帧瞬态 CBV（绝对不淘汰）
+        let same_frame_cbv_key = [VIEW_TAG, 90_007, cbv_tag_gen];
+        push_one(same_frame_cbv_key, View::Constant(0x4000, 256), 1, ResolvedTarget::None, frame);
+
+        prune_list_view_map(&mut made, &mut free_slots, frame, |k| k != dead_key);
+
+        assert!(!made.contains_key(&dead_key));
+        assert!(!made.contains_key(&dead_buf_key));
+        assert!(!made.contains_key(&old_key));
+        assert!(!made.contains_key(&tight_idle_key));
+        assert!(!made.contains_key(&old_cbv_key));
+        for at in [dead_at, dead_buf_at, old_at, tight_idle_at, old_cbv_at] {
+            assert!(free_slots.contains(&at), "evicted slot {at} must return to free_slots");
+        }
+        // 活跃稳定条目、1 帧前 CBV 与当帧条目全部保留。
+        for k in stable_keys {
+            assert!(made.contains_key(&k));
+        }
+        assert!(made.contains_key(&recent_cbv_key));
+        assert!(made.contains_key(&same_frame_cbv_key));
+    }
+
+    #[test]
+    fn list_views_recover_when_full_prunes_before_clearing() {
+        type Map = std::collections::HashMap<
+            [u32; 3],
+            ListView,
+            std::hash::BuildHasherDefault<crate::host::AddressHash>,
+        >;
+        let mk_entry = |at: u32, view: View, cbv_direct: u8, last_frame: u64| ListView {
+            view,
+            at,
+            twin: cbv_direct != 0,
+            kept: None,
+            epoch: ListViewEpoch::None,
+            resolved: ResolvedTarget::None,
+            listed: Listed {
+                kind: None,
+                texture: cbv_direct == 0,
+                cbv_direct,
+                cbv_size: 256,
+                ready: (0, 0, 0, false),
+                tabled: None,
+            },
+            mip_deferred: false,
+            last_frame,
+        };
+
+        // 场景 A：槽位耗尽但存在可回收的死视图/瞬态 CBV -> 优先剪枝复用 `free_slots`，不整清稳定缓存。
+        let frame = 600u64;
+        let mut made: Map = Default::default();
+        let mut free_slots = Vec::new();
+        let mut next_slot = ListViews::SLOTS;
+        let mut last_prune = 590u64;
+        let stable_key = [VIEW_TAG, 1, 1];
+        let dead_key = [VIEW_TAG, 2, 1];
+        made.insert(stable_key, mk_entry(0, View::Shader(1, None), 0, frame - 1));
+        made.insert(dead_key, mk_entry(2, View::Shader(2, None), 0, frame - 1));
+
+        let reused = recover_list_views_when_full(
+            &mut made,
+            &mut free_slots,
+            &mut next_slot,
+            &mut last_prune,
+            frame,
+            |k| k != dead_key,
+        );
+        assert!(reused, "should recover slots via pruning instead of clearing stable cache");
+        assert_eq!(free_slots, [2]);
+        assert!(made.contains_key(&stable_key));
+        assert_eq!(next_slot, ListViews::SLOTS);
+        assert_eq!(last_prune, frame);
+
+        // 场景 B：全部为当帧活跃有效条目，剪枝无法释放空槽 -> 安全兜底整表清零归位。
+        free_slots.clear();
+        made.clear();
+        made.insert(stable_key, mk_entry(0, View::Shader(1, None), 0, frame));
+        let reused_full = recover_list_views_when_full(
+            &mut made,
+            &mut free_slots,
+            &mut next_slot,
+            &mut last_prune,
+            frame,
+            |_| true,
+        );
+        assert!(!reused_full);
+        assert!(made.is_empty());
+        assert!(free_slots.is_empty());
+        assert_eq!(next_slot, 0);
+        assert_eq!(last_prune, frame);
     }
 
     #[test]
@@ -8854,8 +9037,15 @@ struct ListView {
 
 #[inline]
 fn should_prune_list_views(frame: u64, last_prune: u64, len: usize) -> bool {
-    len > ListViews::PRUNE_SOFT_LIMIT
-        || frame.saturating_sub(last_prune) >= ListViews::PRUNE_INTERVAL_FRAMES
+    if frame == last_prune {
+        return false;
+    }
+    let elapsed = frame.saturating_sub(last_prune);
+    if len > ListViews::PRUNE_SOFT_LIMIT {
+        elapsed >= ListViews::PRUNE_SOFT_INTERVAL_FRAMES
+    } else {
+        elapsed >= ListViews::PRUNE_INTERVAL_FRAMES
+    }
 }
 
 #[inline]
@@ -8863,7 +9053,78 @@ fn list_view_expired(frame: u64, last_frame: u64, max_idle: u64) -> bool {
     frame.saturating_sub(last_frame) > max_idle
 }
 
-/// 跨帧持久化线程局部 CPU 描述符缓存（仅紧急回收或槽满回绕时整清，常规跨帧通过四重无锁校验复用并按帧惰性剪枝释放闲置 `Kept` 引用），
+#[inline]
+fn is_transient_cbv(words: [u32; 3], v: &ListView) -> bool {
+    v.listed.cbv_direct != 0
+        || matches!(v.view, View::Constant(..))
+        || (words[2] >> super::KIND_SHIFT) == super::CONSTANT
+}
+
+/// 跨帧惰性剪枝核心实现：
+/// - 第一遍：无锁淘汰失活记录（`!is_view_live`）、已回收缓冲（`Weak::strong_count() == 0`）与超 `PRUNE_IDLE_FRAMES`（120 帧）条目；
+/// - 第二遍（仅当清理后仍超 `PRUNE_SOFT_LIMIT`）：保护当帧条目（`last_frame == frame`），优先回收 2 帧未命中的瞬态 CBV 与超 `PRUNE_TIGHT_IDLE_FRAMES`（16 帧）闲置条目。
+fn prune_list_view_map(
+    made: &mut std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    free_slots: &mut Vec<u32>,
+    frame: u64,
+    is_live: impl Fn([u32; 3]) -> bool,
+) {
+    made.retain(|&words, v| {
+        let buf_dead = matches!(
+            &v.resolved,
+            ResolvedTarget::Buffer { shadow, .. } if shadow.strong_count() == 0
+        );
+        let dead = !is_live(words) || buf_dead;
+        let expired = v.last_frame != frame
+            && list_view_expired(frame, v.last_frame, ListViews::PRUNE_IDLE_FRAMES);
+        if dead || expired {
+            free_slots.push(v.at);
+            false
+        } else {
+            true
+        }
+    });
+    if made.len() > ListViews::PRUNE_SOFT_LIMIT {
+        made.retain(|&words, v| {
+            if v.last_frame == frame {
+                return true;
+            }
+            let transient = is_transient_cbv(words, v)
+                && frame.saturating_sub(v.last_frame) >= ListViews::PRUNE_TRANSIENT_CBV_IDLE_FRAMES;
+            let tight_expired = list_view_expired(frame, v.last_frame, ListViews::PRUNE_TIGHT_IDLE_FRAMES);
+            if transient || tight_expired {
+                free_slots.push(v.at);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+/// 槽位耗尽（`next_slot + 2 > SLOTS`）时的恢复策略：先剪枝尝试回收 `free_slots` 保留稳定缓存；
+/// 仅当剪枝后 `free_slots` 仍空时兜底整表清零归位。返回 `true` 表示已产出可复用 `free_slots`。
+fn recover_list_views_when_full(
+    made: &mut std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    free_slots: &mut Vec<u32>,
+    next_slot: &mut u32,
+    last_prune_frame: &mut u64,
+    frame: u64,
+    is_live: impl Fn([u32; 3]) -> bool,
+) -> bool {
+    prune_list_view_map(made, free_slots, frame, is_live);
+    *last_prune_frame = frame;
+    if !free_slots.is_empty() {
+        true
+    } else {
+        made.clear();
+        free_slots.clear();
+        *next_slot = 0;
+        false
+    }
+}
+
+/// 跨帧持久化线程局部 CPU 描述符缓存（仅紧急回收或剪枝仍无法腾出槽位时整清，常规跨帧通过四重无锁校验复用并按帧惰性剪枝释放闲置 `Kept` 引用），
 /// 彻底避免每帧在 4 条 `victory-list` 线程上重建全部稳定 CBV/SRV/UAV。
 pub(crate) struct ListViews {
     frame: u64,
@@ -8880,9 +9141,11 @@ pub(crate) struct ListViews {
 impl ListViews {
     const SLOTS: u32 = 32768;
     const PRUNE_INTERVAL_FRAMES: u64 = 16;
+    const PRUNE_SOFT_INTERVAL_FRAMES: u64 = 2;
     const PRUNE_IDLE_FRAMES: u64 = 120;
     const PRUNE_SOFT_LIMIT: usize = 12_288;
     const PRUNE_TIGHT_IDLE_FRAMES: u64 = 16;
+    const PRUNE_TRANSIENT_CBV_IDLE_FRAMES: u64 = 2;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -8926,28 +9189,24 @@ impl ListViews {
         }
     }
 
-    /// 跨帧惰性剪枝：回收超过 `PRUNE_IDLE_FRAMES`（超软上限时收紧至 `PRUNE_TIGHT_IDLE_FRAMES`）未命中的条目与槽位。
+    /// 跨帧惰性剪枝：回收死视图、失活缓冲、超期条目及软上限压力下的瞬态 CBV。
     fn prune_stale(&mut self, frame: u64) {
-        let free_slots = &mut self.free_slots;
-        self.made.retain(|_, v| {
-            if list_view_expired(frame, v.last_frame, Self::PRUNE_IDLE_FRAMES) {
-                free_slots.push(v.at);
-                false
-            } else {
-                true
-            }
+        prune_list_view_map(&mut self.made, &mut self.free_slots, frame, |k| {
+            super::is_view_live(k[1], k[2])
         });
-        if self.made.len() > Self::PRUNE_SOFT_LIMIT {
-            self.made.retain(|_, v| {
-                if list_view_expired(frame, v.last_frame, Self::PRUNE_TIGHT_IDLE_FRAMES) {
-                    free_slots.push(v.at);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
         self.last_prune_frame = frame;
+    }
+
+    /// 槽位将满时优先剪枝复用 `free_slots`，仅当剪枝后仍无空槽时整表清零。
+    fn recover_when_full(&mut self) -> bool {
+        recover_list_views_when_full(
+            &mut self.made,
+            &mut self.free_slots,
+            &mut self.next_slot,
+            &mut self.last_prune_frame,
+            self.frame,
+            |k| super::is_view_live(k[1], k[2]),
+        )
     }
 }
 

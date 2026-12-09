@@ -2340,11 +2340,12 @@ static STARVED_POOL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 #[cfg(windows)]
 static LAST_SURPLUS_RELEASE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 大小双纹理池独立空洞探针尺寸（避免 64 KiB 小池空洞遮蔽 512 KiB+ 大纹理所需的大池空洞）。
+/// 大小双纹理池独立空洞探针尺寸：大池设为 `2 MiB`（消除紧显存下仅剩 `~1.5 MiB` 碎片空洞时
+/// 误报有洞导致的 `TEX_HEALTH.deferred` 空转），小池保持 `64 KiB` 对齐粒度。
 #[cfg(windows)]
-const LARGE_HOLE_PROBE_BYTES: u64 = 512 << 10;
+pub(crate) const LARGE_HOLE_PROBE_BYTES: u64 = 2 << 20;
 #[cfg(windows)]
-const SMALL_HOLE_PROBE_BYTES: u64 = 64 << 10;
+pub(crate) const SMALL_HOLE_PROBE_BYTES: u64 = 64 << 10;
 
 #[cfg(windows)]
 fn note_starved_pool(starved: StarvedPool) {
@@ -7773,6 +7774,10 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn dual_pool_hole_admission_never_masks_large_starvation_with_small_holes() {
         const MIB: u64 = 1 << 20;
+        const KIB: u64 = 1 << 10;
+        assert_eq!(LARGE_HOLE_PROBE_BYTES, 2 * MIB);
+        assert_eq!(SMALL_HOLE_PROBE_BYTES, 64 * KIB);
+
         let budget = 15_000 * MIB;
         let used_90 = budget * 90 / 100;
         let snap_high = compute_vram_pressure(budget, used_90, 0, 900 * MIB, 0, 0, 0, false);
@@ -7784,7 +7789,7 @@ float4 lit() : SV_Target { return 1.0; }
         let both = crate::pool::DualPoolHoles { large: true, small: true };
         let none = crate::pool::DualPoolHoles { large: false, small: false };
 
-        // 16 MiB 小池存在数百 MiB 空洞时，绝不能掩盖 64 MiB 大池空洞枯竭。
+        // 16 MiB 小池存在数百 MiB 空洞（或大池仅剩 <2 MiB 碎片空洞使 `holes.large == false`）时，绝不能误放行。
         assert!(!room_allows_with_dual_holes(snap_high, DEFAULT_TEXTURE_ROOM_PCT, small_only));
         assert!(pool_hole_allows_tier(snap_high, DEFAULT_TEXTURE_ROOM_PCT, small_only, true));
         assert!(!pool_hole_allows_tier(snap_high, DEFAULT_TEXTURE_ROOM_PCT, large_only, true));

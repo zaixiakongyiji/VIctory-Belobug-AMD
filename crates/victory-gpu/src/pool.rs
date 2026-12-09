@@ -2892,9 +2892,9 @@ void main() {
         small.give(s_b2, REST);
         small.rested(REST);
 
-        // 独立探测：大池无 512 KiB 空洞，小池有 64 KiB 空洞，两者绝不互相遮蔽。
-        assert!(!large.has_non_empty_hole(512 * KIB, 64 * KIB, Ripe::ALL));
-        assert!(small.has_non_empty_hole(64 * KIB, 64 * KIB, Ripe::ALL));
+        // 独立探测：大池无 2 MiB 空洞，小池有 64 KiB 空洞，两者绝不互相遮蔽。
+        assert!(!large.has_non_empty_hole(crate::resource::LARGE_HOLE_PROBE_BYTES, 64 * KIB, Ripe::ALL));
+        assert!(small.has_non_empty_hole(crate::resource::SMALL_HOLE_PROBE_BYTES, 64 * KIB, Ripe::ALL));
         assert_eq!(small.blocks(), 3);
 
         // 2. 高压失衡救灾 `reclaim_empty_now`：仅释放已到期且整块全空的块，不动非空块也不动仍在静置期的块。
@@ -2919,5 +2919,38 @@ void main() {
             .unwrap();
         assert_eq!(small.blocks(), 2);
         let _ = (s_keep1, s_keep2, s_after, s_after2);
+    }
+
+    #[test]
+    fn large_pool_2mib_probe_rejects_fragmented_1_5mib_holes_and_allows_2mib_hole() {
+        const MIB: u64 = 1 << 20;
+        const KIB: u64 = 1 << 10;
+        static TEST_SPARES: AtomicUsize = AtomicUsize::new(2);
+
+        let mut large: Pool<u32> = Pool::with_block_size(BLOCK, 4, REST, &TEST_SPARES);
+        let next_id = std::cell::Cell::new(0u32);
+        let make = || {
+            next_id.set(next_id.get() + 1);
+            Some(next_id.get())
+        };
+
+        // 构造 2 个 64 MiB 大块，每块均已用 62.5 MiB、仅剩 1.5 MiB 碎片空洞（总空闲 3 MiB >= 2 MiB，但无连续 2 MiB 洞）。
+        let (b0_a, _, _) = large.take(32 * MIB, 64 * KIB, 0, make).unwrap();
+        let (b0_b, _, _) = large.take(30 * MIB, 64 * KIB, 0, make).unwrap();
+        let (b0_c, _, _) = large.take(512 * KIB, 64 * KIB, 0, make).unwrap();
+        let (b1_a, _, _) = large.take(32 * MIB, 64 * KIB, 0, make).unwrap();
+        let (b1_b, _, _) = large.take(30 * MIB + 512 * KIB, 64 * KIB, 0, make).unwrap();
+        assert_eq!(large.blocks(), 2);
+        assert_eq!(large.reusable_bytes(0), 3 * MIB);
+
+        // 旧 512 KiB 探针会误判有洞，新 2 MiB 探针（LARGE_HOLE_PROBE_BYTES）正确拒绝碎片洞。
+        assert!(large.has_non_empty_hole(512 * KIB, 64 * KIB, Ripe::ALL));
+        assert!(!large.has_non_empty_hole(crate::resource::LARGE_HOLE_PROBE_BYTES, 64 * KIB, Ripe::ALL));
+
+        // 释放与块 0 尾洞相邻的 512 KiB 块并静置到期，合并出真实连续 2 MiB 空洞后正常放行。
+        large.give(b0_c, 0);
+        large.rested(REST);
+        assert!(large.has_non_empty_hole(crate::resource::LARGE_HOLE_PROBE_BYTES, 64 * KIB, Ripe::ALL));
+        let _ = (b0_a, b0_b, b1_a, b1_b);
     }
 }

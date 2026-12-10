@@ -405,9 +405,18 @@ impl Drop for SyncedHeaps {
 /// few hundred views made by calls; without it those host slots stayed
 /// null, or went on showing what they showed before.
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
-/// 异步后台 `copied_before` 分批排空单批槽数上限（批次间检查 `SYNC_ROUNDS` 以便新提交轮即时抢占）。
+/// 异步后台 `copied_before` 分批排空单批槽数上限（降至 64 槽，批次间及 `each_view` 前核对 `SYNC_ROUNDS` 以便新提交轮即时抢占）。
 #[cfg(windows)]
-const COPIED_BEFORE_BATCH: usize = 256;
+const COPIED_BEFORE_BATCH: usize = 64;
+
+/// 单批 `copied_before` 排空回调结果：完成、因新提交轮即时让出，或目标堆已注销丢弃。
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopiedBatchStep {
+    Done,
+    Yield,
+    DeadHeap,
+}
 
 /// `victory-heap-sync` 后台暂存的 `copied_before` 批次条目（仅存地址范围与槽号，不跨批持堆锁或裸指针）。
 #[cfg(windows)]
@@ -451,14 +460,15 @@ impl CopiedBeforeDrainer {
     }
 
     /// 按 `batch_size` 分批排空队列；每批开始前检查 `should_yield()`，为真时立即挂起让出保留剩余槽；
-    /// 对每批调用 `mirror_batch(start, end, step, at, chunk)`：返回 `true` 表示目标堆仍存活并已镜像，
-    /// 返回 `false` 表示目标堆已注销，直接安全丢弃该条剩余全部槽位。
+    /// 对每批调用 `mirror_batch(start, end, step, at, chunk)`：返回 `Done` 表示已镜像、
+    /// `Yield` 表示启动并发前检测到新提交轮立即让出（保留当前批次不推进 `offset`）、
+    /// `DeadHeap` 表示目标堆已注销，直接安全丢弃该条剩余全部槽位。
     /// 返回 `(已镜像槽数, 已注销丢弃槽数, 是否因新提交轮让出)`。
     fn drain_until_yield(
         &mut self,
         batch_size: usize,
         mut should_yield: impl FnMut() -> bool,
-        mut mirror_batch: impl FnMut(u64, u64, u64, usize, &[u32]) -> bool,
+        mut mirror_batch: impl FnMut(u64, u64, u64, usize, &[u32]) -> CopiedBatchStep,
     ) -> (u64, u64, bool) {
         let batch = batch_size.max(1);
         let mut mirrored = 0u64;
@@ -468,22 +478,28 @@ impl CopiedBeforeDrainer {
                 return (mirrored, dropped_dead, true);
             }
             let end = (front.offset + batch).min(front.slots.len());
-            let alive = mirror_batch(
+            match mirror_batch(
                 front.start,
                 front.end,
                 front.step,
                 front.at,
                 &front.slots[front.offset..end],
-            );
-            if !alive {
-                dropped_dead += (front.slots.len() - front.offset) as u64;
-                self.queue.pop_front();
-                continue;
-            }
-            mirrored += (end - front.offset) as u64;
-            front.offset = end;
-            if front.offset >= front.slots.len() {
-                self.queue.pop_front();
+            ) {
+                CopiedBatchStep::DeadHeap => {
+                    dropped_dead += (front.slots.len() - front.offset) as u64;
+                    self.queue.pop_front();
+                    continue;
+                }
+                CopiedBatchStep::Yield => {
+                    return (mirrored, dropped_dead, true);
+                }
+                CopiedBatchStep::Done => {
+                    mirrored += (end - front.offset) as u64;
+                    front.offset = end;
+                    if front.offset >= front.slots.len() {
+                        self.queue.pop_front();
+                    }
+                }
             }
         }
         (mirrored, dropped_dead, false)
@@ -505,7 +521,7 @@ fn has_pending_sync_round() -> bool {
 
 /// 在 `victory-heap-sync` 释放 `Over` 唤醒 `victory-submit` 后，分批排空等待满 `COPIED_GRACE` 帧的
 /// `copied_before` 延迟槽：
-/// 1) 入口及每 `COPIED_BEFORE_BATCH`（256 槽）批次前核对 `SYNC_ROUNDS`，有新正式提交轮即刻让出；
+/// 1) 入口、每 `COPIED_BEFORE_BATCH`（64 槽）批次前及 `each_view` 启动前均核对 `SYNC_ROUNDS`，有新正式提交轮即刻让出；
 /// 2) 每批镜像前重新持 `SHADER_HEAPS.read()` 校验 `(start, end, at)` 三元组仍在存活注册表内，堆注销或缩容时安全丢弃剩余槽；
 /// 3) 将耗时同步计入 `HS_TOTAL` / `HS_MIRROR` / `SYNCED` / `SYNC_SPLIT[4]`，消除原先未计时盲区。
 #[cfg(windows)]
@@ -548,13 +564,17 @@ fn drain_copied_before(drainer: &mut CopiedBeforeDrainer) {
             let heaps = crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_HEAPS_R, &SHADER_HEAPS);
             // 每批前校验 `(start, end, at)` 三元组仍存活注册，防堆注销或同址缩容 ABA。
             if !heaps.iter().any(|&(s, e, a)| s == start && e == end && a == at) {
-                return false;
+                return CopiedBatchStep::DeadHeap;
             }
             // SAFETY: `SHADER_HEAPS` 读锁保护该堆存活。
             let heap = unsafe { &*(at as *const Heap) };
             let Some(Some(host)) = heap.host.get() else {
-                return false;
+                return CopiedBatchStep::DeadHeap;
             };
+            // 启动 4 线程 `each_view` 前再核查一次挂起提交轮，立即让出避免占住 `victory-heap-sync`。
+            if has_pending_sync_round() {
+                return CopiedBatchStep::Yield;
+            }
             let (_, records_a_job) = sync_jobs();
             let make_grain = records_a_job.min(SYNC_MAKE_GRAIN).max(1);
             let began = std::time::Instant::now();
@@ -567,7 +587,7 @@ fn drain_copied_before(drainer: &mut CopiedBeforeDrainer) {
             });
             phase.end();
             total_ns += began.elapsed().as_nanos() as u64;
-            true
+            CopiedBatchStep::Done
         },
     );
     if mirrored > 0 {
@@ -647,7 +667,7 @@ fn sync_heaps_inner(early: bool, inline_copied_before: bool) {
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
         let (pages_a_job, records_a_job) = sync_jobs();
-        // 细粒度微批领块（32 槽），避免 port_descriptors 小轮次退化为单线程或 256 槽长尾拖慢提交等待。
+        // 细粒度微批领块（16 槽），压平 4 线程 `mirror_chunk` 尾延迟与小轮次退化。
         let make_grain = records_a_job.min(SYNC_MAKE_GRAIN).max(1);
         if !early && inline_copied_before {
             // 同步模式（`!sync_aside()`）：保持原位内联排空，并计入 `HS_MIRROR` / `spent[2]`。
@@ -669,6 +689,7 @@ fn sync_heaps_inner(early: bool, inline_copied_before: bool) {
         }
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
+        let mut null_clear: Vec<u32> = Vec::new();
         let mut taken_in_check: Vec<(u32, u32)> = Vec::new();
         // Ranges of the heap to look at, and whether a range is one the
         // fallback of renderer port #2 looks at whole.
@@ -842,14 +863,21 @@ fn sync_heaps_inner(early: bool, inline_copied_before: bool) {
                     let w0 = word(0);
                     let w1 = word(1);
                     let w2 = word(2);
-                    // 常规表项若已 forget/失活（LIVE != gen），且宿主槽本为空，等价于无视图空操作。
+                    // 常规表项若已 forget/失活（LIVE != gen），等价于无视图空槽。
                     let dead_entry = w0 == VIEW_TAG
                         && w2 >> KIND_SHIFT == 0
                         && (w2 == 0
                             || (u64::from(w1) < VIEWS_GEN_CAP && live_generation(w1) != w2));
-                    if (w0 != VIEW_TAG || dead_entry) && host.shows_none(index) {
-                        out.nothing += 1;
-                        continue;
+                    if w0 != VIEW_TAG || dead_entry {
+                        if host.is_clean_null(index) {
+                            out.nothing += 1;
+                            continue;
+                        }
+                        if !samplers {
+                            out.null_clear.push(index);
+                            out.kinds[0] += 1;
+                            continue;
+                        }
                     }
                     // 已由 Create*View 或绘制路径完成宿主镜像且视图仍存活，跳过重复 mirror 克隆。
                     if w0 == VIEW_TAG
@@ -888,8 +916,9 @@ fn sync_heaps_inner(early: bool, inline_copied_before: bool) {
             tabled += part.tabled;
             kinds[0] += part.nothing;
             later += part.wait.len() as u64;
-            mirrored += part.make.len() as u64;
+            mirrored += (part.make.len() + part.null_clear.len()) as u64;
             wait.append(&mut part.wait);
+            null_clear.append(&mut part.null_clear);
             make.append(&mut part.make);
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
@@ -901,13 +930,21 @@ fn sync_heaps_inner(early: bool, inline_copied_before: bool) {
         spent[1] += since(began);
         crate::phase2_prof::record_time(crate::phase2_prof::t::HS_SCAN, began.elapsed().as_micros() as u64);
         let began = std::time::Instant::now();
-        if !make.is_empty() {
+        if !null_clear.is_empty() || !make.is_empty() {
             let phase = crate::timeline::span("the heaps' records: made");
             let _p2_mir = crate::phase2_prof::span(crate::phase2_prof::t::HS_MIRROR);
-            crate::land::each_view(true, make.len().div_ceil(make_grain), &|n| {
-                let chunk = make.chunks(make_grain).nth(n).unwrap_or_default();
-                host.mirror_chunk(chunk, start, step);
-            });
+            if !null_clear.is_empty() {
+                crate::land::each_view(true, null_clear.len().div_ceil(make_grain), &|n| {
+                    let chunk = null_clear.chunks(make_grain).nth(n).unwrap_or_default();
+                    host.clear_null_chunk(chunk, start, step);
+                });
+            }
+            if !make.is_empty() {
+                crate::land::each_view(true, make.len().div_ceil(make_grain), &|n| {
+                    let chunk = make.chunks(make_grain).nth(n).unwrap_or_default();
+                    host.mirror_chunk(chunk, start, step);
+                });
+            }
             phase.end();
         }
         spent[2] += since(began);
@@ -1010,6 +1047,7 @@ struct SyncPart {
     tabled: u64,
     nothing: u64,
     make: Vec<u32>,
+    null_clear: Vec<u32>,
     wait: Vec<u32>,
     kinds: [u64; 5],
     /// Nanoseconds reading, comparing, sorting out ([`SYNC_JOBS_NS`]).
@@ -1026,9 +1064,9 @@ const SYNC_PAGES: usize = 8;
 #[cfg(windows)]
 const SYNC_AT_A_TIME: usize = 256;
 
-/// `sync_heaps` 镜像阶段动态微批领块上限，压平 `port_descriptors` 小轮次与长尾不均。
+/// `sync_heaps` 镜像阶段动态微批领块上限（16 槽），压平 4 线程 `mirror_chunk` 尾延迟。
 #[cfg(windows)]
-const SYNC_MAKE_GRAIN: usize = 32;
+const SYNC_MAKE_GRAIN: usize = 16;
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was
@@ -3629,10 +3667,12 @@ mod tests {
         assert!(!is_round_pending(5, 5));
         assert!(is_round_pending(6, 5));
 
-        // 1. 分批排空 + 新提交轮抢占让出 + 空闲窗口续跑直至清零。
+        // 1. 分批排空（64 槽/批）+ 新提交轮抢占让出 + `CopiedBatchStep::Yield` 并发前让出 + 空闲窗口续跑直至清零。
+        assert_eq!(COPIED_BEFORE_BATCH, 64);
+        assert_eq!(SYNC_MAKE_GRAIN, 16);
         let mut drainer = CopiedBeforeDrainer::default();
-        drainer.enqueue(0x1000_0000, 0x1001_0000, 32, 0x1111, (0..600u32).collect());
-        assert_eq!(drainer.pending_slots(), 600);
+        drainer.enqueue(0x1000_0000, 0x1001_0000, 32, 0x1111, (0..200u32).collect());
+        assert_eq!(drainer.pending_slots(), 200);
 
         let mut seen: Vec<u32> = Vec::new();
         let mut batches: Vec<usize> = Vec::new();
@@ -3645,13 +3685,23 @@ mod tests {
                 done_batches.set(done_batches.get() + 1);
                 batches.push(chunk.len());
                 seen.extend_from_slice(chunk);
-                true
+                CopiedBatchStep::Done
             },
         );
         assert!(y1, "首批完成后检测到新提交轮应立刻让出");
-        assert_eq!((m1, d1), (256, 0));
-        assert_eq!(batches, vec![256]);
-        assert_eq!(drainer.pending_slots(), 344);
+        assert_eq!((m1, d1), (64, 0));
+        assert_eq!(batches, vec![64]);
+        assert_eq!(drainer.pending_slots(), 136);
+
+        // 模拟 `each_view` 启动前返回 `CopiedBatchStep::Yield`：不得推进 offset，保留整批待下次续跑。
+        let (my, dy, yy) = drainer.drain_until_yield(
+            COPIED_BEFORE_BATCH,
+            || false,
+            |_, _, _, _, _| CopiedBatchStep::Yield,
+        );
+        assert!(yy);
+        assert_eq!((my, dy), (0, 0));
+        assert_eq!(drainer.pending_slots(), 136);
 
         let (m2, d2, y2) = drainer.drain_until_yield(
             COPIED_BEFORE_BATCH,
@@ -3660,17 +3710,17 @@ mod tests {
                 assert_eq!((start, end, step, at), (0x1000_0000, 0x1001_0000, 32, 0x1111));
                 batches.push(chunk.len());
                 seen.extend_from_slice(chunk);
-                true
+                CopiedBatchStep::Done
             },
         );
         assert!(!y2);
-        assert_eq!((m2, d2), (344, 0));
-        assert_eq!(batches, vec![256, 256, 88]);
+        assert_eq!((m2, d2), (136, 0));
+        assert_eq!(batches, vec![64, 64, 64, 8]);
         assert_eq!(drainer.pending_slots(), 0);
-        assert_eq!(seen, (0..600u32).collect::<Vec<_>>());
+        assert_eq!(seen, (0..200u32).collect::<Vec<_>>());
 
         // 2. 批次间目标堆注销：首批存活镜像、次批校验失败后立即安全丢弃该堆剩余槽，并继续处理后续存活堆。
-        drainer.enqueue(0x2000_0000, 0x2001_0000, 32, 0x2222, (0..512u32).collect());
+        drainer.enqueue(0x2000_0000, 0x2001_0000, 32, 0x2222, (0..200u32).collect());
         drainer.enqueue(0x3000_0000, 0x3001_0000, 32, 0x3333, (0..100u32).collect());
         let mut dead_calls = 0usize;
         let mut live_slots = 0usize;
@@ -3680,16 +3730,20 @@ mod tests {
             |_, _, _, at, chunk| {
                 if at == 0x2222 {
                     dead_calls += 1;
-                    dead_calls == 1
+                    if dead_calls == 1 {
+                        CopiedBatchStep::Done
+                    } else {
+                        CopiedBatchStep::DeadHeap
+                    }
                 } else {
                     assert_eq!(at, 0x3333);
                     live_slots += chunk.len();
-                    true
+                    CopiedBatchStep::Done
                 }
             },
         );
         assert!(!y3);
-        assert_eq!((m3, d3), (256 + 100, 256));
+        assert_eq!((m3, d3), (64 + 100, 136));
         assert_eq!(live_slots, 100);
         assert_eq!(drainer.pending_slots(), 0);
 

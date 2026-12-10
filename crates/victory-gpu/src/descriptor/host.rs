@@ -98,9 +98,39 @@ impl Slots {
 /// lists were translated by threads of ours: half of what those did, two
 /// thirds of the heaps' records and half of the pass over the buffer views
 /// (profile thin-2).
+/// 128 字节对齐分片锁，隔离 64B 缓存行与相邻行硬件预取对，消除大堆并发写伪共享。
+#[repr(align(128))]
+struct PaddedMadeLock(Mutex<()>);
+
+/// 按堆规模选择紧凑或缓存行隔离的分片锁表（小堆 `< 16384` 保持紧凑，避免无谓多占 ~2 MiB）。
+enum MadeLocks {
+    Compact(Box<[Mutex<()>]>),
+    Padded(Box<[PaddedMadeLock]>),
+}
+
+impl MadeLocks {
+    const PADDED_THRESHOLD: usize = 16_384;
+
+    fn new(count: usize, shards: usize) -> Self {
+        if count >= Self::PADDED_THRESHOLD {
+            Self::Padded((0..shards).map(|_| PaddedMadeLock(Mutex::new(()))).collect())
+        } else {
+            Self::Compact((0..shards).map(|_| Mutex::new(())).collect())
+        }
+    }
+
+    #[inline]
+    fn at(&self, shard: usize) -> &Mutex<()> {
+        match self {
+            Self::Compact(locks) => &locks[shard],
+            Self::Padded(locks) => &locks[shard].0,
+        }
+    }
+}
+
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: Box<[Mutex<()>]>,
+    locks: MadeLocks,
 }
 
 impl Made {
@@ -109,7 +139,7 @@ impl Made {
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: (0..Self::LOCKS).map(|_| Mutex::new(())).collect() }
+        Made { keys, locks: MadeLocks::new(count, Self::LOCKS) }
     }
 
     #[inline]
@@ -122,12 +152,12 @@ impl Made {
     /// step are at (with one of 512 by the slot's lowest bits, they stood 2 to
     /// 4 ms a frame of each in each other's way, run b5-small).
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[Self::lock_index(index)].lock().unwrap_or_else(|e| e.into_inner())
+        self.locks.at(Self::lock_index(index)).lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 按分片编号加锁（多槽批提交时按严格升序加锁，杜绝死锁）。
     fn lock_shard(&self, shard: usize) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[shard].lock().unwrap_or_else(|e| e.into_inner())
+        self.locks.at(shard).lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -309,9 +339,10 @@ pub(crate) struct HostHeap {
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
-    /// 非采样器标题槽（`0..count`）当前是否已装入预烘焙静态空描述符及其种类（受 `Made` 槽锁保护）：
-    /// `0` = 非空/真实视图/中性图/特化空视图，`1` = 2D 空纹理 SRV，`2` = 空缓冲 SRV，`3` = 空缓冲 UAV。
-    null_kind: Vec<std::sync::atomic::AtomicU8>,
+    /// 非采样器标题槽（`0..count`）原子状态字（低 3 位为静态空视图种类 `NULL_*`，高 5 位编码
+    /// `SLOT_HAS_KEPT`/`SLOT_IN_BUFFERS`/`SLOT_SPANNED`/`SLOT_HAS_TWIN`/`SLOT_STRIDES_DIRTY`），
+    /// 供 `sync_heaps` 与 `hbp_work` 无锁秒跳已干净空槽。
+    slot_state: Vec<std::sync::atomic::AtomicU8>,
     /// The records of the title's heap as the pass over records copied in
     /// as bytes last saw them ([`Copied::changes`]). Made on first
     /// use.
@@ -399,6 +430,9 @@ pub(crate) struct HostHeap {
     /// one of them stood in the queue of textures picked by index, ahead
     /// of or behind the ones shaders do pick by index.
     tabled: Vec<std::sync::atomic::AtomicU32>,
+    /// 每 32 个标题槽共享一个 64-bit 原子字 `[高 32 位: 帧戳 | 低 32 位: 本帧已置位位图]`，
+    /// 供 `slots_tabled(first, n, frame)` 在 `n > 1` 时批量原子置位并跳过同帧重复标脏。
+    tabled_fast: Vec<std::sync::atomic::AtomicU64>,
     /// The title memory each placed texture view of this heap describes,
     /// by slot and by address ([`Spans`]): which slots a newer view of
     /// other memory there makes stale, and which to look at again when the
@@ -2330,7 +2364,7 @@ impl HostHeap {
                 .collect(),
             made: Made::new(count as usize),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-            null_kind: (0..if sampler { 0 } else { count })
+            slot_state: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_NONE))
                 .collect(),
             copied: Mutex::new(Vec::new()),
@@ -2354,6 +2388,9 @@ impl HostHeap {
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            tabled_fast: (0..if sampler { 0 } else { (count as usize).div_ceil(32) })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -2375,8 +2412,8 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         } else if !sampler {
             // `fill_null` 已用 `null_view` 填满全部标题槽（`0..count`），标记初始态为 2D 空纹理 SRV。
-            for nk in &h.null_kind {
-                nk.store(NULL_TEX2D_SRV, std::sync::atomic::Ordering::Relaxed);
+            for st in &h.slot_state {
+                st.store(NULL_TEX2D_SRV, std::sync::atomic::Ordering::Relaxed);
             }
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
@@ -2458,6 +2495,12 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { host.device.CreateSampler(&desc, at) };
 }
 
+/// 动态描述符耗尽日志节流：首次及每满 1024 次拒分配打印一次告警，便于观测池耗尽趋势且不刷屏。
+#[inline]
+fn dynamic_refusal_due(refusals: u64) -> bool {
+    refusals > 0 && (refusals == 1 || refusals.is_multiple_of(1024))
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -2499,8 +2542,19 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            static REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let refusals = REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if dynamic_refusal_due(refusals) {
+                let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+                let too_long = self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    n,
+                    refusals,
+                    free,
+                    too_long,
+                    "no free dynamic descriptor slots: a table is not made"
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -3045,13 +3099,18 @@ impl HostHeap {
         SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
+            && self.is_strides_dirty(index)
         {
             // SAFETY: `index < SLOT_STRIDES_COUNT` 位于 `strides` 映射内；真实纹理视图 stride/kind/view_address 均为 0。
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(0) };
-            write_view_address(*data, index, None);
+            write_view_address_raw(*data, index, 0);
+            self.slot_state_clear_bits(index, SLOT_STRIDES_DIRTY);
         }
-        if self.buffers.remove(index) && should_mark_buffer_changed(false, false, true, true, false) {
-            self.changed.put(index);
+        if self.buffers.remove(index) {
+            self.slot_state_clear_bits(index, SLOT_IN_BUFFERS);
+            if should_mark_buffer_changed(false, false, true, true, false) {
+                self.changed.put(index);
+            }
         }
     }
 
@@ -3605,16 +3664,69 @@ impl HostHeap {
 
     /// Stamps `n` contiguous title slots starting at `first` as belonging to a
     /// draw's table in `frame`, reading the frame counter once.
+    /// 当 `n > 1` 时按 64-bit 原子字（32 槽位图 + 32 位帧戳）批量原子跳过与置位，保持单槽精确帧语义。
     pub(crate) fn slots_tabled(&self, first: u32, n: u32, frame: u64) {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        if n == 0 || self.tabled.is_empty() {
+            return;
+        }
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
-        let end = (first as usize + n as usize).min(self.tabled.len());
-        if let Some(slice) = self.tabled.get(first as usize..end) {
-            for stamp in slice {
+        let start = first as usize;
+        let end = start.saturating_add(n as usize).min(self.tabled.len());
+        if start >= end {
+            return;
+        }
+        if end - start == 1 || now == 0 {
+            for stamp in &self.tabled[start..end] {
                 if stamp.load(Relaxed) & !TABLED_READ != now {
                     stamp.store(now, Relaxed);
                 }
             }
+            return;
+        }
+        let mut i = start;
+        while i < end {
+            let w = i >> 5;
+            let bit = i & 31;
+            let take = (32 - bit).min(end - i);
+            let want: u32 = if take == 32 { u32::MAX } else { ((1u32 << take) - 1) << bit };
+            let cur = self.tabled_fast[w].load(Relaxed);
+            let cur_now = (cur >> 32) as u32;
+            let cur_mask = cur as u32;
+            if cur_now == now && (cur_mask & want) == want {
+                i += take;
+                continue;
+            }
+            let base = w << 5;
+            let mut missing = if cur_now == now { want & !cur_mask } else { want };
+            while missing != 0 {
+                let b = missing.trailing_zeros() as usize;
+                missing &= missing - 1;
+                let stamp = &self.tabled[base + b];
+                if stamp.load(Relaxed) & !TABLED_READ != now {
+                    stamp.store(now, Relaxed);
+                }
+            }
+            let mut state = cur;
+            loop {
+                let s_now = (state >> 32) as u32;
+                let next = if s_now == now {
+                    let merged = (state as u32) | want;
+                    if merged == (state as u32) {
+                        break;
+                    }
+                    (u64::from(now) << 32) | u64::from(merged)
+                } else if s_now == 0 || (now.wrapping_sub(s_now) & !TABLED_READ) <= 0x3FFF_FFFF {
+                    (u64::from(now) << 32) | u64::from(want)
+                } else {
+                    break;
+                };
+                match self.tabled_fast[w].compare_exchange_weak(state, next, Release, Relaxed) {
+                    Ok(_) => break,
+                    Err(actual) => state = actual,
+                }
+            }
+            i += take;
         }
     }
 
@@ -3708,6 +3820,7 @@ impl HostHeap {
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
                     self.spanned.put(index);
+                    self.slot_state_set_bits(index, SLOT_SPANNED);
                     let stale = placed.note(index, start, end, !seen);
                     placed.shows(index, first, held);
                     // (Under the lock of `placed`: a later write of one of
@@ -3717,6 +3830,7 @@ impl HostHeap {
                 None => {
                     placed.forget(index);
                     self.spanned.remove(index);
+                    self.slot_state_clear_bits(index, SLOT_SPANNED);
                     Vec::new()
                 }
             }
@@ -3730,18 +3844,32 @@ impl HostHeap {
         }
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
+        let stride_word = stride.unwrap_or(0) | kind;
+        let addr_val = view.and_then(view_address).unwrap_or(0);
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
-            write_view_address(*data, index, view);
+            let dirty = stride_word != 0 || addr_val != 0;
+            if dirty || self.is_strides_dirty(index) {
+                // SAFETY: inside the mapping; shaders read it while we write (a
+                // dword, either value is one the slot had).
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_word) };
+                write_view_address_raw(*data, index, addr_val);
+                if dirty {
+                    self.slot_state_set_bits(index, SLOT_STRIDES_DIRTY);
+                } else {
+                    self.slot_state_clear_bits(index, SLOT_STRIDES_DIRTY);
+                }
+            }
         }
         let (newly_added, was_removed) = if stride.is_some() {
-            (self.buffers.put_new(index), false)
+            let added = self.buffers.put_new(index);
+            self.slot_state_set_bits(index, SLOT_IN_BUFFERS);
+            (added, false)
         } else {
-            (false, self.buffers.remove(index))
+            let removed = self.buffers.remove(index);
+            self.slot_state_clear_bits(index, SLOT_IN_BUFFERS);
+            (false, removed)
         };
         if should_mark_buffer_changed(stride.is_some(), newly_added, was_removed, seen, from_hbp) {
             self.changed.put(index);
@@ -4158,6 +4286,7 @@ impl HostHeap {
                     if !flag.load(std::sync::atomic::Ordering::Relaxed) {
                         flag.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
+                    self.slot_state_set_bits(index, SLOT_HAS_TWIN);
                 } else if let Some(flag) = self.twins.get(index as usize)
                     && flag.load(std::sync::atomic::Ordering::Relaxed)
                 {
@@ -4168,6 +4297,7 @@ impl HostHeap {
                         flag.swap(false, std::sync::atomic::Ordering::Relaxed)
                     };
                     if cleared {
+                        self.slot_state_clear_bits(index, SLOT_HAS_TWIN);
                         if let Some(null_buf) = static_null_buffer_srv() {
                             batch.push_twin(self, self.raw + index, null_buf);
                         } else {
@@ -4664,7 +4794,7 @@ impl HostHeap {
     }
 
     /// 将主槽与 raw twin 槽的所有有序段合并为单次多段 `CopyDescriptors` COM 调用
-    ///（仅 1 条时走 `CopyDescriptorsSimple`），大幅削减零散 COM 拷贝调用数。
+    ///（同步合并连续目标与连续源区间；仅单段连续时升格为 `CopyDescriptorsSimple`），大幅削减零散 COM 拷贝调用数。
     fn copy_combined(
         &self,
         a: &[(u32, D3D12_CPU_DESCRIPTOR_HANDLE)],
@@ -4704,55 +4834,155 @@ impl HostHeap {
         debug_assert!(total <= MAX_BATCH);
         let mut dst_starts = [const { std::mem::MaybeUninit::<D3D12_CPU_DESCRIPTOR_HANDLE>::uninit() }; MAX_BATCH];
         let mut dst_sizes = [const { std::mem::MaybeUninit::<u32>::uninit() }; MAX_BATCH];
-        let mut srcs = [const { std::mem::MaybeUninit::<D3D12_CPU_DESCRIPTOR_HANDLE>::uninit() }; MAX_BATCH];
-        let mut num_dst = 0usize;
-        let mut num_src = 0usize;
-        for slice in [a, b] {
-            let mut i = 0;
-            while i < slice.len() {
-                let dst0 = slice[i].0;
-                let mut end = i + 1;
-                while end < slice.len() && slice[end].0 == dst0 + (end - i) as u32 {
-                    end += 1;
-                }
-                dst_starts[num_dst].write(self.cpu(dst0));
-                dst_sizes[num_dst].write((end - i) as u32);
-                num_dst += 1;
-                for &(_, src) in &slice[i..end] {
-                    srcs[num_src].write(src);
-                    num_src += 1;
-                }
-                i = end;
+        let mut src_starts = [const { std::mem::MaybeUninit::<D3D12_CPU_DESCRIPTOR_HANDLE>::uninit() }; MAX_BATCH];
+        let mut src_sizes = [const { std::mem::MaybeUninit::<u32>::uninit() }; MAX_BATCH];
+        let static_bases = static_null_run_bases();
+        let (num_dst, num_src) = coalesce_copy_ranges(
+            self.cpu,
+            self.step as usize,
+            static_bases,
+            a,
+            b,
+            &mut dst_starts,
+            &mut dst_sizes,
+            &mut src_starts,
+            &mut src_sizes,
+        );
+        if num_dst == 1 && num_src == 1 {
+            crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
+            // SAFETY: `num_dst == 1 && num_src == 1` 已写入索引 0，源/目标均为长度 `total` 的连续有效描述符区间。
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    total as u32,
+                    dst_starts[0].assume_init(),
+                    src_starts[0].assume_init(),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
             }
+            return;
         }
         crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC);
-        // SAFETY: 所有目标范围位于本堆且 `main` 与 `twins` 区域互不重叠，`0..num_dst` 与 `0..num_src` 均已初始化。
+        // SAFETY: 所有目标范围位于本堆且 `main` 与 `twins` 区域互不重叠，`0..num_dst` 与 `0..num_src` 均已初始化且总槽数相等。
         unsafe {
             host.device.CopyDescriptors(
                 num_dst as u32,
                 dst_starts.as_ptr().cast::<D3D12_CPU_DESCRIPTOR_HANDLE>(),
                 Some(dst_sizes.as_ptr().cast::<u32>()),
                 num_src as u32,
-                srcs.as_ptr().cast::<D3D12_CPU_DESCRIPTOR_HANDLE>(),
-                None,
+                src_starts.as_ptr().cast::<D3D12_CPU_DESCRIPTOR_HANDLE>(),
+                Some(src_sizes.as_ptr().cast::<u32>()),
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
         }
     }
 
     #[inline]
-    fn clear_null_kind(&self, index: u32) {
-        if let Some(nk) = self.null_kind.get(index as usize)
-            && nk.load(std::sync::atomic::Ordering::Relaxed) != NULL_NONE
+    fn slot_state_load(&self, index: u32) -> u8 {
+        self.slot_state
+            .get(index as usize)
+            .map_or(0, |s| s.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    #[inline]
+    fn slot_state_set_bits(&self, index: u32, bits: u8) {
+        if let Some(s) = self.slot_state.get(index as usize)
+            && (s.load(std::sync::atomic::Ordering::Relaxed) & bits) != bits
         {
-            nk.store(NULL_NONE, std::sync::atomic::Ordering::Release);
+            s.fetch_or(bits, std::sync::atomic::Ordering::Release);
         }
     }
 
     #[inline]
+    fn slot_state_clear_bits(&self, index: u32, bits: u8) {
+        if let Some(s) = self.slot_state.get(index as usize)
+            && (s.load(std::sync::atomic::Ordering::Relaxed) & bits) != 0
+        {
+            s.fetch_and(!bits, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn set_slot_kept_bit(&self, index: u32, has_kept: bool) {
+        if has_kept {
+            self.slot_state_set_bits(index, SLOT_HAS_KEPT);
+        } else {
+            self.slot_state_clear_bits(index, SLOT_HAS_KEPT);
+        }
+    }
+
+    #[inline]
+    fn is_strides_dirty(&self, index: u32) -> bool {
+        (self.slot_state_load(index) & SLOT_STRIDES_DIRTY) != 0
+    }
+
+    /// 无锁判断标题槽 `index` 是否已彻底干净为空（`made == 0`、无保活资源/缓冲/跨段/twin/stride/纹理队列残留，
+    /// 且已装入有效静态空描述符 `null_kind != NULL_NONE`）。
+    #[inline]
+    pub(crate) fn is_clean_null(&self, index: u32) -> bool {
+        if self.sampler {
+            return self.shows_none(index);
+        }
+        if self.made.get(index).unwrap_or(1) != 0 {
+            return false;
+        }
+        let Some(state) = self
+            .slot_state
+            .get(index as usize)
+            .map(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        else {
+            return false;
+        };
+        (state & SLOT_DIRTY_MASK) == 0
+            && (state & SLOT_NULL_MASK) != NULL_NONE
+            && !self.queued.may(index)
+            && spans_quick()
+    }
+
+    /// 无锁判断 `hbp_work` 死槽是否已彻底干净（`shown == 0` 且无缓冲/跨段/保活/twin/stride/队列残留），
+    /// 满足时连 `Made` 分片锁与 `note_buffer_inner` 均可直接跳过。
+    #[inline]
+    fn is_clean_dead_for_hbp(&self, index: u32) -> bool {
+        if self.sampler || !spans_quick() {
+            return false;
+        }
+        if self.made.get(index).unwrap_or(1) != 0 {
+            return false;
+        }
+        let Some(state) = self
+            .slot_state
+            .get(index as usize)
+            .map(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        else {
+            return false;
+        };
+        (state & SLOT_DIRTY_MASK) == 0 && !self.queued.may(index)
+    }
+
+    #[inline]
+    fn clear_null_kind(&self, index: u32) {
+        self.slot_state_clear_bits(index, SLOT_NULL_MASK);
+    }
+
+    #[inline]
     fn set_null_kind(&self, index: u32, kind: u8) {
-        if let Some(nk) = self.null_kind.get(index as usize) {
-            nk.store(kind, std::sync::atomic::Ordering::Release);
+        debug_assert!(kind <= SLOT_NULL_MASK);
+        if let Some(s) = self.slot_state.get(index as usize) {
+            let mut cur = s.load(std::sync::atomic::Ordering::Relaxed);
+            loop {
+                let next = (cur & !SLOT_NULL_MASK) | (kind & SLOT_NULL_MASK);
+                if next == cur {
+                    break;
+                }
+                match s.compare_exchange_weak(
+                    cur,
+                    next,
+                    std::sync::atomic::Ordering::Release,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
         }
     }
 
@@ -4760,16 +4990,16 @@ impl HostHeap {
     fn null_kind_is(&self, index: u32, want: u8) -> bool {
         want != NULL_NONE
             && self
-                .null_kind
+                .slot_state
                 .get(index as usize)
-                .is_some_and(|nk| nk.load(std::sync::atomic::Ordering::Acquire) == want)
+                .is_some_and(|s| (s.load(std::sync::atomic::Ordering::Acquire) & SLOT_NULL_MASK) == want)
     }
 
     #[cfg(test)]
     fn null_kind_of(&self, index: u32) -> u8 {
-        self.null_kind
+        self.slot_state
             .get(index as usize)
-            .map_or(NULL_NONE, |nk| nk.load(std::sync::atomic::Ordering::Acquire))
+            .map_or(NULL_NONE, |s| s.load(std::sync::atomic::Ordering::Acquire) & SLOT_NULL_MASK)
     }
 
     #[inline]
@@ -4829,19 +5059,61 @@ impl HostHeap {
         self.set_null_kind(index, kind);
     }
 
-    fn make_null_batched(&self, index: u32, mut batch: Option<&mut CopyBatch>) {
+    #[inline]
+    fn keep_none_or_retire(&self, index: u32, to_retire: Option<&mut Vec<ID3D12Resource>>) {
+        if index >= self.count && !self.dyn_kept_any.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if self
+            .kept_raw
+            .get(index as usize)
+            .is_some_and(|r| r.load(std::sync::atomic::Ordering::Acquire) == 0)
+        {
+            return;
+        }
+        if let Some(old) = self.keep_swap(index, None) {
+            if let Some(vec) = to_retire {
+                vec.push(old);
+            } else {
+                crate::host::retire_resource(old);
+            }
+        }
+    }
+
+    #[inline]
+    fn keep_or_retire(
+        &self,
+        index: u32,
+        resource: Option<ID3D12Resource>,
+        to_retire: Option<&mut Vec<ID3D12Resource>>,
+    ) {
+        if let Some(old) = self.keep_swap(index, resource) {
+            if let Some(vec) = to_retire {
+                vec.push(old);
+            } else {
+                crate::host::retire_resource(old);
+            }
+        }
+    }
+
+    fn make_null_batched(
+        &self,
+        index: u32,
+        mut batch: Option<&mut CopyBatch>,
+        to_retire: Option<&mut Vec<ID3D12Resource>>,
+    ) {
         if self.sampler {
             self.null_sampler(index);
         } else if !self.null_kind_is(index, NULL_TEX2D_SRV) {
             self.write_static_null(index, NULL_TEX2D_SRV, None, batch.as_deref_mut());
         }
         self.clear_twin_batched(index, batch);
-        self.keep_none_fast(index);
+        self.keep_none_or_retire(index, to_retire);
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
-        self.make_null_batched(index, None);
+        self.make_null_batched(index, None, None);
     }
 
     /// Where the raw twin of slot `index` is made.
@@ -4860,6 +5132,7 @@ impl HostHeap {
             if !shown.load(std::sync::atomic::Ordering::Relaxed) {
                 shown.store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            self.slot_state_set_bits(index, SLOT_HAS_TWIN);
         }
     }
 
@@ -4877,6 +5150,7 @@ impl HostHeap {
             if !cleared {
                 return;
             }
+            self.slot_state_clear_bits(index, SLOT_HAS_TWIN);
             if let Some(src) = static_null_buffer_srv() {
                 if let Some(batch) = batch {
                     batch.push_twin(self, self.raw + index, src);
@@ -4908,31 +5182,33 @@ impl HostHeap {
 
     /// 将槽 `index` 的保活资源切换为 `resource`（指针未变时零 `AddRef`/`Release`），
     /// 并返回需由调用方在释放外层锁后延后调用 `retire_resource` 的旧资源。
+    /// 调用方须持有对应 `Made` 分片锁（标题槽）或独占动态槽所有权，确保无并发写同一槽 `kept`。
     fn keep_ref_swap(&self, index: u32, resource: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         use windows::core::Interface;
         let idx = index as usize;
         let slot = self.kept.get(idx)?;
         let want_raw = resource.map_or(0usize, |r| r.as_raw() as usize);
-        if index >= self.count && self.kept_raw[idx].load(Relaxed) == want_raw {
+        if self.kept_raw[idx].load(Acquire) == want_raw {
             return None;
         }
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
         if index >= self.count && want_raw != 0 && !self.dyn_kept_any.load(Relaxed) {
-            self.dyn_kept_any.store(true, std::sync::atomic::Ordering::Release);
+            self.dyn_kept_any.store(true, Release);
         }
         if slot.as_ref().map_or(0usize, |r| r.as_raw() as usize) == want_raw {
-            self.kept_raw[idx].store(want_raw, std::sync::atomic::Ordering::Release);
+            self.kept_raw[idx].store(want_raw, Release);
+            self.set_slot_kept_bit(index, want_raw != 0);
             return None;
         }
-        self.kept_raw[idx].store(want_raw, std::sync::atomic::Ordering::Release);
-        std::mem::replace(&mut *slot, resource.cloned())
+        let old = std::mem::replace(&mut *slot, resource.cloned());
+        self.kept_raw[idx].store(want_raw, Release);
+        self.set_slot_kept_bit(index, want_raw != 0);
+        old
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's), avoiding
     /// COM `AddRef`/`Release` when the slot already holds the same resource.
-    /// For exclusively-owned dynamic slots (`index >= self.count`), checks the
-    /// raw pointer mirror lock-free before touching the slot Mutex.
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
         if let Some(old) = self.keep_ref_swap(index, resource) {
             crate::host::retire_resource(old);
@@ -4940,26 +5216,30 @@ impl HostHeap {
     }
 
     /// 将槽 `index` 的保活资源替换为所有权参数 `resource`，返回待锁外回收的旧资源。
+    /// 调用方须持有对应 `Made` 分片锁（标题槽）或独占动态槽所有权，确保无并发写同一槽 `kept`。
     fn keep_swap(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         use windows::core::Interface;
         let idx = index as usize;
         let slot = self.kept.get(idx)?;
         let want_raw = resource.as_ref().map_or(0usize, |r| r.as_raw() as usize);
-        if index >= self.count && self.kept_raw[idx].load(Relaxed) == want_raw {
+        if self.kept_raw[idx].load(Acquire) == want_raw {
             return None;
         }
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
         if index >= self.count && want_raw != 0 && !self.dyn_kept_any.load(Relaxed) {
-            self.dyn_kept_any.store(true, std::sync::atomic::Ordering::Release);
+            self.dyn_kept_any.store(true, Release);
         }
         // The same again: nothing to retire.
         if slot.as_ref().map_or(0usize, |r| r.as_raw() as usize) == want_raw {
-            self.kept_raw[idx].store(want_raw, std::sync::atomic::Ordering::Release);
+            self.kept_raw[idx].store(want_raw, Release);
+            self.set_slot_kept_bit(index, want_raw != 0);
             return None;
         }
-        self.kept_raw[idx].store(want_raw, std::sync::atomic::Ordering::Release);
-        std::mem::replace(&mut *slot, resource)
+        let old = std::mem::replace(&mut *slot, resource);
+        self.kept_raw[idx].store(want_raw, Release);
+        self.set_slot_kept_bit(index, want_raw != 0);
+        old
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
@@ -5571,8 +5851,13 @@ impl HostHeap {
         }
         let held = self.made.lock(index);
         let mut flushed_quick = Vec::new();
-        let (view, stale) = self.mirror_slot_locked(index, handle, for_draw, None, &mut flushed_quick);
+        let mut to_retire = Vec::new();
+        let (view, stale) =
+            self.mirror_slot_locked(index, handle, for_draw, None, &mut flushed_quick, Some(&mut to_retire));
         drop(held);
+        for old in to_retire {
+            crate::host::retire_resource(old);
+        }
         if !stale.is_empty() {
             self.unmake_stale(index, stale);
         }
@@ -5583,7 +5868,7 @@ impl HostHeap {
     /// - 对 `later == true` 且归属 3 种静态空视图的槽位：若 `shown == 0 && null_kind == want` 直接零 COM 跳过，
     ///   否则经 `batch`（批模式）或 `CopyDescriptorsSimple`（单槽模式）写入并记录 `null_kind`；
     /// - 写入真实视图、灰图或非静态空视图时均强制清 `null_kind = NULL_NONE`；
-    /// - 返回待锁外处理的 `(view, stale)`，绝不在持 `Made` 锁期间调用 `unmake_stale`。
+    /// - 返回待锁外处理的 `(view, stale)`，旧 `kept` COM 资源统一写入 `to_retire` 延后至释放 `Made` 锁后回收。
     fn mirror_slot_locked(
         &self,
         index: u32,
@@ -5591,6 +5876,7 @@ impl HostHeap {
         for_draw: bool,
         mut batch: Option<&mut CopyBatch>,
         flushed_quick: &mut Vec<(u32, u64)>,
+        to_retire: Option<&mut Vec<ID3D12Resource>>,
     ) -> (Option<View>, Vec<(u32, u64)>) {
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -5604,7 +5890,7 @@ impl HostHeap {
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
-                self.make_null_batched(index, batch);
+                self.make_null_batched(index, batch, to_retire);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -5694,7 +5980,7 @@ impl HostHeap {
                 let kept = neutral_for(&view, self.at(index));
                 self.put(index);
                 self.clear_twin_batched(index, batch);
-                self.keep(index, kept);
+                self.keep_or_retire(index, kept, to_retire);
             }
             let late = Some(crate::frame::current());
             let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::now_ms() };
@@ -5715,7 +6001,7 @@ impl HostHeap {
                         self.write_static_null(index, want, Some(&view), batch.as_deref_mut());
                     }
                     self.clear_twin_batched(index, batch);
-                    self.keep_none_fast(index);
+                    self.keep_none_or_retire(index, to_retire);
                     return (Some(view), stale);
                 }
                 let stand_in = if gray_waiting() {
@@ -5726,11 +6012,11 @@ impl HostHeap {
                 };
                 self.put(index);
                 self.clear_twin_batched(index, batch);
-                self.keep(index, stand_in);
+                self.keep_or_retire(index, stand_in, to_retire);
                 return (Some(view), stale);
             }
             self.clear_twin_batched(index, batch);
-            self.keep_none_fast(index);
+            self.keep_none_or_retire(index, to_retire);
             return (Some(view), stale);
         }
         self.made.set(index, key);
@@ -5753,7 +6039,7 @@ impl HostHeap {
         } else {
             self.clear_twin_batched(index, batch.as_deref_mut());
         }
-        self.keep(index, kept.flatten().or(stand_in));
+        self.keep_or_retire(index, kept.flatten().or(stand_in), to_retire);
         if batch.is_some() {
             flushed_quick.push((index, key));
         } else {
@@ -5762,11 +6048,141 @@ impl HostHeap {
         (Some(view), stale)
     }
 
-    /// `sync_heaps`（`for_draw == false`）专用 32 槽批镜像入口：
-    /// 1) 无锁过滤 `quick` 已命中槽，排序去重后按严格升序持有涉及的 `Made` 分片锁（零死锁、防同槽乱序）；
+    /// 已持有 `Made` 分片锁时对无效/死槽执行轻量归空（供 `clear_null_chunk` 与 `mirror_buffer_batch` 共用）：
+    /// - 仅在对应状态位标脏时清理 `textures`/`placed`/`strides`/`buffers`，避开无关锁与写放大；
+    /// - 主槽与 raw twin 归空均入 `CopyBatch`，旧 COM 资源收集至 `to_retire` 待锁外统一释放。
+    fn clear_null_slot_locked(
+        &self,
+        index: u32,
+        from_hbp: bool,
+        batch: &mut CopyBatch,
+        to_retire: &mut Vec<ID3D12Resource>,
+    ) {
+        let shown = self.made.get(index).unwrap_or(0);
+        let state = self.slot_state_load(index);
+        if shown != 0 {
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+        }
+        let has_kept = (state & SLOT_HAS_KEPT) != 0
+            || self
+                .kept_raw
+                .get(index as usize)
+                .is_some_and(|r| r.load(std::sync::atomic::Ordering::Acquire) != 0);
+        if !self.sampler
+            && (!from_hbp || shown != 0 || has_kept)
+            && !self.null_kind_is(index, NULL_TEX2D_SRV)
+        {
+            self.write_static_null(index, NULL_TEX2D_SRV, None, Some(batch));
+        }
+        if (state & SLOT_HAS_TWIN) != 0 {
+            self.clear_twin_batched(index, Some(batch));
+        }
+        if has_kept && let Some(old) = self.keep_swap(index, None) {
+            to_retire.push(old);
+        }
+        if self.queued.may(index) {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            textures.remove(index);
+        }
+        if (state & SLOT_SPANNED) != 0 || !spans_quick() {
+            SPANS_QUICK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.forget(index);
+            self.spanned.remove(index);
+            self.slot_state_clear_bits(index, SLOT_SPANNED);
+        } else {
+            SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+            && (state & SLOT_STRIDES_DIRTY) != 0
+        {
+            // SAFETY: `index < SLOT_STRIDES_COUNT` 位于 `strides` 映射内。
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(0) };
+            write_view_address_raw(*data, index, 0);
+            self.slot_state_clear_bits(index, SLOT_STRIDES_DIRTY);
+        }
+        if (state & SLOT_IN_BUFFERS) != 0 {
+            let removed = self.buffers.remove(index);
+            self.slot_state_clear_bits(index, SLOT_IN_BUFFERS);
+            if removed && !from_hbp {
+                self.changed.put(index);
+            }
+        }
+    }
+
+    /// `sync_heaps` 专用的纯空槽轻量批归空入口：
+    /// 无锁跳过已干净空槽，剩余槽排序去重并按升序持 `Made` 分片锁通过 `CopyBatch` 刷出 `StaticNulls`，
+    /// 旧 COM 资源与并发改写槽全部移出分片锁后处理。
+    pub(crate) fn clear_null_chunk(&self, slots: &[u32], start: u64, step: u64) {
+        if slots.is_empty() {
+            return;
+        }
+        if self.sampler || static_nulls().is_none() {
+            self.mirror_chunk(slots, start, step);
+            return;
+        }
+        const MAX_CHUNK: usize = 64;
+        for chunk in slots.chunks(MAX_CHUNK) {
+            let mut pending: Vec<u32> = Vec::with_capacity(chunk.len());
+            let mut raced: Vec<u32> = Vec::new();
+            for &index in chunk {
+                if index >= self.count {
+                    self.mirror(index, start + u64::from(index) * step, false);
+                    continue;
+                }
+                let handle = start + u64::from(index) * step;
+                // SAFETY: `handle` 是标题描述符堆有效槽位。
+                let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                if tag == VIEW_TAG && super::is_view_live(i, generation) {
+                    raced.push(index);
+                    continue;
+                }
+                if self.is_clean_null(index) {
+                    continue;
+                }
+                pending.push(index);
+            }
+            if !pending.is_empty() {
+                pending.sort_unstable();
+                pending.dedup();
+                let mut shards: Vec<usize> = pending.iter().map(|&idx| Made::lock_index(idx)).collect();
+                shards.sort_unstable();
+                shards.dedup();
+                let shard_guards: Vec<_> = shards.iter().map(|&s| self.made.lock_shard(s)).collect();
+
+                let mut batch = CopyBatch::new();
+                let mut to_retire: Vec<ID3D12Resource> = Vec::new();
+                for &index in &pending {
+                    let handle = start + u64::from(index) * step;
+                    // SAFETY: `handle` 是标题描述符堆有效槽位。
+                    let [t2, i2, g2] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                    if t2 == VIEW_TAG && view_at(i2, g2).is_some() {
+                        raced.push(index);
+                        continue;
+                    }
+                    self.clear_null_slot_locked(index, false, &mut batch, &mut to_retire);
+                }
+                batch.flush(self);
+                drop(shard_guards);
+
+                for old in to_retire {
+                    crate::host::retire_resource(old);
+                }
+                crate::host::flush_retired_tls();
+            }
+            for index in raced {
+                self.mirror(index, start + u64::from(index) * step, false);
+            }
+        }
+    }
+
+    /// `sync_heaps`（`for_draw == false`）专用批镜像入口：
+    /// 1) 无锁过滤 `quick` 已命中槽与已干净空槽，排序去重后按严格升序持有涉及的 `Made` 分片锁（零死锁、防同槽乱序）；
     /// 2) 复用 `CopyBatch` 将整块静态空视图与 `clear_twin` 合并为单次多段 `CopyDescriptors` 刷出；
     /// 3) 对 `shown == 0` 且待写静态空视图种类与 `null_kind` 一致的槽位实现零 COM 零拷贝跳过；
-    /// 4) 刷出完成后才 Release 发布 `quick`，释放分片锁后再统一 `unmake_stale` 与 `flush_retired_tls`。
+    /// 4) 刷出完成后才 Release 发布 `quick`，释放分片锁后再统一回收旧 COM 资源、`unmake_stale` 与 `flush_retired_tls`。
     pub(crate) fn mirror_chunk(&self, slots: &[u32], start: u64, step: u64) {
         if slots.is_empty() {
             return;
@@ -5800,6 +6216,12 @@ impl HostHeap {
                 {
                     continue;
                 }
+                let dead_entry = tag == VIEW_TAG
+                    && generation >> super::KIND_SHIFT == 0
+                    && !super::is_view_live(i, generation);
+                if (tag != VIEW_TAG || dead_entry) && self.is_clean_null(index) {
+                    continue;
+                }
                 pending.push(index);
             }
             if pending.is_empty() {
@@ -5815,6 +6237,7 @@ impl HostHeap {
 
             let mut batch = CopyBatch::new();
             let mut flushed_quick: Vec<(u32, u64)> = Vec::new();
+            let mut to_retire: Vec<ID3D12Resource> = Vec::new();
             let mut all_stale: Vec<(u32, Vec<(u32, u64)>)> = Vec::new();
 
             for &index in &pending {
@@ -5825,6 +6248,7 @@ impl HostHeap {
                     false,
                     Some(&mut batch),
                     &mut flushed_quick,
+                    Some(&mut to_retire),
                 );
                 if !stale.is_empty() {
                     all_stale.push((index, stale));
@@ -5837,6 +6261,9 @@ impl HostHeap {
             }
             drop(shard_guards);
 
+            for old in to_retire {
+                crate::host::retire_resource(old);
+            }
             for (idx, stale) in all_stale {
                 self.unmake_stale(idx, stale);
             }
@@ -5991,30 +6418,48 @@ impl HostHeap {
             // 阶段 B（精确 `HBP_MIRROR` 口径）：仅计时死槽清理、缓冲描述符暂存/缓存复用与微批锁提交。
             if !dead_slots.is_empty() || !to_stage.is_empty() {
                 let _p2_m = crate::phase2_prof::span(crate::phase2_prof::t::HBP_MIRROR);
+                // 1) 无锁预筛已彻底干净的死槽；其余死槽按 `index` 排序、按 `Made::lock_index` 升序分片锁
+                //    经 `CopyBatch` 批量刷出 `StaticNulls` 与 `clear_twin_batched`，旧 COM 资源移出分片锁回收。
+                let mut dirty_dead: Vec<(usize, u32, u64)> = Vec::new();
                 for (out_pos, index, handle) in dead_slots {
-                    // 死槽/空槽：单槽加锁清理并传 `from_hbp = true`，不再把死槽回灌 `self.changed`。
-                    let held = self.made.lock(index);
-                    // SAFETY: `handle` 是标题描述符堆有效槽位。
-                    let [t2, i2, g2] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                    if t2 == VIEW_TAG && view_at(i2, g2).is_some() {
-                        drop(held);
-                        raced.push((out_pos, index));
-                        continue;
+                    if !self.is_clean_dead_for_hbp(index) {
+                        dirty_dead.push((out_pos, index, handle));
                     }
-                    let shown = self.made.get(index).unwrap_or(0);
-                    if shown != 0 {
-                        self.quick_is(index, 0);
-                        self.made.set(index, 0);
-                        self.make_null(index);
+                }
+                if !dirty_dead.is_empty() {
+                    dirty_dead.sort_unstable_by_key(|&(_, idx, _)| idx);
+                    let mut shards: Vec<usize> = Vec::with_capacity(HBP_DEAD_BATCH);
+                    let mut batch = CopyBatch::new();
+                    let mut to_retire: Vec<ID3D12Resource> = Vec::with_capacity(HBP_DEAD_BATCH);
+                    for dead_chunk in dirty_dead.chunks(HBP_DEAD_BATCH) {
+                        shards.clear();
+                        shards.extend(dead_chunk.iter().map(|&(_, idx, _)| Made::lock_index(idx)));
+                        shards.sort_unstable();
+                        shards.dedup();
+                        let shard_guards: Vec<_> =
+                            shards.iter().map(|&s| self.made.lock_shard(s)).collect();
+                        for &(out_pos, index, handle) in dead_chunk {
+                            // SAFETY: `handle` 是标题描述符堆有效槽位。
+                            let [t2, i2, g2] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                            if t2 == VIEW_TAG && view_at(i2, g2).is_some() {
+                                raced.push((out_pos, index));
+                                continue;
+                            }
+                            self.clear_null_slot_locked(index, true, &mut batch, &mut to_retire);
+                        }
+                        batch.flush(self);
+                        drop(shard_guards);
+                        for old in to_retire.drain(..) {
+                            crate::host::retire_resource(old);
+                        }
                     }
-                    let _ = self.note_buffer_inner(index, None, true, true);
-                    drop(held);
                 }
 
-                // 跟踪本 64 槽批次已引用的 `HbpBufCache` 槽位，防止同批哈希碰撞覆写待拷描述符。
+                // 跟踪本 64 槽批次已引用的 `HbpBufCache` 槽位，防止同批淘汰覆写待拷描述符。
                 let mut cache_pinned = [0u64; HbpBufCache::CAP / 64];
                 let mut staged_items: Vec<StagedBuf> = Vec::with_capacity(to_stage.len());
                 for (stage_pos, (out_pos, index, handle, key, words, view)) in to_stage.into_iter().enumerate() {
+                    // 一级命中：4-way 精确 `words[12]` 命中（免 `resolve_buffer_view` 与 2× `Create*View`）。
                     if let Some((cache_idx, has_twin, buf_resolved, _)) =
                         stage.cache.lookup(words, twins_on, |w| super::is_view_live(w[1], w[2]))
                     {
@@ -6036,59 +6481,101 @@ impl HostHeap {
                         continue;
                     }
 
-                    let cache_idx = hbp_cache_index(words);
-                    let is_pinned = (cache_pinned[cache_idx >> 6] & (1u64 << (cache_idx & 63))) != 0;
-                    let (h_main, h_twin, using_cache_slot) = if !is_pinned {
-                        cache_pinned[cache_idx >> 6] |= 1u64 << (cache_idx & 63);
-                        (stage.cache_main_handle(cache_idx), stage.cache_twin_handle(cache_idx), true)
-                    } else {
-                        let sp = stage_pos as u32;
-                        (stage.slot_handle(sp * 2), stage.slot_handle(sp * 2 + 1), false)
-                    };
-                    let buf_ep_before = using_cache_slot
-                        .then(|| buffer_lookup_addr(&view).map(|a| (a, crate::shadow::buffer_epochs(a))))
-                        .flatten();
-                    let twin_dst = twins_on.then_some(h_twin);
-                    let (kept, buf_info, has_twin) = match make_twinned_resolved(&view, h_main, twin_dst) {
-                        Some((kept, buf_info)) => {
-                            let has_twin = twinned(&view) && twins_on;
-                            if using_cache_slot {
-                                if let (Some((lookup_addr, buf_epochs)), Some((sh, addr, len))) =
-                                    (buf_ep_before, &buf_info)
-                                {
-                                    stage.cache.store(
-                                        cache_idx,
-                                        HbpBufCacheEntry {
-                                            words,
-                                            has_twin,
-                                            twins_built: twins_on,
-                                            is_uav: crate::draw::view_kind(&view)
-                                                == Some(victory_shader::native::ResourceType::Uav),
-                                            lookup_addr,
-                                            buf_epochs,
-                                            shadow: std::sync::Arc::downgrade(sh),
-                                            address: *addr,
-                                            len: *len,
-                                        },
-                                    );
-                                } else {
-                                    stage.cache.clear_slot(cache_idx);
-                                }
-                            }
-                            (kept, buf_info, has_twin)
+                    let buf_ep_before = buffer_lookup_addr(&view)
+                        .map(|a| (a, crate::shadow::buffer_epochs(a)));
+                    if let Some(resolved) = resolve_buffer_view(&view) {
+                        // 二级命中：解析后语义键 `(shadow_ptr, offset_bytes, byte_len, fmt, stride, raw, is_uav)` 命中，
+                        // 二次核验 `is_view_live`、`buffer_epochs` 与 `Arc::ptr_eq` 防重映射 ABA，免 2× `Create*View`。
+                        if let Some((lookup_addr, buf_epochs)) = buf_ep_before
+                            && let Some((sem_idx, has_twin)) = stage.cache.lookup_semantic(
+                                resolved.sem_key(),
+                                resolved.shadow(),
+                                words,
+                                lookup_addr,
+                                buf_epochs,
+                                twins_on,
+                                |w| super::is_view_live(w[1], w[2]),
+                            )
+                        {
+                            cache_pinned[sem_idx >> 6] |= 1u64 << (sem_idx & 63);
+                            let h_main = stage.cache_main_handle(sem_idx);
+                            let h_twin = stage.cache_twin_handle(sem_idx);
+                            staged_items.push(StagedBuf {
+                                out_pos,
+                                index,
+                                handle,
+                                key,
+                                view,
+                                kept: None,
+                                buf_info: Some(resolved.into_buf_resolved()),
+                                has_twin: has_twin && twins_on,
+                                h_main,
+                                h_twin,
+                            });
+                            continue;
                         }
-                        None => {
-                            if using_cache_slot {
+
+                        let victim = stage.cache.pick_victim(words, &cache_pinned);
+                        let (h_main, h_twin) = if let Some(cache_idx) = victim {
+                            cache_pinned[cache_idx >> 6] |= 1u64 << (cache_idx & 63);
+                            (stage.cache_main_handle(cache_idx), stage.cache_twin_handle(cache_idx))
+                        } else {
+                            let sp = stage_pos as u32;
+                            (stage.slot_handle(sp * 2), stage.slot_handle(sp * 2 + 1))
+                        };
+                        let twin_dst = twins_on.then_some(h_twin);
+                        if create_buffer_view_from_resolved(&resolved, h_main, twin_dst).is_some() {
+                            let sem_key = resolved.sem_key();
+                            let has_twin = twins_on;
+                            let (sh, addr, len) = resolved.into_buf_resolved();
+                            if let (Some(cache_idx), Some((lookup_addr, buf_epochs))) = (victim, buf_ep_before) {
+                                stage.cache.store(
+                                    cache_idx,
+                                    HbpBufCacheEntry {
+                                        words,
+                                        sem_key,
+                                        sem_valid: true,
+                                        has_twin,
+                                        twins_built: twins_on,
+                                        is_uav: sem_key.is_uav,
+                                        lookup_addr,
+                                        buf_epochs,
+                                        shadow: std::sync::Arc::downgrade(&sh),
+                                        address: addr,
+                                        len,
+                                    },
+                                );
+                            } else if let Some(cache_idx) = victim {
                                 stage.cache.clear_slot(cache_idx);
                             }
-                            let stand_in = if gray_waiting() {
-                                neutral_for(&view, h_main)
-                            } else {
-                                null_for(&view, h_main);
-                                None
-                            };
-                            (stand_in, None, false)
+                            staged_items.push(StagedBuf {
+                                out_pos,
+                                index,
+                                handle,
+                                key,
+                                view,
+                                kept: None,
+                                buf_info: Some((sh, addr, len)),
+                                has_twin,
+                                h_main,
+                                h_twin,
+                            });
+                            continue;
                         }
+                        if let Some(cache_idx) = victim {
+                            stage.cache.clear_slot(cache_idx);
+                        }
+                    }
+
+                    // 视图未通过解析或宿主设备不可用：落入本批临时暂存槽，不污染 `HbpBufCache` 有效项。
+                    let sp = stage_pos as u32;
+                    let h_main = stage.slot_handle(sp * 2);
+                    let h_twin = stage.slot_handle(sp * 2 + 1);
+                    let stand_in = if gray_waiting() {
+                        neutral_for(&view, h_main)
+                    } else {
+                        null_for(&view, h_main);
+                        None
                     };
                     staged_items.push(StagedBuf {
                         out_pos,
@@ -6096,15 +6583,17 @@ impl HostHeap {
                         handle,
                         key,
                         view,
-                        kept,
-                        buf_info,
-                        has_twin,
+                        kept: stand_in,
+                        buf_info: None,
+                        has_twin: false,
                         h_main,
                         h_twin,
                     });
                 }
 
                 if !staged_items.is_empty() {
+                    // 按标题槽号排序使相邻目标落入同微批，放大 `CopyBatch` 连续区合并收益。
+                    staged_items.sort_unstable_by_key(|it| it.index);
                     // 拆分为最多 `HBP_LOCK_BATCH`（8）槽的微批加锁提交，将多 `victory-views` 线程与
                     // `heap-sync` 之间的 `Made` 分片锁碰撞压至 <1%，并将 `retire_resource` / `unmake_stale` 移出临界区。
                     let mut chunk: Vec<StagedBuf> = Vec::with_capacity(HBP_LOCK_BATCH);
@@ -6149,10 +6638,12 @@ impl HostHeap {
                                     if !flag.load(std::sync::atomic::Ordering::Relaxed) {
                                         flag.store(true, std::sync::atomic::Ordering::Relaxed);
                                     }
+                                    self.slot_state_set_bits(item.index, SLOT_HAS_TWIN);
                                 } else if let Some(flag) = self.twins.get(item.index as usize)
                                     && flag.load(std::sync::atomic::Ordering::Relaxed)
                                     && flag.swap(false, std::sync::atomic::Ordering::Relaxed)
                                 {
+                                    self.slot_state_clear_bits(item.index, SLOT_HAS_TWIN);
                                     if let Some(null_buf) = static_null_buffer_srv() {
                                         batch.push_twin(self, self.raw + item.index, null_buf);
                                     } else {
@@ -6463,12 +6954,17 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
 /// after the strides in the mapping at `data`
 /// (`victory_shader::emit::VIEW_ADDRESSES`): shaders that pick a view at a
 /// computed index and read its address as a pointer read it there.
+#[cfg(test)]
 fn write_view_address(data: usize, index: u32, view: Option<&View>) {
+    write_view_address_raw(data, index, view.and_then(view_address).unwrap_or(0));
+}
+
+#[inline]
+fn write_view_address_raw(data: usize, index: u32, address: u64) {
     use victory_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
     if index >= SLOT_STRIDES_COUNT {
         return;
     }
-    let address = view.and_then(view_address).unwrap_or(0);
     let at = (data + VIEW_ADDRESSES as usize) as *mut u32;
     // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read it
     // while we write (each dword is one the slot had or has).
@@ -6701,13 +7197,116 @@ fn should_mark_buffer_changed(
     }
 }
 
-fn buffer_srv_resolved(
+/// 非 `raw_window` 类型化缓冲 SRV/UAV 视图允许在末元素后延伸的宽容字节数（4 KiB），
+/// 严格按宿主缓冲 `width` 钳制，避免越界 append 被宿主置空引起残影且绝不越出资源边界。
+const VIEW_SLACK: u64 = 4096;
+
+/// 宿主缓冲总宽 `width` 内从第 `first` 个元素起最多可容纳的完整元素数（严格不越界）。
+#[inline]
+fn elements_inside(first: u64, element: u64, width: u64) -> u32 {
+    if element == 0 {
+        return 0;
+    }
+    let Some(start) = first.checked_mul(element) else {
+        return 0;
+    };
+    if start >= width {
+        return 0;
+    }
+    ((width - start) / element).min(u64::from(u32::MAX)) as u32
+}
+
+/// 为非 `raw_window` 类型化缓冲视图增加最多 `VIEW_SLACK` 字节余量并严格按 `width` 钳制；
+/// 若原始视图本已越界（`count > inside`）或 `count == 0`，原样返回交由 `buffer_view_ok` 拒绝。
+#[inline]
+fn with_slack(first: u64, count: u32, element: u64, width: u64) -> u32 {
+    if count == 0 || element == 0 {
+        return count;
+    }
+    let inside = elements_inside(first, element, width);
+    if count > inside {
+        return count;
+    }
+    let extra = (VIEW_SLACK / element).min(u64::from(u32::MAX)) as u32;
+    count.saturating_add(extra).min(inside)
+}
+
+/// 缓冲 SRV/UAV 规范化语义复用键：唯一决定主描述符与 raw twin 的全部 D3D12 参数。
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+struct HbpSemanticKey {
+    shadow_ptr: usize,
+    offset_bytes: u64,
+    byte_len: u64,
+    fmt: u32,
+    stride: u32,
+    raw: bool,
+    is_uav: bool,
+}
+
+enum ResolvedBufferDesc {
+    Srv {
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+        start: u64,
+        title_len: u64,
+        desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+        first: u64,
+        count: u32,
+        stride: u32,
+        raw: bool,
+        width: u64,
+        sem_key: HbpSemanticKey,
+    },
+    Uav {
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+        start: u64,
+        title_len: u64,
+        desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        first: u64,
+        count: u32,
+        stride: u32,
+        raw: bool,
+        width: u64,
+        sem_key: HbpSemanticKey,
+    },
+}
+
+impl ResolvedBufferDesc {
+    #[inline]
+    fn shadow(&self) -> &std::sync::Arc<crate::shadow::Shadow> {
+        match self {
+            Self::Srv { shadow, .. } | Self::Uav { shadow, .. } => shadow,
+        }
+    }
+
+    #[inline]
+    fn sem_key(&self) -> HbpSemanticKey {
+        match self {
+            Self::Srv { sem_key, .. } | Self::Uav { sem_key, .. } => *sem_key,
+        }
+    }
+
+    #[inline]
+    fn into_buf_resolved(self) -> BufferResolved {
+        match self {
+            Self::Srv { shadow, start, title_len, .. } | Self::Uav { shadow, start, title_len, .. } => {
+                (shadow, start, title_len)
+            }
+        }
+    }
+
+    #[inline]
+    fn into_kept_and_buf(self) -> (Kept, BufferResolved) {
+        let (shadow, start, title_len) = self.into_buf_resolved();
+        let kept = Some(shadow.buffer.clone());
+        (kept, (shadow, start, title_len))
+    }
+}
+
+fn resolve_buffer_srv(
     address: u64,
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<(Kept, BufferResolved)> {
+) -> Option<ResolvedBufferDesc> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
@@ -6751,9 +7350,13 @@ fn buffer_srv_resolved(
         }
         buffer.FirstElement += offset / element;
     }
-    let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
+    let (first, mut count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let width = shadow.width();
+    if window.is_none() && !raw && stride == 0 {
+        count = with_slack(first, count, element, width);
+        buffer.NumElements = count;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -6771,54 +7374,35 @@ fn buffer_srv_resolved(
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
-    let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+    let elem_bytes = if raw { 4 } else if stride > 0 { u64::from(stride) } else { element };
+    let sem_key = HbpSemanticKey {
+        shadow_ptr: std::sync::Arc::as_ptr(&shadow) as usize,
+        offset_bytes: first.saturating_mul(elem_bytes),
+        byte_len: u64::from(count).saturating_mul(elem_bytes),
+        fmt: desc.Format.0 as u32,
+        stride,
+        raw,
+        is_uav: false,
     };
-    if let Some(twin) = twin {
-        let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = {
-                unsafe {
-                    host.device
-                        .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                }
-                shadow.gpu(shadow.span().0) + first * 4
-            };
-            if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
-        } else {
-            null_buffer_view(twin);
-        }
-    }
-    let kept = Some(shadow.buffer.clone());
-    Some((kept, (shadow, start, byte_len)))
+    Some(ResolvedBufferDesc::Srv {
+        shadow,
+        start,
+        title_len: byte_len,
+        desc,
+        first,
+        count,
+        stride,
+        raw,
+        width,
+        sem_key,
+    })
 }
 
-/// An unordered access view of title buffer memory at `address` (`len`
-/// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
-/// written by shaders (upload memory).
-/// shortcut: what shaders write stays in the host copy; title memory (and
-/// so the CPU, and copies run on the CPU) does not see it.
-fn buffer_uav_resolved(
+fn resolve_buffer_uav(
     address: u64,
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<(Kept, BufferResolved)> {
+) -> Option<ResolvedBufferDesc> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
         // SAFETY: a buffer view's union member.
@@ -6876,7 +7460,7 @@ fn buffer_uav_resolved(
         buffer.FirstElement += offset / element;
     }
     buffer.CounterOffsetInBytes = 0;
-    let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
+    let (first, mut count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     if window.is_some() {
         // (Left out at first: every structured unordered access view was then
@@ -6884,6 +7468,10 @@ fn buffer_uav_resolved(
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
     let width = shadow.width();
+    if window.is_none() && !raw && stride == 0 {
+        count = with_slack(first, count, element, width);
+        buffer.NumElements = count;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -6897,41 +7485,172 @@ fn buffer_uav_resolved(
         );
         return None;
     }
-    let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+    let elem_bytes = if raw { 4 } else if stride > 0 { u64::from(stride) } else { element };
+    let sem_key = HbpSemanticKey {
+        shadow_ptr: std::sync::Arc::as_ptr(&shadow) as usize,
+        offset_bytes: first.saturating_mul(elem_bytes),
+        byte_len: u64::from(count).saturating_mul(elem_bytes),
+        fmt: desc.Format.0 as u32,
+        stride,
+        raw,
+        is_uav: true,
     };
-    if let Some(twin) = twin {
-        let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                CounterOffsetInBytes: 0,
-                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = {
-                unsafe {
-                    host.device
-                        .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
-                }
-                shadow.gpu(shadow.span().0) + first * 4
-            };
-            if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
+    Some(ResolvedBufferDesc::Uav {
+        shadow,
+        start,
+        title_len: byte_len,
+        desc,
+        first,
+        count,
+        stride,
+        raw,
+        width,
+        sem_key,
+    })
+}
+
+fn resolve_buffer_view(view: &View) -> Option<ResolvedBufferDesc> {
+    match view {
+        View::Shader(resource, Some(desc)) => {
+            let resource = *resource as crate::object::This;
+            if crate::resource::host_copy(resource).is_some() {
+                return None;
             }
-        } else {
-            null_buffer_view(twin);
+            let (data, len) = crate::resource::buffer_bytes(resource)?;
+            resolve_buffer_srv(data as u64, len, srv_desc(desc))
+        }
+        View::Unordered(resource, _, Some(desc)) => {
+            let resource = *resource as crate::object::This;
+            if crate::resource::host_resource(resource).is_some() {
+                return None;
+            }
+            let (data, len) = crate::resource::buffer_bytes(resource)?;
+            resolve_buffer_uav(data as u64, len, uav_desc(desc))
+        }
+        View::Placed(unordered, resource, desc) if resource[0] == 1 => {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            if len == 0 {
+                return None;
+            }
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let words: &[u32; 10] = desc[..10].try_into().ok()?;
+            if *unordered {
+                resolve_buffer_uav(address, len, uav_desc(words))
+            } else {
+                resolve_buffer_srv(address, len, srv_desc(words))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn create_buffer_view_from_resolved(
+    resolved: &ResolvedBufferDesc,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<()> {
+    let host = host()?;
+    match resolved {
+        ResolvedBufferDesc::Srv { shadow, desc, first, count, stride, raw, width, .. } => {
+            let mut desc = *desc;
+            // SAFETY: a live buffer and a slot of our heap.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+            };
+            if let Some(twin) = twin {
+                let window = twin_window(desc.Format, *first, *count, *stride, *raw, *width);
+                if let Some((first, count, by)) = window {
+                    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                    desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                        FirstElement: first,
+                        NumElements: count,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    };
+                    // SAFETY: a live buffer and a slot of our heap.
+                    let start = {
+                        unsafe {
+                            host.device
+                                .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
+                        }
+                        shadow.gpu(shadow.span().0) + first * 4
+                    };
+                    if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
+                        TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        null_buffer_view(twin);
+                    }
+                } else {
+                    null_buffer_view(twin);
+                }
+            }
+        }
+        ResolvedBufferDesc::Uav { shadow, desc, first, count, stride, raw, width, .. } => {
+            let mut desc = *desc;
+            // SAFETY: a live buffer and a slot of our heap.
+            unsafe {
+                host.device
+                    .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+            };
+            if let Some(twin) = twin {
+                let window = twin_window(desc.Format, *first, *count, *stride, *raw, *width);
+                if let Some((first, count, by)) = window {
+                    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                    desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
+                        FirstElement: first,
+                        NumElements: count,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    };
+                    // SAFETY: a live buffer and a slot of our heap.
+                    let start = {
+                        unsafe {
+                            host.device
+                                .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
+                        }
+                        shadow.gpu(shadow.span().0) + first * 4
+                    };
+                    if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
+                        TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        null_buffer_view(twin);
+                    }
+                } else {
+                    null_buffer_view(twin);
+                }
+            }
         }
     }
-    let kept = Some(shadow.buffer.clone());
-    Some((kept, (shadow, start, byte_len)))
+    Some(())
+}
+
+fn buffer_srv_resolved(
+    address: u64,
+    len: u64,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Kept, BufferResolved)> {
+    let resolved = resolve_buffer_srv(address, len, desc)?;
+    create_buffer_view_from_resolved(&resolved, at, twin)?;
+    Some(resolved.into_kept_and_buf())
+}
+
+/// An unordered access view of title buffer memory at `address` (`len`
+/// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
+/// written by shaders (upload memory).
+/// shortcut: what shaders write stays in the host copy; title memory (and
+/// so the CPU, and copies run on the CPU) does not see it.
+fn buffer_uav_resolved(
+    address: u64,
+    len: u64,
+    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Kept, BufferResolved)> {
+    let resolved = resolve_buffer_uav(address, len, desc)?;
+    create_buffer_view_from_resolved(&resolved, at, twin)?;
+    Some(resolved.into_kept_and_buf())
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -10317,7 +11036,7 @@ mod tests {
             let _held = heap.made.lock(slot);
             let mut batch = CopyBatch::new();
             let mut fq = Vec::new();
-            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq);
+            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq, None);
             assert!(v.is_some());
             assert_eq!(batch.main_len, 1, "transition 1 -> 2 must copy");
             batch.flush(&heap);
@@ -10331,7 +11050,7 @@ mod tests {
             let _held = heap.made.lock(slot);
             let mut batch = CopyBatch::new();
             let mut fq = Vec::new();
-            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq);
+            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq, None);
             assert!(v.is_some());
             assert_eq!(batch.main_len, 0, "same static null kind must skip COM copy");
             assert_eq!(batch.twin_len, 0);
@@ -10344,7 +11063,7 @@ mod tests {
             let _held = heap.made.lock(slot);
             let mut batch = CopyBatch::new();
             let mut fq = Vec::new();
-            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq);
+            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq, None);
             assert!(v.is_some());
             assert_eq!(batch.main_len, 1, "different static null kind 2 -> 3 must re-copy");
             batch.flush(&heap);
@@ -10363,7 +11082,7 @@ mod tests {
             let _held = heap.made.lock(slot);
             let mut batch = CopyBatch::new();
             let mut fq = Vec::new();
-            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq);
+            let (v, _) = heap.mirror_slot_locked(slot, handle, false, Some(&mut batch), &mut fq, None);
             assert!(v.is_some());
             assert_eq!(batch.main_len, 1, "live real view slot must never be skipped");
             batch.flush(&heap);
@@ -10476,9 +11195,13 @@ mod tests {
         assert_eq!(collect_chunks(19), vec![8, 8, 3]);
         assert_eq!(collect_chunks(64), vec![8; 8]);
 
-        // 2. 有界 `HbpBufCache`：固定容量 512、零强引用保活（不钉死 `Shadow`）、精准校验 `is_view_live`/分片代数/`is_invalidated`/`twins_built`/`reclaim_gen`。
+        // 2. 有界 4-way `HbpBufCache`：固定容量 2048（512 sets × 4 ways）、零强引用保活（不钉死 `Shadow`）、
+        //    支持一级精确 `words` 与二级语义键复用，精准校验 `is_view_live`/分片代数/`is_invalidated`/`twins_built`/`reclaim_gen`。
         let mut cache = HbpBufCache::new();
         assert_eq!(cache.entries.len(), HbpBufCache::CAP);
+        assert_eq!(HbpBufCache::CAP, 2048);
+        assert_eq!(HbpBufCache::SETS, 512);
+        assert_eq!(HbpBufCache::WAYS, 4);
 
         let addr_a = 0x7C10_0000_0000u64;
         let addr_b = 0x7C10_0400_0000u64;
@@ -10486,19 +11209,31 @@ mod tests {
         let sh_b = crate::shadow::Shadow::unbacked(addr_b, std::ptr::null_mut(), 0x1_0000, false);
         let words_a = [VIEW_TAG, 1001, 1];
         let words_b = [VIEW_TAG, 1002, 1];
-        let idx_a = hbp_cache_index(words_a);
-        let idx_b = hbp_cache_index(words_b);
+        let pinned_none = [0u64; HbpBufCache::CAP / 64];
+        let idx_a = cache.pick_victim(words_a, &pinned_none).expect("slot a");
+        let sem_a = HbpSemanticKey {
+            shadow_ptr: std::sync::Arc::as_ptr(&sh_a) as usize,
+            offset_bytes: 64,
+            byte_len: 256,
+            fmt: DXGI_FORMAT_R32_TYPELESS.0 as u32,
+            stride: 0,
+            raw: true,
+            is_uav: true,
+        };
 
         let strong_before = std::sync::Arc::strong_count(&sh_a);
+        let ep_a = crate::shadow::buffer_epochs(addr_a);
         cache.store(
             idx_a,
             HbpBufCacheEntry {
                 words: words_a,
+                sem_key: sem_a,
+                sem_valid: true,
                 has_twin: true,
                 twins_built: true,
                 is_uav: true,
                 lookup_addr: addr_a,
-                buf_epochs: crate::shadow::buffer_epochs(addr_a),
+                buf_epochs: ep_a,
                 shadow: std::sync::Arc::downgrade(&sh_a),
                 address: addr_a + 64,
                 len: 256,
@@ -10507,7 +11242,7 @@ mod tests {
         // 仅存 `Weak<Shadow>`，绝不增加强引用计数。
         assert_eq!(std::sync::Arc::strong_count(&sh_a), strong_before);
 
-        // 正常命中返回精确升级后的 `Arc<Shadow>` 与元数据。
+        // 一级精确 `words` 命中返回精确升级后的 `Arc<Shadow>` 与元数据。
         let (hit_idx, has_twin, (got_sh, got_addr, got_len), is_uav) = cache
             .lookup(words_a, true, |_| true)
             .expect("live cached buffer must hit");
@@ -10517,41 +11252,124 @@ mod tests {
         assert_eq!((got_addr, got_len, is_uav), (addr_a + 64, 256, true));
         drop(got_sh);
 
+        // 二级语义键命中：不同 `words` 但相同语义参数时直接复用同一 `HbpStage` 槽；
+        // `!is_live`、不同 `Arc<Shadow>` 或 `buffer_epochs` 失配时严格拒绝防 ABA。
+        let words_a_alias = [VIEW_TAG, 9999, 7];
+        assert!(cache.lookup(words_a_alias, true, |_| true).is_none());
+        assert_eq!(
+            cache.lookup_semantic(sem_a, &sh_a, words_a_alias, addr_a, ep_a, true, |_| true),
+            Some((idx_a, true))
+        );
+        assert!(
+            cache
+                .lookup_semantic(sem_a, &sh_a, words_a_alias, addr_a, ep_a, true, |_| false)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup_semantic(sem_a, &sh_b, words_a_alias, addr_a, ep_a, true, |_| true)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup_semantic(
+                    sem_a,
+                    &sh_a,
+                    words_a_alias,
+                    addr_a,
+                    (ep_a.0.wrapping_add(1), ep_a.1, ep_a.2),
+                    true,
+                    |_| true,
+                )
+                .is_none()
+        );
+
         // `!is_live` 立即未命中。
         assert!(cache.lookup(words_a, true, |_| false).is_none());
 
-        // `Shadow::invalidate()` 立即精准失效，绝不返回已拆除缓冲。
+        // `Shadow::invalidate()` 立即精准失效，一级与二级均绝不返回已拆除缓冲。
         sh_a.invalidate();
         assert!(cache.lookup(words_a, true, |_| true).is_none());
-
-        // 未构造 twin 的条目在 `need_twins == true` 时拒绝复用，在 `need_twins == false` 时允许复用。
-        cache.store(
-            idx_b,
-            HbpBufCacheEntry {
-                words: words_b,
-                has_twin: false,
-                twins_built: false,
-                is_uav: false,
-                lookup_addr: addr_b,
-                buf_epochs: crate::shadow::buffer_epochs(addr_b),
-                shadow: std::sync::Arc::downgrade(&sh_b),
-                address: addr_b,
-                len: 512,
-            },
+        assert!(
+            cache
+                .lookup_semantic(sem_a, &sh_a, words_a_alias, addr_a, ep_a, true, |_| true)
+                .is_none()
         );
-        assert!(cache.lookup(words_b, true, |_| true).is_none());
-        assert!(cache.lookup(words_b, false, |_| true).is_some());
+
+        // 4-way 组相联校验：同一 set 内 4 个碰撞键可并存命中；全部被钉住时 `pick_victim` 返回 `None`。
+        let target_set = hbp_words_set(words_b);
+        let mut same_set_words = vec![words_b];
+        for cand_i in 1003..10_000u32 {
+            let w = [VIEW_TAG, cand_i, 1];
+            if hbp_words_set(w) == target_set {
+                same_set_words.push(w);
+                if same_set_words.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_set_words.len(), 4);
+        let mut pinned_set = [0u64; HbpBufCache::CAP / 64];
+        let ep_b = crate::shadow::buffer_epochs(addr_b);
+        for (way_i, &w) in same_set_words.iter().enumerate() {
+            let slot = cache.pick_victim(w, &pinned_set).expect("free way in 4-way set");
+            pinned_set[slot >> 6] |= 1u64 << (slot & 63);
+            cache.store(
+                slot,
+                HbpBufCacheEntry {
+                    words: w,
+                    sem_key: HbpSemanticKey {
+                        shadow_ptr: std::sync::Arc::as_ptr(&sh_b) as usize,
+                        offset_bytes: (way_i as u64) * 512,
+                        byte_len: 512,
+                        fmt: DXGI_FORMAT_R32_TYPELESS.0 as u32,
+                        stride: 0,
+                        raw: true,
+                        is_uav: false,
+                    },
+                    sem_valid: true,
+                    has_twin: way_i != 0,
+                    twins_built: way_i != 0,
+                    is_uav: false,
+                    lookup_addr: addr_b,
+                    buf_epochs: ep_b,
+                    shadow: std::sync::Arc::downgrade(&sh_b),
+                    address: addr_b + (way_i as u64) * 512,
+                    len: 512,
+                },
+            );
+        }
+        // 4 路全部钉住时再请求同组新槽返回 `None`，绝不覆写本批待拷槽位。
+        assert!(cache.pick_victim([VIEW_TAG, same_set_words[0][1], 1], &pinned_set).is_none());
+        // 4 路同时命中；第 0 路未构造 twin，在 `need_twins == true` 拒绝、`false` 允许。
+        assert!(cache.lookup(same_set_words[0], true, |_| true).is_none());
+        assert!(cache.lookup(same_set_words[0], false, |_| true).is_some());
+        for &w in &same_set_words[1..] {
+            assert!(cache.lookup(w, true, |_| true).is_some());
+        }
 
         // 分片 `buffer_epochs` 变化（如 `register`/`unregister`）立即失效。
         crate::shadow::register(0xB001, addr_b, 0x1_0000);
-        assert!(cache.lookup(words_b, false, |_| true).is_none());
+        assert!(cache.lookup(same_set_words[0], false, |_| true).is_none());
+        assert!(cache.lookup(same_set_words[1], true, |_| true).is_none());
         crate::shadow::unregister(0xB001, addr_b);
 
-        // 紧急回收代计数推进后 `sync_reclaim` 清空全部缓存槽。
+        // 紧急回收代计数推进后 `sync_reclaim` 清空全部一级与二级索引。
+        let idx_b = cache.pick_victim(words_b, &pinned_none).expect("slot b");
         cache.store(
             idx_b,
             HbpBufCacheEntry {
                 words: words_b,
+                sem_key: HbpSemanticKey {
+                    shadow_ptr: std::sync::Arc::as_ptr(&sh_b) as usize,
+                    offset_bytes: 0,
+                    byte_len: 512,
+                    fmt: DXGI_FORMAT_R32_TYPELESS.0 as u32,
+                    stride: 0,
+                    raw: true,
+                    is_uav: false,
+                },
+                sem_valid: true,
                 has_twin: true,
                 twins_built: true,
                 is_uav: false,
@@ -10566,6 +11384,7 @@ mod tests {
         bump_list_views_reclaim();
         cache.sync_reclaim();
         assert!(cache.lookup(words_b, true, |_| true).is_none());
+        assert!(cache.sem_index.iter().all(|&s| s == u16::MAX));
 
         // 3. `is_quick_made` / `is_quick_texture_ready` 与锁外 `keep_swap` 行为校验（需宿主设备）。
         if let Some(heap) = HostHeap::new(false, 8) {
@@ -10807,15 +11626,200 @@ mod tests {
 
         super::super::forget(fake_res_b);
     }
+
+    #[test]
+    fn padded_made_locks_cbv_ring_view_slack_refusal_log_and_copy_coalesce() {
+        // 1. 分片锁 128B 对齐与大小堆选型。
+        assert_eq!(std::mem::align_of::<PaddedMadeLock>(), 128);
+        assert_eq!(std::mem::size_of::<PaddedMadeLock>(), 128);
+        let small = Made::new(1024);
+        assert!(matches!(small.locks, MadeLocks::Compact(_)));
+        let large = Made::new(MadeLocks::PADDED_THRESHOLD);
+        assert!(matches!(large.locks, MadeLocks::Padded(_)));
+        drop(large.lock(42));
+        drop(large.lock_shard(Made::lock_index(42)));
+
+        // 2. `CBV_RING_SETS` 扩容至 4096（2-way = 8192 槽）。
+        assert_eq!(CBV_RING_SETS, 4096);
+        assert_eq!(CBV_RING_WAYS, 2);
+        assert_eq!(CBV_RING_ENTRIES, 8192);
+
+        // 3. `with_slack`（4 KiB）严格按 `width` 钳制且不放行本已越界视图。
+        assert_eq!(elements_inside(0, 4, 4096), 1024);
+        assert_eq!(elements_inside(512, 4, 4096), 512);
+        assert_eq!(elements_inside(1024, 4, 4096), 0);
+        // 合法视图在充足宿主宽内延伸 +4096 B（+1024 个 4B 元素）。
+        assert_eq!(with_slack(0, 16, 4, 65_536), 16 + 1024);
+        // 合法视图接近宿主末尾时严格钳制至 `inside`，绝不越界。
+        assert_eq!(with_slack(100, 16, 4, 512), 28);
+        assert!(buffer_view_ok(DXGI_FORMAT_R32_UINT, 100, with_slack(100, 16, 4, 512), 0, false, 512));
+        // 原已越界视图保持原 `count`，继续由 `buffer_view_ok` 拒绝。
+        assert_eq!(with_slack(100, 40, 4, 512), 40);
+        assert!(!buffer_view_ok(DXGI_FORMAT_R32_UINT, 100, with_slack(100, 40, 4, 512), 0, false, 512));
+        assert_eq!(with_slack(0, 0, 4, 4096), 0);
+
+        // 4. 动态描述符耗尽节流日志（首次及每 1024 次）。
+        assert!(!dynamic_refusal_due(0));
+        assert!(dynamic_refusal_due(1));
+        assert!(!dynamic_refusal_due(2));
+        assert!(!dynamic_refusal_due(1023));
+        assert!(dynamic_refusal_due(1024));
+        assert!(!dynamic_refusal_due(1025));
+        assert!(dynamic_refusal_due(2048));
+
+        // 5. `coalesce_copy_ranges`：连续目标+连续源合为单段，重复 `StaticNulls` 按 `STATIC_NULL_RUN` 合并并安全切段。
+        const STEP: usize = 32;
+        const DST_BASE: usize = 0x1000_0000;
+        const SRC_BASE: usize = 0x2000_0000;
+        let null_bases = [0x3000_0000usize, 0x3000_0200, 0x3000_0400, 0x3000_0600];
+        let mut dst_starts = [const { std::mem::MaybeUninit::uninit() }; 64];
+        let mut dst_sizes = [const { std::mem::MaybeUninit::uninit() }; 64];
+        let mut src_starts = [const { std::mem::MaybeUninit::uninit() }; 64];
+        let mut src_sizes = [const { std::mem::MaybeUninit::uninit() }; 64];
+
+        let contig: Vec<_> = (0..8u32)
+            .map(|i| (10 + i, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: SRC_BASE + i as usize * STEP }))
+            .collect();
+        let (nd, ns) = coalesce_copy_ranges(
+            DST_BASE,
+            STEP,
+            null_bases,
+            &contig,
+            &[],
+            &mut dst_starts,
+            &mut dst_sizes,
+            &mut src_starts,
+            &mut src_sizes,
+        );
+        assert_eq!((nd, ns), (1, 1));
+        // SAFETY: `nd == 1 && ns == 1` 已初始化索引 0。
+        unsafe {
+            assert_eq!(dst_sizes[0].assume_init(), 8);
+            assert_eq!(src_sizes[0].assume_init(), 8);
+        }
+
+        // 18 个连续同种 `StaticNulls` 目标：合并为 1 段目标（18）与 2 段源（16 + 2）。
+        let nulls: Vec<_> = (0..18u32)
+            .map(|i| (100 + i, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: null_bases[0] }))
+            .collect();
+        let (nd2, ns2) = coalesce_copy_ranges(
+            DST_BASE,
+            STEP,
+            null_bases,
+            &nulls,
+            &[],
+            &mut dst_starts,
+            &mut dst_sizes,
+            &mut src_starts,
+            &mut src_sizes,
+        );
+        assert_eq!((nd2, ns2), (1, 2));
+        // SAFETY: `nd2 == 1 && ns2 == 2` 已初始化对应范围。
+        unsafe {
+            assert_eq!(dst_sizes[0].assume_init(), 18);
+            assert_eq!(src_sizes[0].assume_init(), STATIC_NULL_RUN);
+            assert_eq!(src_sizes[1].assume_init(), 2);
+        }
+    }
+
+    #[test]
+    fn slots_tabled_bitmap_and_clean_null_clear_chunk() {
+        let Some(heap) = HostHeap::new(false, 96) else {
+            return; // no host GPU
+        };
+        // 1. 初始标题槽均为干净空槽（`is_clean_null == true`）。
+        assert!(heap.is_clean_null(0));
+        assert!(heap.is_clean_null(63));
+
+        // 2. `slots_tabled` 跨 32 槽边界批量置位，保留 `TABLED_READ` 且跨帧准确推进。
+        heap.tabled_in(35, true, 50);
+        heap.slots_tabled(10, 60, 50);
+        assert!(!heap.is_tabled_marked(9, 50));
+        for s in 10..70u32 {
+            assert!(heap.is_tabled_marked(s, 50), "slot {s} should be marked in frame 50");
+        }
+        assert!(heap.is_tabled_read(35, 50), "batch slots_tabled must preserve TABLED_READ");
+        assert!(!heap.is_tabled_marked(70, 50));
+        // 同帧重复调用命中 64-bit 位图快径，结果保持一致。
+        heap.slots_tabled(10, 60, 50);
+        assert!(heap.is_tabled_read(35, 50));
+        // 下一帧推进并测试部分区段（仅 20..40 应为帧 51，10..20 保持帧 50）。
+        heap.slots_tabled(20, 20, 51);
+        assert!(heap.is_tabled_marked(15, 50));
+        assert!(!heap.is_tabled_marked(15, 51));
+        assert!(heap.is_tabled_marked(25, 51));
+        assert!(!heap.is_tabled_read(35, 51));
+
+        // 3. `clear_null_chunk` 批量清理已物化缓冲槽、真实 `with_slack` 钳制与静态槽 `kept_raw` 快径验证。
+        let mut backing = vec![0x5Au8; 4096];
+        let backing_addr = backing.as_mut_ptr() as u64;
+        let shadow_tag = 0x77C0_9911usize;
+        crate::shadow::register(shadow_tag, backing_addr, backing.len() as u64);
+        let mut records = [[0u32; 8]; 16];
+        let base = records.as_mut_ptr() as u64;
+        const STEP: u64 = 32;
+        let make_typed_buf = |off: u64, num_elems: u32| {
+            let addr = backing_addr + off;
+            let mut desc = [0u32; 16];
+            desc[0] = DXGI_FORMAT_R32_UINT.0 as u32;
+            desc[1] = 1;
+            desc[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc[6] = num_elems;
+            desc[10] = addr as u32;
+            desc[11] = (addr >> 32) as u32;
+            View::Placed(false, [1, 0, 0, 0, 4096 - off as u32, 0, 1, 0x1_0001, 0, 1, 0, 0, 0, 0], desc)
+        };
+        // 类型化 SRV 经 `with_slack` 在 4096B 宿主缓冲内延伸并严格钳制到 `width`，且同切片不同视图生成一致语义键。
+        let v_sem_a = make_typed_buf(0, 16);
+        let v_sem_b = make_typed_buf(0, 16);
+        if let (Some(r_a), Some(r_b)) = (resolve_buffer_view(&v_sem_a), resolve_buffer_view(&v_sem_b)) {
+            assert_eq!(r_a.sem_key(), r_b.sem_key());
+            assert!(r_a.sem_key().byte_len >= 64 && r_a.sem_key().byte_len <= r_a.shadow().width());
+        }
+        for i in 0..12u32 {
+            let v = make_typed_buf(u64::from(i) * 64, 16);
+            let h = base + u64::from(i) * STEP;
+            crate::descriptor::record(h, v);
+            assert!(heap.mirror(i, h, true).is_some());
+            assert!(!heap.is_clean_null(i));
+            // 静态槽 `keep_ref_swap` 走 `kept_raw` 快径：同资源返回 `None` 且不释放原保活资源。
+            let cur_kept = heap.kept_in(i).expect("backed buffer view must hold kept resource");
+            {
+                let _g = heap.made.lock(i);
+                assert!(heap.keep_ref_swap(i, Some(&cur_kept)).is_none());
+            }
+            // SAFETY: 清空本地标题测试记录槽。
+            unsafe { (h as *mut [u32; 3]).write_unaligned([0; 3]) };
+        }
+        let slots: Vec<u32> = (0..12u32).rev().collect();
+        heap.clear_null_chunk(&slots, base, STEP);
+        for i in 0..12u32 {
+            assert!(!heap.made(i));
+            assert!(heap.kept_in(i).is_none());
+            assert!(heap.is_clean_null(i), "slot {i} must be clean null after clear_null_chunk");
+            assert_eq!(heap.null_kind_of(i), NULL_TEX2D_SRV);
+        }
+        assert!(heap.buffer_slots().is_empty());
+        crate::shadow::unregister(shadow_tag, backing_addr);
+    }
 }
 
-/// 标题槽位当前静态空描述符种类（`HostHeap::null_kind`）：
-/// `0` = 非空/真实视图/中性图/特化空视图；`1` = 2D 空纹理 SRV；`2` = 空缓冲 SRV；`3` = 空缓冲 UAV；`4` = 空 CBV。
+/// 标题槽位原子状态字（`HostHeap::slot_state`）位布局：
+/// - 低 3 位（`0..=2`）：静态空描述符种类（`0` = 非空/真实/中性/特化空，`1` = 2D 空纹理 SRV，`2` = 空缓冲 SRV，`3` = 空缓冲 UAV，`4` = 空 CBV）；
+/// - 位 3..=7：分别镜像 `has_kept`、`in_buffers`、`spanned`、`has_twin`、`strides_dirty`。
 const NULL_NONE: u8 = 0;
 const NULL_TEX2D_SRV: u8 = 1;
 const NULL_BUFFER_SRV: u8 = 2;
 const NULL_BUFFER_UAV: u8 = 3;
 const NULL_CBV: u8 = 4;
+const SLOT_NULL_MASK: u8 = 0x07;
+const SLOT_HAS_KEPT: u8 = 1 << 3;
+const SLOT_IN_BUFFERS: u8 = 1 << 4;
+const SLOT_SPANNED: u8 = 1 << 5;
+const SLOT_HAS_TWIN: u8 = 1 << 6;
+const SLOT_STRIDES_DIRTY: u8 = 1 << 7;
+const SLOT_DIRTY_MASK: u8 =
+    SLOT_HAS_KEPT | SLOT_IN_BUFFERS | SLOT_SPANNED | SLOT_HAS_TWIN | SLOT_STRIDES_DIRTY;
 
 /// 判定 `view` 的回退空描述符是否与 `StaticNulls` 中 3 种预烘焙空视图之一逐位等价：
 /// 仅当 `neutral_for` / `null_for` 必然产出该静态空视图（绝不命中 `neutral_at` 灰图或特化维度空视图）时返回 `Some(kind)`。
@@ -10842,6 +11846,9 @@ fn classify_static_null(view: &View) -> Option<u8> {
     }
 }
 
+/// `StaticNulls` 每种预烘焙空描述符连续复制份数，供 `CopyBatch` 合并连续重复空描述符源区间。
+const STATIC_NULL_RUN: u32 = 16;
+
 /// 全局预烘焙只读非着色器可见空描述符堆（消除 `make_null`/`clear_twin`/`mirror_chunk`/`make_listed_slot` 热路径重复 `Create*View`）。
 struct StaticNulls {
     _heap: ID3D12DescriptorHeap,
@@ -10862,12 +11869,12 @@ fn static_nulls() -> Option<&'static StaticNulls> {
         return Some(n);
     }
     let host = host()?;
-    // SAFETY: 静态非着色器可见 CPU 描述符堆。
+    // SAFETY: 静态非着色器可见 CPU 描述符堆（4 类 × `STATIC_NULL_RUN` 连续副本）。
     let heap: ID3D12DescriptorHeap = unsafe {
         host.device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 4,
+                NumDescriptors: STATIC_NULL_RUN * 4,
                 ..Default::default()
             })
             .ok()?
@@ -10877,18 +11884,100 @@ fn static_nulls() -> Option<&'static StaticNulls> {
             .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
     } as usize;
     let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
+    let run_bytes = STATIC_NULL_RUN as usize * step;
     let tex2d_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start };
-    let raw_buf_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step };
-    let buf_uav = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step * 2 };
-    let null_cbv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step * 3 };
+    let raw_buf_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + run_bytes };
+    let buf_uav = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + run_bytes * 2 };
+    let null_cbv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + run_bytes * 3 };
     null_view(tex2d_srv);
     null_buffer_view(raw_buf_srv);
     null_buffer_uav(buf_uav);
     let empty_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
-    // SAFETY: `null_cbv` 位于刚创建的 4 槽只读 CPU 堆。
-    unsafe { host.device.CreateConstantBufferView(Some(&empty_cbv), null_cbv) };
+    // SAFETY: 刚创建的只读 CPU 堆内有效连续槽位。
+    unsafe {
+        host.device.CreateConstantBufferView(Some(&empty_cbv), null_cbv);
+        for base in [tex2d_srv, raw_buf_srv, buf_uav, null_cbv] {
+            for k in 1..STATIC_NULL_RUN {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base.ptr + k as usize * step },
+                    base,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+    }
     let _ = STATIC_NULLS.set(StaticNulls { _heap: heap, tex2d_srv, raw_buf_srv, buf_uav, null_cbv });
     STATIC_NULLS.get()
+}
+
+#[inline]
+fn static_null_run_bases() -> [usize; 4] {
+    match STATIC_NULLS.get() {
+        Some(n) => [n.tex2d_srv.ptr, n.raw_buf_srv.ptr, n.buf_uav.ptr, n.null_cbv.ptr],
+        None => [0; 4],
+    }
+}
+
+/// 将 `CopyBatch` 的 `(dst_slot, src_handle)` 序列同时合并为连续目标区间与连续源区间：
+/// - 相邻目标槽（`dst == prev_dst + 1`）合并为单段目标范围；
+/// - 相邻源句柄（`src == prev_start + prev_len * step`）或同种 `StaticNulls` 基址（最多 `STATIC_NULL_RUN` 连续份）合并为单段源范围。
+#[allow(clippy::too_many_arguments)]
+fn coalesce_copy_ranges(
+    dst_base: usize,
+    step: usize,
+    static_bases: [usize; 4],
+    a: &[(u32, D3D12_CPU_DESCRIPTOR_HANDLE)],
+    b: &[(u32, D3D12_CPU_DESCRIPTOR_HANDLE)],
+    dst_starts: &mut [std::mem::MaybeUninit<D3D12_CPU_DESCRIPTOR_HANDLE>],
+    dst_sizes: &mut [std::mem::MaybeUninit<u32>],
+    src_starts: &mut [std::mem::MaybeUninit<D3D12_CPU_DESCRIPTOR_HANDLE>],
+    src_sizes: &mut [std::mem::MaybeUninit<u32>],
+) -> (usize, usize) {
+    let mut num_dst = 0usize;
+    let mut num_src = 0usize;
+    let mut prev_dst: u32 = 0;
+    let mut cur_dst_len: u32 = 0;
+    let mut cur_src_start: usize = 0;
+    let mut cur_src_len: u32 = 0;
+    let mut cur_src_is_null = false;
+
+    for slice in [a, b] {
+        for &(dst, src) in slice {
+            if num_dst > 0 && dst == prev_dst.wrapping_add(1) {
+                cur_dst_len += 1;
+                dst_sizes[num_dst - 1].write(cur_dst_len);
+            } else {
+                dst_starts[num_dst].write(D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: dst_base + dst as usize * step,
+                });
+                cur_dst_len = 1;
+                dst_sizes[num_dst].write(1);
+                num_dst += 1;
+            }
+            prev_dst = dst;
+
+            let is_null_base = src.ptr != 0 && static_bases.contains(&src.ptr);
+            let merge_null =
+                num_src > 0 && is_null_base && cur_src_is_null && src.ptr == cur_src_start && cur_src_len < STATIC_NULL_RUN;
+            let merge_contig = num_src > 0
+                && !is_null_base
+                && !cur_src_is_null
+                && src.ptr == cur_src_start + cur_src_len as usize * step;
+            if merge_null || merge_contig {
+                cur_src_len += 1;
+                src_sizes[num_src - 1].write(cur_src_len);
+            } else {
+                src_starts[num_src].write(src);
+                cur_src_start = src.ptr;
+                cur_src_len = 1;
+                cur_src_is_null = is_null_base;
+                src_sizes[num_src].write(1);
+                num_src += 1;
+            }
+        }
+    }
+    (num_dst, num_src)
 }
 
 #[inline]
@@ -11450,7 +12539,7 @@ impl ListViewStore {
     }
 }
 
-const CBV_RING_SETS: usize = 1024;
+const CBV_RING_SETS: usize = 4096;
 const CBV_RING_WAYS: usize = 2;
 const CBV_RING_ENTRIES: usize = CBV_RING_SETS * CBV_RING_WAYS;
 const CBV_RING_TAG: u32 = 1 << 31;
@@ -11501,7 +12590,7 @@ impl CbvRingEntry {
     }
 }
 
-/// 线程局部 2,048 槽（1,024 组 × 2 路）瞬态内联 CBV 环：
+/// 线程局部 8,192 槽（4,096 组 × 2 路）瞬态内联 CBV 环：
 /// 将每帧滚动的动态 CBV 与稳态 `ListViewStore` 隔离，避免 `store` 膨胀越过软上限。
 struct CbvRing {
     entries: Box<[CbvRingEntry]>,
@@ -12015,23 +13104,44 @@ pub(crate) fn peek_list_view_resolved(words: [u32; 3]) -> Option<(ResolvedTarget
 /// `Made` 分片锁碰撞概率由 64 槽大锁批的 ~25% 压至 <1%，同时保持单批 `CopyDescriptors` 摊薄收益。
 const HBP_LOCK_BATCH: usize = 8;
 
+/// `mirror_buffer_batch` 死槽批清理微批上限（16 槽/批，配合 `StaticNulls` 连续段合并单次刷批）。
+const HBP_DEAD_BATCH: usize = 16;
+
 #[inline]
 fn hbp_chunk_len(remaining: usize) -> usize {
     remaining.min(HBP_LOCK_BATCH)
 }
 
 #[inline]
-fn hbp_cache_index(words: [u32; 3]) -> usize {
+fn hbp_words_set(words: [u32; 3]) -> usize {
     let h = (u64::from(words[1]) | (u64::from(words[2]) << 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    ((h >> 55) as usize) & (HbpBufCache::CAP - 1)
+    ((h >> 55) as usize) & (HbpBufCache::SETS - 1)
 }
 
-/// `HbpStage` 线程局部有界直映缓冲视图缓存条目：
+#[inline]
+fn hbp_semantic_set(k: HbpSemanticKey) -> usize {
+    let mut h = (k.shadow_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= k.offset_bytes.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= k.byte_len.wrapping_mul(0x94D0_49BB_1331_11EB);
+    let meta = (u64::from(k.fmt) << 32)
+        | (u64::from(k.stride) << 2)
+        | (u64::from(k.raw) << 1)
+        | u64::from(k.is_uav);
+    h ^= meta.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h ^ (h >> 27)) as usize) & (HbpBufCache::SETS - 1)
+}
+
+/// `HbpStage` 线程局部 2048 槽（512 sets × 4 ways）缓冲视图缓存条目：
 /// 仅持有 `Weak<Shadow>`（零强 COM 引用，绝不钉死已淘汰/空闲 D3D12 缓冲），
+/// 同时支持精确 `words[12]` 一级命中与解析后 `HbpSemanticKey` 二级语义复用，
 /// 命中时严格校验 `is_view_live` + 分片 `buffer_epochs` + `Weak::upgrade()` + `!is_invalidated()`。
 #[derive(Default)]
 struct HbpBufCacheEntry {
     words: [u32; 3],
+    sem_key: HbpSemanticKey,
+    sem_valid: bool,
     has_twin: bool,
     twins_built: bool,
     is_uav: bool,
@@ -12045,15 +13155,23 @@ struct HbpBufCacheEntry {
 struct HbpBufCache {
     reclaim_gen: u64,
     entries: Box<[HbpBufCacheEntry]>,
+    rr: Box<[u8]>,
+    sem_index: Box<[u16]>,
+    sem_rr: Box<[u8]>,
 }
 
 impl HbpBufCache {
-    const CAP: usize = 512;
+    const SETS: usize = 512;
+    const WAYS: usize = 4;
+    const CAP: usize = Self::SETS * Self::WAYS;
 
     fn new() -> Self {
         Self {
             reclaim_gen: LIST_VIEWS_RECLAIM_GEN.load(std::sync::atomic::Ordering::Acquire),
             entries: (0..Self::CAP).map(|_| HbpBufCacheEntry::default()).collect(),
+            rr: vec![0u8; Self::SETS].into_boxed_slice(),
+            sem_index: vec![u16::MAX; Self::CAP].into_boxed_slice(),
+            sem_rr: vec![0u8; Self::SETS].into_boxed_slice(),
         }
     }
 
@@ -12065,6 +13183,9 @@ impl HbpBufCache {
             for e in self.entries.iter_mut() {
                 *e = HbpBufCacheEntry::default();
             }
+            self.sem_index.fill(u16::MAX);
+            self.rr.fill(0);
+            self.sem_rr.fill(0);
         }
     }
 
@@ -12075,24 +13196,133 @@ impl HbpBufCache {
         need_twins: bool,
         is_live: impl Fn([u32; 3]) -> bool,
     ) -> Option<(usize, bool, BufferResolved, bool)> {
-        let idx = hbp_cache_index(words);
-        let e = &self.entries[idx];
-        if e.words != words || (need_twins && !e.twins_built) {
+        let base = hbp_words_set(words) * Self::WAYS;
+        for way in 0..Self::WAYS {
+            let idx = base + way;
+            let e = &self.entries[idx];
+            if e.words != words || (need_twins && !e.twins_built) {
+                continue;
+            }
+            if !is_live(words) || crate::shadow::buffer_epochs(e.lookup_addr) != e.buf_epochs {
+                continue;
+            }
+            let Some(sh) = e.shadow.upgrade() else {
+                continue;
+            };
+            if sh.is_invalidated() {
+                continue;
+            }
+            return Some((idx, e.has_twin, (sh, e.address, e.len), e.is_uav));
+        }
+        None
+    }
+
+    /// 二级语义键复用查找：严格校验当前视图存活、`lookup_addr` 与缓存项 `buffer_epochs` 均未变化、
+    /// 以及 `Weak::upgrade()` 指向完全相同的存活 `Arc<Shadow>`，杜绝重映射 ABA 后直接复用 `HbpStage` 描述符。
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn lookup_semantic(
+        &self,
+        sem_key: HbpSemanticKey,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        words: [u32; 3],
+        lookup_addr: u64,
+        buf_epochs: (u64, u64, u64),
+        need_twins: bool,
+        is_live: impl Fn([u32; 3]) -> bool,
+    ) -> Option<(usize, bool)> {
+        if !is_live(words) || crate::shadow::buffer_epochs(lookup_addr) != buf_epochs {
             return None;
         }
-        if !is_live(words) || crate::shadow::buffer_epochs(e.lookup_addr) != e.buf_epochs {
-            return None;
+        let base = hbp_semantic_set(sem_key) * Self::WAYS;
+        for way in 0..Self::WAYS {
+            let raw_slot = self.sem_index[base + way];
+            if raw_slot == u16::MAX {
+                continue;
+            }
+            let idx = raw_slot as usize;
+            let e = &self.entries[idx];
+            if !e.sem_valid || e.sem_key != sem_key || (need_twins && !e.twins_built) {
+                continue;
+            }
+            if crate::shadow::buffer_epochs(e.lookup_addr) != e.buf_epochs {
+                continue;
+            }
+            let Some(cached_sh) = e.shadow.upgrade() else {
+                continue;
+            };
+            if !std::sync::Arc::ptr_eq(&cached_sh, shadow) || cached_sh.is_invalidated() {
+                continue;
+            }
+            return Some((idx, e.has_twin));
         }
-        let sh = e.shadow.upgrade()?;
-        if sh.is_invalidated() {
-            return None;
+        None
+    }
+
+    /// 在 4-way 组内挑选未被本批钉住（`pinned`）的写入槽位：优先同 `words` 覆盖，其次空槽或已死亡 `Weak` 槽，再轮转淘汰。
+    #[inline]
+    fn pick_victim(&mut self, words: [u32; 3], pinned: &[u64; Self::CAP / 64]) -> Option<usize> {
+        let set = hbp_words_set(words);
+        let base = set * Self::WAYS;
+        let is_pinned = |idx: usize| (pinned[idx >> 6] & (1u64 << (idx & 63))) != 0;
+        for way in 0..Self::WAYS {
+            let idx = base + way;
+            if !is_pinned(idx) && self.entries[idx].words == words {
+                return Some(idx);
+            }
         }
-        Some((idx, e.has_twin, (sh, e.address, e.len), e.is_uav))
+        for way in 0..Self::WAYS {
+            let idx = base + way;
+            if !is_pinned(idx)
+                && (self.entries[idx].words[0] == 0 || self.entries[idx].shadow.strong_count() == 0)
+            {
+                return Some(idx);
+            }
+        }
+        let start = (self.rr[set] as usize) & (Self::WAYS - 1);
+        for step in 0..Self::WAYS {
+            let way = (start + step) & (Self::WAYS - 1);
+            let idx = base + way;
+            if !is_pinned(idx) {
+                self.rr[set] = ((way + 1) & (Self::WAYS - 1)) as u8;
+                return Some(idx);
+            }
+        }
+        None
     }
 
     #[inline]
     fn store(&mut self, idx: usize, entry: HbpBufCacheEntry) {
+        let sem_opt = entry.sem_valid.then_some(entry.sem_key);
         self.entries[idx] = entry;
+        if let Some(sem_key) = sem_opt {
+            let sem_set = hbp_semantic_set(sem_key);
+            let sem_base = sem_set * Self::WAYS;
+            let target = idx as u16;
+            for way in 0..Self::WAYS {
+                if self.sem_index[sem_base + way] == target {
+                    return;
+                }
+            }
+            for way in 0..Self::WAYS {
+                let cur = self.sem_index[sem_base + way];
+                if cur == u16::MAX {
+                    self.sem_index[sem_base + way] = target;
+                    return;
+                }
+                let ce = &self.entries[cur as usize];
+                if !ce.sem_valid
+                    || hbp_semantic_set(ce.sem_key) != sem_set
+                    || ce.shadow.strong_count() == 0
+                {
+                    self.sem_index[sem_base + way] = target;
+                    return;
+                }
+            }
+            let way = (self.sem_rr[sem_set] as usize) & (Self::WAYS - 1);
+            self.sem_rr[sem_set] = ((way + 1) & (Self::WAYS - 1)) as u8;
+            self.sem_index[sem_base + way] = target;
+        }
     }
 
     #[inline]
@@ -12101,8 +13331,8 @@ impl HbpBufCache {
     }
 }
 
-/// `heap_buffer_pass` 专用线程局部 CPU 非着色器可见暂存 + 有界复用堆：
-/// 前 128 槽供同批哈希碰撞项暂存，后 1024 槽支撑 512 项有界直映 `HbpBufCache`（每项主槽 + raw twin）。
+/// `heap_buffer_pass` 专用线程局部 CPU 非着色器可见暂存 + 2048 槽 4-way 复用堆：
+/// 前 128 槽供同批碰撞/不可缓存项暂存，后 4096 槽支撑 2048 项 `HbpBufCache`（每项主槽 + raw twin）。
 struct HbpStage {
     heap: ID3D12DescriptorHeap,
     start: usize,

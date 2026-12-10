@@ -394,8 +394,29 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self) {
+        /// 退出 `Recording::run` 时一次性合并刷出 `STATS[0..3]`，减少多轮块循环的跨核原子写争用（`#511`）。
+        struct StatsFlush {
+            calls: u64,
+            micros: u64,
+            closed: u64,
+        }
+        impl Drop for StatsFlush {
+            fn drop(&mut self) {
+                if self.calls != 0 {
+                    STATS[0].fetch_add(self.calls, Relaxed);
+                }
+                if self.micros != 0 {
+                    STATS[1].fetch_add(self.micros, Relaxed);
+                }
+                if self.closed != 0 {
+                    STATS[2].fetch_add(self.closed, Relaxed);
+                }
+            }
+        }
+
         let mut back: This = std::ptr::null();
         let mut batch = WORKER_BATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        let mut stats = StatsFlush { calls: 0, micros: 0, closed: 0 };
         loop {
             batch.clear();
             let need_back = {
@@ -427,15 +448,18 @@ impl Recording {
             }
             let began = std::time::Instant::now();
             let (mut total_calls, mut closed) = (0u64, false);
-            for chunk in &batch {
-                let (calls, done) = translate(back, chunk, || self.abandoned.load(Acquire));
-                total_calls += calls;
-                if done {
-                    closed = true;
+            {
+                let _count_batch = super::begin_count_batch();
+                for chunk in &batch {
+                    let (calls, done) = translate(back, chunk, || self.abandoned.load(Acquire));
+                    total_calls += calls;
+                    if done {
+                        closed = true;
+                    }
                 }
             }
-            STATS[0].fetch_add(total_calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            stats.calls += total_calls;
+            stats.micros += began.elapsed().as_micros() as u64;
             if closed {
                 let (kept, done_now) = {
                     let mut inner = held(&self.inner);
@@ -450,7 +474,7 @@ impl Recording {
                     (kept, done_now)
                 };
                 give_back(kept.into_iter().chain(batch.drain(..)));
-                STATS[2].fetch_add(1, Relaxed);
+                stats.closed += 1;
                 crate::queue::line_moved();
                 if done_now {
                     WORKER_BATCH.with(|cell| *cell.borrow_mut() = batch);
@@ -649,20 +673,9 @@ fn arg(w: &[u64], idx: usize) -> u64 {
     w.get(idx).copied().unwrap_or(0)
 }
 
-/// 编译期展开定长参数下标读取，避免热路径 `slice::iter()` 与动态分支开销。
-macro_rules! decode_plain {
-    ($w:ident, $idx:expr, $was:path, $list:ident, ($($done:ident),*) ;) => {
-        $was($list $(, $done)*);
-    };
-    ($w:ident, $idx:expr, $was:path, $list:ident, ($($done:ident),*) ; $a:ident: $t:ty $(, $rest_a:ident: $rest_t:ty)*) => {
-        let $a: $t = Word::unword(arg($w, $idx));
-        decode_plain!($w, $idx + 1, $was, $list, ($($done,)* $a) ; $($rest_a: $rest_t),*);
-    };
-}
-
 /// The methods whose arguments are all plain values: the one the title calls,
 /// and the call made of it later. Generates contiguous `const` opcodes so
-/// [`run_plain`] inlines into [`translate`] as a dense jump table.
+/// [`translate`] inlines them as a dense jump table.
 macro_rules! plain {
     ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
@@ -676,16 +689,6 @@ macro_rules! plain {
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             front(this).put(plain_op::$op, &[$(Word::word($a)),*]);
         })*
-        /// 以连续常量分支表执行所有纯值命令（无 guard 与 `slice::iter()` 开销）。
-        #[inline(always)]
-        fn run_plain(op: u64, list: This, w: &[u64]) {
-            match op {
-                $(plain_op::$op => {
-                    decode_plain!(w, 0, $was, list, () ; $($a: $t),*);
-                })*
-                _ => {}
-            }
-        }
     };
 }
 
@@ -934,11 +937,95 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+/// 从命令流字切片构造连续元素只读切片（空时返回空切片）。
+#[inline]
+fn items_at<T>(w: &[u64], from: usize, count: usize) -> &[T] {
+    let ptr = at::<T>(w, from, count);
+    if ptr.is_null() || count == 0 {
+        return &[];
+    }
+    // SAFETY: 写入流时已按 `count * size_of::<T>()` 拷贝有效字节。
+    unsafe { std::slice::from_raw_parts(ptr, count) }
+}
+
+/// 合并连续相邻的 `Plain::RESOLVE_QUERIES`（`kind == 0 || 1` 遮挡查询）命令，
+/// 严格止步于 `calls & 63 == 63`（不跨越 `left()` 抢占检查边界）且仅在目标缓冲范围内合并（`#809`）。
+#[inline]
+fn coalesce_resolve_queries(
+    stream: &[u64],
+    i: &mut usize,
+    calls: &mut u64,
+    kind: u32,
+    buffer: This,
+    (offset, mut count, size): (u64, u32, u64),
+) -> u32 {
+    if kind > 1 || count == 0 {
+        return count;
+    }
+    while (*calls & 63) != 63 && *i < stream.len() {
+        let header = stream[*i];
+        let (next_op, next_len) = (header & 0xffff, (header >> 16) as usize);
+        if next_op != plain_op::RESOLVE_QUERIES || next_len < 6 || *i + 1 + next_len > stream.len() {
+            break;
+        }
+        let nw = &stream[*i + 1..*i + 1 + next_len];
+        let next_kind = u32::unword(arg(nw, 1));
+        let next_count = u32::unword(arg(nw, 3));
+        let next_buffer = This::unword(arg(nw, 4));
+        let next_offset = u64::unword(arg(nw, 5));
+        let Some(expected_offset) = u64::from(count).checked_mul(8).and_then(|b| offset.checked_add(b)) else {
+            break;
+        };
+        if next_kind != kind || next_buffer != buffer || next_offset != expected_offset {
+            break;
+        }
+        let Some(merged_count) = count.checked_add(next_count) else {
+            break;
+        };
+        let Some(merged_end) = u64::from(merged_count)
+            .checked_mul(8)
+            .and_then(|b| offset.checked_add(b))
+        else {
+            break;
+        };
+        if merged_end > size {
+            break;
+        }
+        count = merged_count;
+        *i += 1 + next_len;
+        *calls += 1;
+    }
+    count
+}
+
+/// 释放块级 `List::state` 守卫（自动刷出待合并刷新，必要时使目标缓存失效），防重入死锁。
+#[inline]
+fn release_locked(locked: &mut Option<super::LockedState<'_>>, invalidate_targets: bool) {
+    if let Some(mut guard) = locked.take()
+        && invalidate_targets
+    {
+        guard.invalidate_targets();
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0u64, false);
     let mut skip = left();
+    // 块级持有 `List::state` 互斥锁：连续状态/绘制指令零重复加解锁，切入外部/同步/拷贝/屏障/重置/关闭前释放。
+    let mut locked: Option<super::LockedState<'_>> = None;
+    macro_rules! with_locked {
+        (|$host:ident, $state:ident| $body:block) => {{
+            if locked.is_none() {
+                locked = super::LockedState::acquire(list);
+            }
+            if let Some(guard) = locked.as_mut() {
+                let ($host, $state) = guard.parts();
+                $body
+            }
+        }};
+    }
     while i < stream.len() {
         let header = stream[i];
         let (op, len) = (header & 0xffff, (header >> 16) as usize);
@@ -947,17 +1034,244 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         calls += 1;
         if calls & 63 == 0 {
             skip = left();
+            if skip {
+                release_locked(&mut locked, false);
+            }
         }
         if skip && op != UPLOAD && op != CLOSE && op != RESET {
             continue;
         }
         if op < Plain::END as u64 {
-            run_plain(op, list, w);
+            match op {
+                plain_op::TOPOLOGY => {
+                    let v = u32::unword(arg(w, 0));
+                    with_locked!(|h, s| { s.set_topology(h, v); });
+                }
+                plain_op::STENCIL_REF => {
+                    let v = u32::unword(arg(w, 0));
+                    with_locked!(|h, s| { s.set_stencil_ref(h, v); });
+                }
+                plain_op::DEPTH_BOUNDS => {
+                    let (min, max) = (f32::unword(arg(w, 0)), f32::unword(arg(w, 1)));
+                    with_locked!(|h, s| { s.set_depth_bounds(h, min, max); });
+                }
+                plain_op::COMPUTE_TABLE => {
+                    let (slot, handle) = (u32::unword(arg(w, 0)), u64::unword(arg(w, 1)));
+                    with_locked!(|_h, s| { s.set_table(true, slot, handle); });
+                }
+                plain_op::GRAPHICS_TABLE => {
+                    let (slot, handle) = (u32::unword(arg(w, 0)), u64::unword(arg(w, 1)));
+                    with_locked!(|_h, s| { s.set_table(false, slot, handle); });
+                }
+                plain_op::COMPUTE_CONSTANT => {
+                    let (slot, value, offset) = (u32::unword(arg(w, 0)), u32::unword(arg(w, 1)), u32::unword(arg(w, 2)));
+                    with_locked!(|_h, s| { s.set_constants(true, slot, &[value], offset); });
+                }
+                plain_op::GRAPHICS_CONSTANT => {
+                    let (slot, value, offset) = (u32::unword(arg(w, 0)), u32::unword(arg(w, 1)), u32::unword(arg(w, 2)));
+                    with_locked!(|_h, s| { s.set_constants(false, slot, &[value], offset); });
+                }
+                plain_op::COMPUTE_VIEW => {
+                    let (slot, address) = (u32::unword(arg(w, 0)), u64::unword(arg(w, 1)));
+                    with_locked!(|_h, s| { s.set_view(true, slot, address); });
+                }
+                plain_op::GRAPHICS_VIEW => {
+                    let (slot, address) = (u32::unword(arg(w, 0)), u64::unword(arg(w, 1)));
+                    with_locked!(|_h, s| { s.set_view(false, slot, address); });
+                }
+                plain_op::SET_PIPELINE => {
+                    let pipeline = This::unword(arg(w, 0));
+                    crate::pipeline::bound(pipeline);
+                    with_locked!(|_h, s| { s.set_pipeline(pipeline); });
+                }
+                plain_op::DRAW => {
+                    super::count_draw();
+                    let (vertices, instances, first, first_instance) = (
+                        u32::unword(arg(w, 0)),
+                        u32::unword(arg(w, 1)),
+                        u32::unword(arg(w, 2)),
+                        u32::unword(arg(w, 3)),
+                    );
+                    with_locked!(|h, s| { s.draw(h, vertices, instances, first, first_instance); });
+                }
+                plain_op::DRAW_INDEXED => {
+                    super::count_draw();
+                    let (indices, instances, first, base, first_instance) = (
+                        u32::unword(arg(w, 0)),
+                        u32::unword(arg(w, 1)),
+                        u32::unword(arg(w, 2)),
+                        i32::unword(arg(w, 3)),
+                        u32::unword(arg(w, 4)),
+                    );
+                    with_locked!(|h, s| { s.draw_indexed(h, indices, instances, first, base, first_instance); });
+                }
+                plain_op::DISPATCH => {
+                    super::count_dispatch();
+                    let (x, y, z) = (u32::unword(arg(w, 0)), u32::unword(arg(w, 1)), u32::unword(arg(w, 2)));
+                    with_locked!(|h, s| { s.dispatch(h, x, y, z, 0); });
+                }
+                plain_op::DISPATCH_X => {
+                    super::count_dispatch();
+                    let (x, y, z, flags) = (
+                        u32::unword(arg(w, 0)),
+                        u32::unword(arg(w, 1)),
+                        u32::unword(arg(w, 2)),
+                        u32::unword(arg(w, 3)),
+                    );
+                    with_locked!(|h, s| { s.dispatch(h, x, y, z, flags); });
+                }
+                plain_op::DISPATCH_MESH => {
+                    super::count_draw();
+                    let (x, y, z) = (u32::unword(arg(w, 0)), u32::unword(arg(w, 1)), u32::unword(arg(w, 2)));
+                    if y * z != 1 {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
+                    }
+                    with_locked!(|h, s| { s.dispatch_mesh(h, x); });
+                }
+                plain_op::DISPATCH_MESH_X => {
+                    super::count_draw();
+                    let (x, indirect) = (u32::unword(arg(w, 0)), u64::unword(arg(w, 2)));
+                    if indirect != 0 {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+                    } else {
+                        with_locked!(|h, s| { s.dispatch_mesh(h, x); });
+                    }
+                }
+                plain_op::EXECUTE_INDIRECT => {
+                    if locked.is_none() {
+                        locked = super::LockedState::acquire(list);
+                    }
+                    let parts = locked.as_mut().map(super::LockedState::parts);
+                    super::execute_indirect_locked(
+                        parts,
+                        This::unword(arg(w, 0)),
+                        u32::unword(arg(w, 1)),
+                        This::unword(arg(w, 2)),
+                        u64::unword(arg(w, 3)),
+                        This::unword(arg(w, 4)),
+                        u64::unword(arg(w, 5)),
+                    );
+                }
+                plain_op::RESOLVE_QUERIES => {
+                    release_locked(&mut locked, false);
+                    let heap = This::unword(arg(w, 0));
+                    let kind = u32::unword(arg(w, 1));
+                    let first = u32::unword(arg(w, 2));
+                    let count = u32::unword(arg(w, 3));
+                    let buffer = This::unword(arg(w, 4));
+                    let offset = u64::unword(arg(w, 5));
+                    if let Some((data, size)) = crate::resource::buffer_bytes(buffer) {
+                        let merged = coalesce_resolve_queries(
+                            stream, &mut i, &mut calls, kind, buffer, (offset, count, size),
+                        );
+                        super::resolve_queries_resolved(list, data, size, kind, merged, offset);
+                    } else {
+                        let _ = (heap, first);
+                    }
+                }
+                plain_op::COPY_BUFFER => {
+                    release_locked(&mut locked, false);
+                    super::copy_buffer_region(
+                        list,
+                        This::unword(arg(w, 0)),
+                        u64::unword(arg(w, 1)),
+                        This::unword(arg(w, 2)),
+                        u64::unword(arg(w, 3)),
+                        u64::unword(arg(w, 4)),
+                    );
+                }
+                plain_op::COPY_RESOURCE => {
+                    release_locked(&mut locked, true);
+                    super::copy_resource(list, This::unword(arg(w, 0)), This::unword(arg(w, 1)));
+                }
+                plain_op::COPY_RESOURCE_X => {
+                    release_locked(&mut locked, true);
+                    super::copy_resource_x(
+                        list,
+                        This::unword(arg(w, 0)),
+                        This::unword(arg(w, 1)),
+                        u32::unword(arg(w, 2)),
+                    );
+                }
+                plain_op::COPY_MEMORY => {
+                    release_locked(&mut locked, false);
+                    super::copy_memory(
+                        list,
+                        u64::unword(arg(w, 0)),
+                        u64::unword(arg(w, 1)),
+                        u64::unword(arg(w, 2)),
+                        u32::unword(arg(w, 3)),
+                    );
+                }
+                plain_op::RESOLVE => {
+                    release_locked(&mut locked, true);
+                    super::resolve(
+                        list,
+                        This::unword(arg(w, 0)),
+                        u32::unword(arg(w, 1)),
+                        This::unword(arg(w, 2)),
+                        u32::unword(arg(w, 3)),
+                        u32::unword(arg(w, 4)),
+                    );
+                }
+                plain_op::WRITE32 => {
+                    release_locked(&mut locked, false);
+                    super::write32(
+                        list,
+                        u64::unword(arg(w, 0)),
+                        u32::unword(arg(w, 1)),
+                        u32::unword(arg(w, 2)),
+                        u32::unword(arg(w, 3)),
+                    );
+                }
+                plain_op::WRITE64 => {
+                    release_locked(&mut locked, false);
+                    super::write64(
+                        list,
+                        u64::unword(arg(w, 0)),
+                        u64::unword(arg(w, 1)),
+                        u32::unword(arg(w, 2)),
+                        u32::unword(arg(w, 3)),
+                    );
+                }
+                plain_op::WAIT_VALUE => {
+                    release_locked(&mut locked, false);
+                    super::wait_value(
+                        list,
+                        u64::unword(arg(w, 0)),
+                        u32::unword(arg(w, 1)),
+                        u64::unword(arg(w, 2)),
+                    );
+                }
+                plain_op::WAIT_VALUE64 => {
+                    release_locked(&mut locked, false);
+                    super::wait_value64(
+                        list,
+                        u64::unword(arg(w, 0)),
+                        u32::unword(arg(w, 1)),
+                        u64::unword(arg(w, 2)),
+                    );
+                }
+                plain_op::SYNC => {
+                    release_locked(&mut locked, true);
+                    super::sync(
+                        list,
+                        u32::unword(arg(w, 0)),
+                        u32::unword(arg(w, 1)),
+                        u64::unword(arg(w, 2)),
+                        u64::unword(arg(w, 3)),
+                    );
+                }
+                _ => {}
+            }
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             UPLOAD => {
+                release_locked(&mut locked, false);
                 // SAFETY: made by `allocate_upload`, named once.
                 let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
                 // SAFETY: a list of ours.
@@ -965,34 +1279,69 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 held(uploads).push(block);
             }
             RESET => {
+                if let Some(mut guard) = locked.take() {
+                    guard.discard_pending();
+                }
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
             }
             CLOSE => {
+                release_locked(&mut locked, false);
                 super::close(list);
                 closed = true;
             }
             BARRIER => {
+                release_locked(&mut locked, true);
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+            BARRIER_GROUPS => {
+                release_locked(&mut locked, true);
+                super::barrier_groups(list, n as u32, std::ptr::null());
+            }
+            VIEWPORTS => {
+                let items = items_at::<D3D12_VIEWPORT>(w, 1, n);
+                with_locked!(|h, s| { s.set_viewports(h, items); });
+            }
+            SCISSORS => {
+                let items = items_at::<RECT>(w, 1, n);
+                with_locked!(|h, s| { s.set_scissors(h, items); });
+            }
+            BLEND_FACTOR => {
+                // SAFETY: `at` 仅在 `n > 0` 时返回指向 `[f32; 4]` 的有效指针。
+                let factor = unsafe { at::<[f32; 4]>(w, 1, n).as_ref() };
+                with_locked!(|h, s| { s.set_blend_factor(h, factor); });
+            }
+            HEAPS => {
+                let items = items_at::<This>(w, 1, n);
+                with_locked!(|_h, s| { s.set_heaps(items); });
+            }
             COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                let (slot, count, offset) = (w[0] as u32, w[1] as usize, (w[0] >> 32) as u32);
+                let values = items_at::<u32>(w, 2, count);
+                with_locked!(|_h, s| { s.set_constants(true, slot, values, offset); });
             }
             GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                let (slot, count, offset) = (w[0] as u32, w[1] as usize, (w[0] >> 32) as u32);
+                let values = items_at::<u32>(w, 2, count);
+                with_locked!(|_h, s| { s.set_constants(false, slot, values, offset); });
             }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+            INDEX_BUFFER => {
+                // SAFETY: `at` 仅在 `n > 0` 时返回指向 `IndexView` 的有效指针。
+                let view = unsafe { at::<IndexView>(w, 1, n).as_ref() };
+                with_locked!(|_h, s| { s.set_index_buffer(view); });
+            }
             VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+                let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
+                if w[1] != 0 {
+                    let views = items_at::<VertexView>(w, 2, count as usize);
+                    with_locked!(|_h, s| { s.set_vertex_buffers(start, views); });
+                } else {
+                    with_locked!(|_h, s| { s.clear_vertex_buffers(start, count); });
+                }
             }
             TARGETS => {
+                let n = n.min(8);
                 let mut handles = [0u64; 8];
                 let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
                 for (k, h) in handles.iter_mut().enumerate().take(n) {
@@ -1001,9 +1350,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     }
                 }
                 let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                with_locked!(|h, s| { s.set_targets(h, &handles[..n], depth); });
             }
             CLEAR_RTV => {
+                release_locked(&mut locked, true);
                 super::clear_rtv(
                     list,
                     w[1..].as_ptr() as u64,
@@ -1013,6 +1363,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             CLEAR_DSV => {
+                release_locked(&mut locked, true);
                 super::clear_dsv(
                     list,
                     w[3..].as_ptr() as u64,
@@ -1024,6 +1375,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             COPY_TEXTURE => {
+                release_locked(&mut locked, true);
                 let step = size_of::<CopyLocation>().div_ceil(8);
                 let boxed = (w[1] >> 32) as usize;
                 super::copy_texture_region(
@@ -1039,6 +1391,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             _ => {}
         }
     }
+    release_locked(&mut locked, false);
     (calls, closed)
 }
 
@@ -1230,5 +1583,32 @@ mod tests {
         assert_eq!(w2[3], 0x11u64);
         assert_eq!(w2[3 + RECORD], 0x22u64);
         assert_eq!(&w2[3 + 2 * RECORD..3 + 3 * RECORD], &[0u64; RECORD]);
+    }
+
+    #[test]
+    fn coalesce_resolve_queries_merges_adjacent_and_respects_64_call_and_bounds() {
+        let buf = 0x1234usize as This;
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        // 3 条连续遮挡查询 (offset 0, 8, 16) + 1 条越界 (offset 24, size=24)
+        for off in [0u64, 8, 16, 24] {
+            f.put(plain_op::RESOLVE_QUERIES, &[0, 0, 0, 1, Word::word(buf), off]);
+        }
+        let s = std::mem::take(&mut f.words);
+        // 跳过第一条记录（header + 6 args = 7 words）
+        let mut idx = 7;
+        let mut calls = 1u64;
+        let merged = coalesce_resolve_queries(&s, &mut idx, &mut calls, 0, buf, (0, 1, 24));
+        assert_eq!(merged, 3, "must merge offsets 0, 8, 16 and stop before out-of-bounds offset 24");
+        assert_eq!(idx, 21);
+        assert_eq!(calls, 3);
+
+        // 逼近 `calls & 63 == 63` 边界：calls = 62 时最多只合并 1 条即停，不跨越 64 检查点。
+        let mut idx2 = 7;
+        let mut calls2 = 62u64;
+        let merged2 = coalesce_resolve_queries(&s, &mut idx2, &mut calls2, 0, buf, (0, 1, 64));
+        assert_eq!(merged2, 2);
+        assert_eq!(calls2, 63);
+        assert_eq!(idx2, 14);
     }
 }

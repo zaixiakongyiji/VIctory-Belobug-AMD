@@ -18,10 +18,39 @@
 //! direct, indexed and indirect draws alike. This expansion is what is
 //! left for a pipeline that could not get that stage.
 
+/// 矩形 CPU 展开所需的顶点元素描述（支持 `(offset, format)` 元组与预排序 `Input` 切片零拷贝复用）。
+pub(crate) trait RectElement: Copy {
+    fn offset(self) -> u32;
+    fn format(self) -> u32;
+}
+
+impl RectElement for (u32, u32) {
+    #[inline]
+    fn offset(self) -> u32 {
+        self.0
+    }
+    #[inline]
+    fn format(self) -> u32 {
+        self.1
+    }
+}
+
+#[cfg(windows)]
+impl RectElement for crate::pipeline::host::Input {
+    #[inline]
+    fn offset(self) -> u32 {
+        self.offset
+    }
+    #[inline]
+    fn format(self) -> u32 {
+        self.format
+    }
+}
+
 /// Expands `rects` rectangles of `stride`-byte vertices from `src` into six
 /// vertices each in `dst`: `(v0, v1, v2)` and `(v0, v2, v3)`, so both
-/// triangles turn the same way. `elements` are (byte offset, format).
-pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: &[(u32, u32)]) {
+/// triangles turn the same way. `elements` are vertex elements giving (byte offset, format).
+pub(crate) fn expand_rects<E: RectElement>(src: &[u8], dst: &mut [u8], stride: usize, elements: &[E]) {
     if stride == 0 {
         return;
     }
@@ -38,7 +67,8 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
         }
         let fourth = &mut out[5 * stride..];
         fourth.copy_from_slice(v(0));
-        for &(offset, format) in elements {
+        for &el in elements {
+            let (offset, format) = (el.offset(), el.format());
             let at = offset as usize;
             let Some((n, kind)) = components(format) else {
                 continue;
@@ -362,5 +392,30 @@ mod tests {
             &dst[11 * 16..12 * 16],
             &v([14.0, 20.0, 1.0], [0.75, 0.5])[..]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expand_rects_accepts_presorted_input_slice() {
+        let vertex = |x: f32, y: f32, r: u8| {
+            let mut v = Vec::new();
+            v.extend(x.to_le_bytes());
+            v.extend(y.to_le_bytes());
+            v.extend([r, 0, 0, 255]);
+            v
+        };
+        let src: Vec<u8> = [
+            vertex(-1.0, 1.0, 0),
+            vertex(-1.0, -1.0, 100),
+            vertex(1.0, -1.0, 150),
+        ]
+        .concat();
+        let inputs = [
+            crate::pipeline::host::Input { slot: 0, offset: 0, format: 16, per_instance: false },
+            crate::pipeline::host::Input { slot: 0, offset: 8, format: 28, per_instance: false },
+        ];
+        let mut dst = vec![0u8; 6 * 12];
+        expand_rects(&src, &mut dst, 12, &inputs);
+        assert_eq!(dst[60..], vertex(1.0, 1.0, 50)[..]);
     }
 }

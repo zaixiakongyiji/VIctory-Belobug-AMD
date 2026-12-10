@@ -160,6 +160,63 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     crate::copystat::recorded(started);
 }
 
+/// 块级共享的 `List::state` 互斥锁会话（供 `thin::translate` 复用同一守卫跨越连续状态/绘制指令）：
+/// 释放或跨入外部命令/屏障/拷贝/重置/关闭前自动刷出 `State` 中待合并的 `Step::Refresh`。
+#[cfg(windows)]
+pub(super) struct LockedState<'a> {
+    host: &'a crate::host::HostList,
+    state: std::sync::MutexGuard<'a, crate::draw::State>,
+    #[cfg(feature = "diagnostics")]
+    started: std::time::Instant,
+}
+
+#[cfg(windows)]
+impl<'a> LockedState<'a> {
+    #[inline]
+    pub(super) fn acquire(this: This) -> Option<Self> {
+        let host = host_list(this)?;
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        // SAFETY: `this` 为本模块有效 `List`，调用方保证同线程不嵌套持锁。
+        let state = unsafe { &(*this.cast::<List>()).state }
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(Self {
+            host,
+            state,
+            #[cfg(feature = "diagnostics")]
+            started,
+        })
+    }
+
+    #[inline]
+    pub(super) fn parts(&mut self) -> (&'a crate::host::HostList, &mut crate::draw::State) {
+        (self.host, &mut self.state)
+    }
+
+    /// 重置前直接丢弃旧录制未刷出的待合并刷新（无需再向即将 `reset` 的宿主列表加锁推送）。
+    #[inline]
+    pub(super) fn discard_pending(&mut self) {
+        self.state.discard_pending_refreshes();
+    }
+
+    /// 标记渲染目标/深度缓存为脏，供紧随其后的清屏/拷贝/解析/屏障命令强制重检资源态。
+    #[inline]
+    pub(super) fn invalidate_targets(&mut self) {
+        self.state.invalidate_targets_clean();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LockedState<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.state.flush_pending_refreshes(self.host);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::recorded(self.started);
+    }
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -514,6 +571,10 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    list.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .flush_pending_refreshes(current);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -826,6 +887,7 @@ extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
+        with_state(this, |h, state| state.flush_pending_refreshes(h));
         host.close();
     }
     S_OK
@@ -1060,6 +1122,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
+    with_state(this, |host, state| state.flush_pending_refreshes(host));
     let placed = list.place_copy(to as usize, from as usize, len);
     // `VICTORY_BVH_SIZE_COPY`: a small copy out of the builder's sizes goes
     // behind the list.
@@ -1217,6 +1280,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        with_state(this, |host, state| state.flush_pending_refreshes(host));
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
@@ -1661,6 +1725,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && dst != 0
         && src != 0
     {
+        with_state(this, |host, state| state.flush_pending_refreshes(host));
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
@@ -1706,6 +1771,61 @@ extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 /// by a query.
 /// shortcut: no query runs on the host GPU; results are plausible values,
 /// not measured ones (time spans come out as the submission's length).
+pub(super) fn resolve_queries_resolved(
+    this: This,
+    data: *mut u8,
+    size: u64,
+    kind: u32,
+    count: u32,
+    offset: u64,
+) {
+    const OCCLUSION: u32 = 0;
+    const BINARY: u32 = 1;
+    const TIMESTAMP: u32 = 2;
+    const PIPELINE_STATISTICS: u32 = 3;
+    let (what, bytes) = match kind {
+        OCCLUSION => (Written::Value(1 << 20), 8),
+        BINARY => (Written::Value(1), 8),
+        TIMESTAMP => (Written::GpuTimestamp, 8),
+        PIPELINE_STATISTICS => (Written::Value(0), 88),
+        _ => (Written::Value(0), 16),
+    };
+    let Some(total) = u64::from(count).checked_mul(bytes) else {
+        return;
+    };
+    let Some(end) = offset.checked_add(total) else {
+        return;
+    };
+    if end > size || count == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(list) = host_list(this) {
+        let pieces = bytes / 8;
+        for i in 0..u64::from(count) {
+            for piece in 0..pieces {
+                // SAFETY: inside the buffer, checked above.
+                let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
+                if !at.is_null() {
+                    let w = if piece == 0 { what } else { Written::Value(0) };
+                    list.defer_write(at, w, 8);
+                }
+            }
+        }
+        return;
+    }
+    let pieces = bytes / 8;
+    for i in 0..u64::from(count) {
+        // Wider results are written as 8-byte pieces.
+        for piece in 0..pieces {
+            // SAFETY: inside the buffer, checked above.
+            let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
+            let w = if piece == 0 { what } else { Written::Value(0) };
+            defer_write(this, at as u64, w, 8);
+        }
+    }
+}
+
 extern "system" fn resolve_queries(
     this: This,
     _heap: This,
@@ -1715,35 +1835,10 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
-    const OCCLUSION: u32 = 0;
-    const BINARY: u32 = 1;
-    const TIMESTAMP: u32 = 2;
-    const PIPELINE_STATISTICS: u32 = 3;
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
-    let (what, bytes) = match kind {
-        OCCLUSION => (Written::Value(1 << 20), 8),
-        BINARY => (Written::Value(1), 8),
-        TIMESTAMP => (Written::GpuTimestamp, 8),
-        PIPELINE_STATISTICS => (Written::Value(0), 88),
-        _ => (Written::Value(0), 16),
-    };
-    let Some(end) = offset.checked_add(u64::from(count) * bytes) else {
-        return;
-    };
-    if end > size {
-        return;
-    }
-    for i in 0..u64::from(count) {
-        // Wider results are written as 8-byte pieces.
-        for piece in 0..bytes / 8 {
-            // SAFETY: inside the buffer, checked above.
-            let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
-            let what = if piece == 0 { what } else { Written::Value(0) };
-            defer_write(this, at as u64, what, 8);
-        }
-    }
+    resolve_queries_resolved(this, data, size, kind, count, offset);
 }
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
@@ -1970,6 +2065,35 @@ mod state {
             }
         });
     }
+    /// 将 `OMSetRenderTargets` 句柄列表解析到栈数组 `[0u64; 8]`（`>8` 时安全回退至堆 `Vec`），
+    /// 消除常规 1–8 RTV 调用中的每次堆分配（`#511`）。
+    pub(super) fn resolve_target_handles<'a>(
+        count: u32,
+        handles: *const u64,
+        one_range: i32,
+        stack: &'a mut [u64; 8],
+        overflow: &'a mut Vec<u64>,
+    ) -> &'a [u64] {
+        if one_range != 0 && !handles.is_null() {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            let n = count as usize;
+            if n <= stack.len() {
+                for (i, slot) in stack[..n].iter_mut().enumerate() {
+                    *slot = first + 128 * i as u64;
+                }
+                &stack[..n]
+            } else {
+                overflow.clear();
+                overflow.reserve(n);
+                overflow.extend((0..u64::from(count)).map(|i| first + 128 * i));
+                overflow.as_slice()
+            }
+        } else {
+            items(handles, count)
+        }
+    }
+
     /// `(count, handles, one range, depth)`: with one range, the handles
     /// follow the first at the render target view size (128 bytes).
     pub(super) extern "system" fn targets(
@@ -1979,16 +2103,12 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
-            // SAFETY: the title passes the first handle.
-            let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
-        } else {
-            items(handles, count).to_vec()
-        };
+        let mut stack = [0u64; 8];
+        let mut overflow = Vec::new();
+        let handles = resolve_target_handles(count, handles, one_range, &mut stack, &mut overflow);
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2077,8 +2197,75 @@ mod state {
     pub(super) use super::ignored_state as viewports;
 }
 
-fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+thread_local! {
+    /// 线程局部命令计数批缓冲 `(active, draws, dispatches)`（`#511`）：
+    /// 在 `thin` 翻译块内累积后块末一次性原子归并，消除每绘制/派发跨核原子争用。
+    static COUNT_BATCH: std::cell::Cell<(bool, u64, u64)> = const { std::cell::Cell::new((false, 0, 0)) };
+}
+
+/// 批计数守卫：离开作用域时一次性将线程局部累积计数原子归并至全局计数器。
+#[cfg(any(windows, test))]
+pub(super) struct CountBatchGuard {
+    nested: bool,
+    #[cfg(windows)]
+    draw_nested: bool,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn begin_count_batch() -> CountBatchGuard {
+    let nested = COUNT_BATCH.with(|c| {
+        let (active, d, p) = c.get();
+        if active {
+            true
+        } else {
+            c.set((true, d, p));
+            false
+        }
+    });
+    #[cfg(windows)]
+    let draw_nested = crate::draw::count_batch_enter();
+    CountBatchGuard {
+        nested,
+        #[cfg(windows)]
+        draw_nested,
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for CountBatchGuard {
+    fn drop(&mut self) {
+        if !self.nested {
+            let (draws, dispatches) = COUNT_BATCH.with(|c| {
+                let (_, d, p) = c.get();
+                c.set((false, 0, 0));
+                (d, p)
+            });
+            if draws != 0 {
+                DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+            }
+            if dispatches != 0 {
+                DISPATCHES.fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        #[cfg(windows)]
+        crate::draw::count_batch_leave(self.draw_nested);
+    }
+}
+
+#[inline]
+pub(super) fn count_draw() {
+    let batched = COUNT_BATCH.with(|c| {
+        let (active, d, p) = c.get();
+        if active {
+            c.set((true, d + 1, p));
+            true
+        } else {
+            false
+        }
+    });
+    if !batched {
+        DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2098,8 +2285,10 @@ extern "system" fn draw(_: This) {
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
-extern "system" fn execute_indirect(
-    this: This,
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_indirect_locked(
+    host: Option<(&crate::host::HostList, &mut crate::draw::State)>,
     signature: This,
     max: u32,
     arguments: This,
@@ -2114,18 +2303,17 @@ extern "system" fn execute_indirect(
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
-    #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
+        if let Some((list, s)) = host {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-        });
+        }
     } else {
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
             address.is_some(),
@@ -2151,13 +2339,65 @@ extern "system" fn execute_indirect(
     }
 }
 
+extern "system" fn execute_indirect(
+    this: This,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    #[cfg(windows)]
+    {
+        let mut locked = LockedState::acquire(this);
+        let parts = locked.as_mut().map(LockedState::parts);
+        execute_indirect_locked(parts, signature, max, arguments, offset, count, count_offset);
+    }
+    #[cfg(not(windows))]
+    {
+        count_draw();
+        let Some((stride, args)) = crate::signature::layout(signature) else {
+            return;
+        };
+        let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+        let _counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+        INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&(signature as usize)) {
+            seen.push(signature as usize);
+            tracing::info!(
+                stride,
+                ?args,
+                max,
+                address = ?address.map(|a| format!("{a:#x}")),
+                counted = !count.is_null(),
+                "indirect execution dropped (first time for this signature)"
+            );
+        }
+    }
+}
+
 /// Indirect executions dropped since the last call.
 pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+#[inline]
+pub(super) fn count_dispatch() {
+    let batched = COUNT_BATCH.with(|c| {
+        let (active, d, p) = c.get();
+        if active {
+            c.set((true, d, p + 1));
+            true
+        } else {
+            false
+        }
+    });
+    if !batched {
+        DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {
@@ -2437,6 +2677,10 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(fresh) = fresh_list() else {
             return;
         };
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_pending_refreshes(current);
         current.close();
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the
@@ -2741,5 +2985,52 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_target_handles_uses_stack_up_to_8_and_falls_back_above_8() {
+        let base = 0x1000u64;
+        let mut stack = [0u64; 8];
+        let mut overflow = Vec::new();
+
+        // 常规 1–8 RTV 走栈缓冲零堆分配。
+        let small = state::resolve_target_handles(4, &base, 1, &mut stack, &mut overflow);
+        assert_eq!(small, &[0x1000, 0x1080, 0x1100, 0x1180]);
+        assert_eq!(overflow.capacity(), 0);
+
+        // 超过 8 个 RTV 时安全回退至堆 `Vec` 不越界。
+        let large = state::resolve_target_handles(10, &base, 1, &mut stack, &mut overflow);
+        assert_eq!(large.len(), 10);
+        assert_eq!(large[0], 0x1000);
+        assert_eq!(large[9], 0x1000 + 9 * 128);
+
+        // 非连续模式直接借用调用方切片，零分配。
+        let arr = [0x2000u64, 0x3000, 0x4000];
+        let mut overflow2 = Vec::new();
+        let direct = state::resolve_target_handles(3, arr.as_ptr(), 0, &mut stack, &mut overflow2);
+        assert_eq!(direct, &arr);
+        assert_eq!(overflow2.capacity(), 0);
+    }
+
+    #[test]
+    fn count_batch_flushes_on_drop_and_supports_nesting() {
+        // 使用增量断言避免受并行单测干扰。
+        let _ = take_counts();
+        {
+            let _outer = begin_count_batch();
+            count_draw();
+            count_draw();
+            count_dispatch();
+            {
+                let _inner = begin_count_batch();
+                count_draw();
+                count_dispatch();
+                count_dispatch();
+            }
+        }
+        let (d, p) = take_counts();
+        assert!(d >= 3, "expected at least 3 batched draws, got {d}");
+        assert!(p >= 3, "expected at least 3 batched dispatches, got {p}");
     }
 }

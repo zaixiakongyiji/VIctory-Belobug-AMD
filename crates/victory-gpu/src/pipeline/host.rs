@@ -371,12 +371,80 @@ impl GraphicsState {
 }
 
 /// One input element: vertex buffer slot, byte offset, format.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Input {
     pub(crate) slot: u32,
     pub(crate) offset: u32,
     pub(crate) format: u32,
     pub(crate) per_instance: bool,
+}
+
+/// 在管线构建期过滤非 per-instance 顶点输入并按 `slot` 稳定排序，输出共享切片与每槽 `(start, end)` 范围，
+/// 供 `State::rectangles` 零堆分配直接切片展开。
+fn build_rect_inputs(elements: Vec<Input>) -> (Arc<[Input]>, [(u8, u8); 32]) {
+    let mut sorted: Vec<Input> = elements.into_iter().filter(|e| !e.per_instance).collect();
+    sorted.sort_by_key(|e| e.slot);
+    let mut ranges = [(0u8, 0u8); 32];
+    let mut i = 0usize;
+    while i < sorted.len() {
+        let slot = sorted[i].slot as usize;
+        let start = i;
+        while i < sorted.len() && sorted[i].slot as usize == slot {
+            i += 1;
+        }
+        if slot < 32 && i <= u8::MAX as usize {
+            ranges[slot] = (start as u8, i as u8);
+        }
+    }
+    (Arc::from(sorted), ranges)
+}
+
+/// 计算根描述符的 D3D12 数据易变性标志（`#5497`）：
+/// 仅对兼容层只读元数据根 SRV `SLOT_STRIDES` 启用 `DATA_STATIC_WHILE_SET_AT_EXECUTE`，
+/// 其余 Title CBV、`SLOT_MEMORY`、Title SRV 与全部 UAV 必须保持 `DATA_VOLATILE`。
+#[inline]
+fn root_descriptor_flags(
+    kind: D3D12_ROOT_PARAMETER_TYPE,
+    slot: u8,
+) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
+    if kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == victory_shader::emit::SLOT_STRIDES {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+    } else {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+    }
+}
+
+/// 预分析着色器阶段 `user_data` 依赖的标题根参数槽位掩码（`slot < 64`）以及是否包含动态项。
+fn analyze_user_data(user_data: &[victory_shader::emit::UserData]) -> (u64, bool) {
+    use victory_shader::emit::{USER_DISPATCH_THREADS_X, USER_ROOT_ADDRESS};
+    use victory_shader::native::RootType;
+    let mut mask = 0u64;
+    let mut dynamic = false;
+    for u in user_data {
+        match u.root {
+            RootType::Table | RootType::Constants => {
+                if u.slot < 64 {
+                    mask |= 1u64 << u.slot;
+                } else {
+                    dynamic = true;
+                }
+            }
+            RootType::Other(kind) if kind == USER_DISPATCH_THREADS_X => {}
+            RootType::Other(kind)
+                if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 =>
+            {
+                if u.slot < 64 {
+                    mask |= 1u64 << u.slot;
+                } else {
+                    dynamic = true;
+                }
+            }
+            _ => {
+                dynamic = true;
+            }
+        }
+    }
+    (mask, dynamic)
 }
 
 /// The console's own primitive topology types.
@@ -407,6 +475,10 @@ pub(crate) struct Stage {
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// 构建期预计算存在 `USER_VIEW_BIAS` 的根 SRV 槽位掩码（`slot < 64`），免除每绘制线性扫描 `user_data`。
     pub(crate) biased_srv_mask: u64,
+    /// `user_data` 依赖的标题根参数槽位掩码（`slot < 64`），供 `State::bind` 脏位跳算。
+    pub(crate) user_data_slot_mask: u64,
+    /// `user_data` 是否含无法仅凭根槽脏位判定的动态或高槽位项（如 `USER_MEMORY_BASE`/`USER_VIEW_BIAS`/`USER_VIEW_ADDRESS`）。
+    pub(crate) user_data_dynamic: bool,
 }
 
 impl Stage {
@@ -446,7 +518,10 @@ pub(crate) struct HostPipeline {
     pub(crate) merged_tables: Option<crate::draw::TablePlan>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
-    pub(crate) inputs: Vec<Input>,
+    /// 预排序且剔除 per-instance 元素的顶点输入共享切片，供矩形展开零分配复用。
+    pub(crate) rect_inputs: Arc<[Input]>,
+    /// 各顶点槽位在 `rect_inputs` 中对应的连续范围 `(start, end)`。
+    pub(crate) rect_input_ranges: [(u8, u8); 32],
     /// Has the geometry stage that completes the console's rectangles
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
@@ -588,6 +663,7 @@ impl HostPipeline {
                     mask
                 }
             });
+            let (user_data_slot_mask, user_data_dynamic) = analyze_user_data(&t.user_data);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -595,6 +671,8 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 biased_srv_mask,
+                user_data_slot_mask,
+                user_data_dynamic,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -678,7 +756,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: root_descriptor_flags(kind, slot),
                             },
                         },
                         ShaderVisibility: visibility,
@@ -770,7 +848,8 @@ impl HostPipeline {
                 merged_tables: None,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                rect_inputs: Arc::from([]),
+                rect_input_ranges: [(0, 0); 32],
                 rects: false,
                 state: String::new(),
             });
@@ -828,7 +907,8 @@ impl HostPipeline {
                 merged_tables,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                rect_inputs: Arc::from([]),
+                rect_input_ranges: [(0, 0); 32],
                 rects: false,
                 state: String::new(),
             });
@@ -949,6 +1029,7 @@ impl HostPipeline {
         );
         let is_bake = bound.iter().any(|s| crate::draw::is_bake_shader(&s.shader.hash));
         let merged_tables = crate::draw::TablePlan::merge_stages(&bound);
+        let (rect_inputs, rect_input_ranges) = build_rect_inputs(g.elements());
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -960,7 +1041,8 @@ impl HostPipeline {
             merged_tables,
             name: format!("{shaders:?}"),
             slots: g.slots(),
-            inputs: g.elements(),
+            rect_inputs,
+            rect_input_ranges,
             rects: rect_gs.is_some(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -1757,5 +1839,132 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    /// 校验 `#5497` 根描述符标志唯一授权边界：仅 `SRV + SLOT_STRIDES` 启用
+    /// `DATA_STATIC_WHILE_SET_AT_EXECUTE`，其余全部保持 `DATA_VOLATILE`，且序列化成功。
+    #[test]
+    fn root_descriptor_flags_marks_only_slot_strides_static_and_serializes() {
+        use victory_shader::emit::{SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES};
+
+        assert_eq!(
+            root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_STRIDES),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        );
+        for (kind, slot) in [
+            (D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
+            (D3D12_ROOT_PARAMETER_TYPE_CBV, SLOT_STRIDES),
+            (D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            (D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_MEMORY),
+            (D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            (D3D12_ROOT_PARAMETER_TYPE_UAV, SLOT_FAULTS),
+            (D3D12_ROOT_PARAMETER_TYPE_UAV, SLOT_STRIDES),
+        ] {
+            assert_eq!(
+                root_descriptor_flags(kind, slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                "kind={kind:?} slot={slot} must stay DATA_VOLATILE"
+            );
+        }
+
+        let make_param = |kind, slot| D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(slot),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: root_descriptor_flags(kind, slot),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let params = [
+            make_param(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
+            make_param(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_STRIDES),
+            make_param(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_MEMORY),
+            make_param(D3D12_ROOT_PARAMETER_TYPE_UAV, SLOT_FAULTS),
+        ];
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                    ..Default::default()
+                },
+            },
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error: Option<ID3DBlob> = None;
+        // SAFETY: 描述与参数数组在调用期间均有效；错误与输出 blob 由本地接管。
+        let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) };
+        assert!(
+            res.is_ok(),
+            "D3D12SerializeVersionedRootSignature failed: {:?} ({})",
+            res,
+            error.as_ref().map_or_else(String::new, blob_text)
+        );
+        let blob = blob.expect("serialized root signature blob");
+        // SAFETY: 刚序列化成功的有效 blob。
+        assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn build_rect_inputs_filters_per_instance_and_groups_by_slot() {
+        let elements = vec![
+            Input { slot: 2, offset: 0, format: 16, per_instance: false },
+            Input { slot: 0, offset: 4, format: 28, per_instance: true },
+            Input { slot: 0, offset: 0, format: 6, per_instance: false },
+            Input { slot: 2, offset: 8, format: 28, per_instance: false },
+            Input { slot: 0, offset: 12, format: 16, per_instance: false },
+        ];
+        let (sorted, ranges) = build_rect_inputs(elements);
+        assert_eq!(sorted.len(), 4);
+        assert_eq!(ranges[0], (0, 2));
+        assert_eq!(ranges[1], (0, 0));
+        assert_eq!(ranges[2], (2, 4));
+        assert_eq!(
+            &sorted[ranges[0].0 as usize..ranges[0].1 as usize],
+            &[
+                Input { slot: 0, offset: 0, format: 6, per_instance: false },
+                Input { slot: 0, offset: 12, format: 16, per_instance: false },
+            ]
+        );
+        assert_eq!(
+            &sorted[ranges[2].0 as usize..ranges[2].1 as usize],
+            &[
+                Input { slot: 2, offset: 0, format: 16, per_instance: false },
+                Input { slot: 2, offset: 8, format: 28, per_instance: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn analyze_user_data_tracks_slot_mask_and_dynamic_entries() {
+        use victory_shader::emit::{
+            USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS, UserData,
+        };
+        use victory_shader::native::RootType;
+
+        let static_only = [
+            UserData { index: 0, slot: 1, root: RootType::Table, dword: 0 },
+            UserData { index: 1, slot: 3, root: RootType::Constants, dword: 2 },
+            UserData { index: 2, slot: 5, root: RootType::Other(USER_ROOT_ADDRESS), dword: 0 },
+            UserData { index: 3, slot: 0, root: RootType::Other(USER_DISPATCH_THREADS_X), dword: 0 },
+        ];
+        assert_eq!(analyze_user_data(&static_only), ((1 << 1) | (1 << 3) | (1 << 5), false));
+
+        for dyn_root in [
+            RootType::Other(USER_MEMORY_BASE),
+            RootType::Other(USER_VIEW_BIAS),
+            RootType::Other(USER_VIEW_ADDRESS),
+        ] {
+            let ud = [UserData { index: 0, slot: 2, root: dyn_root, dword: 0 }];
+            assert!(analyze_user_data(&ud).1);
+        }
+        let high_slot = [UserData { index: 0, slot: 64, root: RootType::Table, dword: 0 }];
+        assert!(analyze_user_data(&high_slot).1);
     }
 }

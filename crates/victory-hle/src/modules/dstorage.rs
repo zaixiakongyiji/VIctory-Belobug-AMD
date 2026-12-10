@@ -543,6 +543,62 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
+/// 单次合并发盘读允许覆盖的最大文件跨度（4 MiB，供 [`Lanes::start_merged`] 使用）。
+const MERGE_MAX: u64 = 4 << 20;
+/// 同一文件相邻读请求允许跨越并合读的最大间隔（64 KiB），避免为小空隙多发一次系统调用。
+const MERGE_GAP: u64 = 64 << 10;
+/// 合并统计日志的最小上报间隔（秒）。
+const MERGE_REPORT_S: u64 = 60;
+
+/// 判定 `next` 是否可续接在 `last` 之后合并发盘读：
+/// 同为合法非空文件句柄请求、指向同一文件对象且 `next.offset` 位于 `[last_end, last_end + MERGE_GAP]`。
+fn continues(last: &Request, next: &Request) -> bool {
+    let from_file = |r: &Request| {
+        r.options & MEMORY_SOURCE == 0
+            && r.options & !(ZLIB | BCPACK | PAGE_DESTINATION) == 0
+            && !r.source.is_null()
+    };
+    let Some(end) = last.offset.checked_add(u64::from(last.source_size)) else {
+        return false;
+    };
+    from_file(last)
+        && from_file(next)
+        && last.source == next.source
+        && (end..=end.saturating_add(MERGE_GAP)).contains(&next.offset)
+}
+
+/// `VICTORY_DSTORAGE_MERGE=0` 关闭相邻文件读合并，默认开启。
+fn merges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_MERGE").is_none_or(|v| v != "0");
+        tracing::info!(
+            on,
+            "dstorage: contiguous reads of a file merged into one disk read (VICTORY_DSTORAGE_MERGE)"
+        );
+        on
+    })
+}
+
+/// 合并发盘读次数与由合并读服务的子请求总数。
+static MERGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// 实际发起的 OS 文件发盘读总次数（含合并读）。
+static FILE_READS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// 当前工作线程正在分发的合并发盘读缓冲：`(文件对象地址, 起始文件偏移, 已读字节)`。
+    static SPAN: std::cell::RefCell<Option<(usize, u64, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 离开作用域时强制清空线程局部 `SPAN`，防止异常提前退出残留大缓冲。
+struct SpanGuard;
+
+impl Drop for SpanGuard {
+    fn drop(&mut self) {
+        SPAN.set(None);
+    }
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -775,33 +831,108 @@ pub(crate) mod stream_log {
     }
 }
 
-/// A worker: runs the next read of the most deserving queue.
+/// A worker: runs the next read (or contiguous same-file run) of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(jobs) = lanes.start_merged() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
+        run_merged(scheduler, &jobs);
+        lanes = scheduler.lock();
+    }
+}
+
+/// 单条子请求执行完毕后立即回写 status、释放 staging 并唤醒等待者，
+/// 防止合并批次内后续请求延迟前序请求的状态可见性而引发并发影子页误读。
+fn finished(
+    scheduler: &'static Scheduler,
+    job: &Job,
+    started: std::time::Instant,
+    result: Result<(), HRESULT>,
+) {
+    let mut lanes = scheduler.lock();
+    lanes.finish(job, result);
+    lanes.count(job, started);
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    drop(lanes);
+    scheduler.finished.notify_all();
+}
+
+/// 执行单条或同文件相邻合并的一组任务（[`Lanes::start_merged`]）：
+/// 若多条请求可合并，先一次性发盘读入线程局部 `SPAN`，再逐条执行分发/解压/写目标内存并立即回写 status 与释放 staging；
+/// 若合并发盘读失败（例如尾部越界 EOF），`SPAN` 保持为空并自动回退到每条独立发盘读，避免误伤前序合法请求。
+fn run_merged(scheduler: &'static Scheduler, jobs: &[Job]) {
+    let _clear_span = SpanGuard;
+    if jobs.len() > 1 {
+        let (first, last) = (&jobs[0].request, &jobs[jobs.len() - 1].request);
+        let start = first.offset;
+        let span_len = last
+            .offset
+            .checked_add(u64::from(last.source_size))
+            .and_then(|end| end.checked_sub(start))
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+        if span_len > 0 && (span_len as u64) <= MERGE_MAX {
+            let mut span = vec![0u8; span_len];
+            let probe = Request {
+                options: 0,
+                offset: start,
+                source_size: span_len as u32,
+                ..*first
+            };
+            if read_into(&probe, &mut span).is_ok() {
+                MERGED[0].fetch_add(1, Ordering::Relaxed);
+                MERGED[1].fetch_add(jobs.len() as u64, Ordering::Relaxed);
+                SPAN.set(Some((first.source as usize, start, span)));
+            }
+        }
+    }
+    for job in jobs {
         let started = std::time::Instant::now();
-        let traced = Traced::start(&job);
+        let traced = Traced::start(job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
         reading.end();
         walls_request(&job.request, &result, started);
-        stream_log::request(&job, started, &result);
+        stream_log::request(job, started, &result);
         if let Some(traced) = traced {
-            traced.end(&job, &result);
+            traced.end(job, &result);
         }
-        lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
-        }
-        scheduler.finished.notify_all();
+        finished(scheduler, job, started, result);
     }
+    drop(_clear_span);
+    say_merges();
+}
+
+/// 定期记录合并发盘读的累计节省统计（至多每 [`MERGE_REPORT_S`] 秒一次）。
+fn say_merges() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if last.is_some_and(|t| now.duration_since(t).as_secs() < MERGE_REPORT_S) {
+        return;
+    }
+    let first = last.is_none();
+    *last = Some(now);
+    if first {
+        return;
+    }
+    let (merged, served, reads) = (
+        MERGED[0].load(Ordering::Relaxed),
+        MERGED[1].load(Ordering::Relaxed),
+        FILE_READS.load(Ordering::Relaxed),
+    );
+    tracing::info!(
+        disk_reads = reads,
+        served_by_merged_reads = served,
+        merged_disk_reads = merged,
+        "dstorage: disk reads since the start, requests served by merged reads, and merged disk reads"
+    );
 }
 
 impl Lanes {
@@ -849,14 +980,58 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let &(_, Read { request, .. }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        self.take_front(id, class)
+    }
+
+    /// 先按权重轮询取出队首任务，再连续吸纳同队列中同文件、间隔 `<= MERGE_GAP`、
+    /// 合并总跨度 `<= MERGE_MAX` 且 staging 预算未超限的相邻文件读，各子请求仍保留独立 `seq` 与 staging。
+    fn start_merged(&mut self) -> Option<Vec<Job>> {
+        let first = self.start()?;
+        let (id, class) = (first.lane, self.lanes.get(&first.lane)?.class);
+        let mut jobs = vec![first];
+        if !merges() {
+            return Some(jobs);
+        }
+        loop {
+            let last = &jobs[jobs.len() - 1].request;
+            let Some(&(_, Read { request: next, .. })) =
+                self.lanes.get(&id).and_then(|l| l.reads.front())
+            else {
+                break;
+            };
+            let Some(next_end) = next.offset.checked_add(u64::from(next.source_size)) else {
+                break;
+            };
+            let Some(span) = next_end.checked_sub(jobs[0].request.offset) else {
+                break;
+            };
+            let next_staging = staging_bytes(&next);
+            if !continues(last, &next)
+                || span > MERGE_MAX
+                || self.staged.saturating_add(next_staging) > self.staging
+            {
+                break;
+            }
+            let Some(job) = self.take_front(id, class) else {
+                break;
+            };
+            jobs.push(job);
+        }
+        Some(jobs)
+    }
+
+    /// 弹出 `id` 队列队首读请求并登记运行态、staging 与公平调度时钟。
+    fn take_front(&mut self, id: u64, class: usize) -> Option<Job> {
+        let lane = self.lanes.get_mut(&id)?;
+        let (seq, Read { request, note }) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -1551,6 +1726,22 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    // 命中本工作线程合并发盘读缓冲 `SPAN` 时直接切片拷贝，省去重复系统调用。
+    let from_span = SPAN.with_borrow(|span| {
+        let (file, start, bytes) = span.as_ref()?;
+        if *file != request.source as usize {
+            return None;
+        }
+        let at = usize::try_from(request.offset.checked_sub(*start)?).ok()?;
+        let end = at.checked_add(out.len())?;
+        let piece = bytes.get(at..end)?;
+        out.copy_from_slice(piece);
+        Some(())
+    });
+    if from_span.is_some() {
+        return Ok(());
+    }
+    FILE_READS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: a file object we created; the title keeps it open.
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
@@ -2556,5 +2747,256 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    fn push_file_read(
+        lanes: &mut Lanes,
+        id: u64,
+        options: u64,
+        file: usize,
+        offset: u64,
+        size: u32,
+    ) {
+        let r = request(
+            options,
+            std::ptr::null_mut(),
+            size as usize,
+            file as *const c_void,
+            offset,
+            size as usize,
+        );
+        lanes
+            .lanes
+            .get_mut(&id)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Read(Read {
+                request: r,
+                note: Note::default(),
+            }));
+    }
+
+    #[test]
+    fn continues_validates_same_file_gap_order_memory_and_null_source() {
+        const FILE_A: usize = 0x1000;
+        const FILE_B: usize = 0x2000;
+        const SZ: usize = 48 << 10;
+        let mk = |opts: u64, file: usize, offset: u64| {
+            request(opts, std::ptr::null_mut(), SZ, file as *const c_void, offset, SZ)
+        };
+
+        let last = mk(ZLIB, FILE_A, 0);
+        let end = SZ as u64;
+        // 紧邻与间隔 <= 64 KiB 均可合并（含物理页目标 `PAGE_DESTINATION`）；超 64 KiB 拒绝合并。
+        assert!(continues(&last, &mk(ZLIB, FILE_A, end)));
+        assert!(continues(&last, &mk(ZLIB | PAGE_DESTINATION, FILE_A, end + MERGE_GAP)));
+        assert!(!continues(&last, &mk(ZLIB, FILE_A, end + MERGE_GAP + 1)));
+
+        // 异文件、倒退/重叠偏移、内存源、空文件指针、不支持选项位均不得合并。
+        let mid = mk(ZLIB, FILE_A, 1 << 20);
+        let mid_end = (1 << 20) + SZ as u64;
+        assert!(!continues(&mid, &mk(ZLIB, FILE_B, mid_end)));
+        assert!(!continues(&mid, &mk(ZLIB, FILE_A, 0)));
+        assert!(!continues(&mid, &mk(ZLIB, FILE_A, mid_end - 1)));
+        assert!(!continues(&mid, &mk(ZLIB | MEMORY_SOURCE, FILE_A, mid_end)));
+        assert!(!continues(&mk(ZLIB, 0, 0), &mk(ZLIB, 0, end)));
+        assert!(!continues(&mid, &mk(1 << 10, FILE_A, mid_end)));
+    }
+
+    #[test]
+    fn start_merged_merges_contiguous_respects_max_span_staging_and_immediate_status() {
+        const FILE_A: usize = 0x1000;
+        const FILE_B: usize = 0x2000;
+
+        // 1. 合并连续与 <= 64 KiB 间隔请求，遇异文件/倒退断开，且穿插 status 随每条子请求完成立即落盘。
+        let mut l = lanes(16 << 20);
+        l.lanes.insert(1, Lane::new(1, 32));
+        let array = status_array(3).cast::<Instance<StatusArray>>();
+        // SAFETY: 本测试创建的状态数组。
+        for entry in unsafe { &(*array).state.entries }.iter() {
+            entry.store(E_PENDING, Ordering::Release);
+        }
+        let push_status = |lanes: &mut Lanes, index: u32| {
+            add_ref_instance(array);
+            lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Status(Status {
+                array,
+                index,
+                enqueued: 0,
+            }));
+        };
+        let k: u32 = 48 << 10;
+        push_file_read(&mut l, 1, ZLIB, FILE_A, 0, k);
+        push_status(&mut l, 0);
+        push_file_read(&mut l, 1, ZLIB, FILE_A, u64::from(k), k);
+        push_status(&mut l, 1);
+        push_file_read(&mut l, 1, ZLIB, FILE_A, u64::from(2 * k) + MERGE_GAP, k);
+        push_status(&mut l, 2);
+        push_file_read(&mut l, 1, ZLIB, FILE_B, u64::from(4 * k), k);
+        push_file_read(&mut l, 1, ZLIB, FILE_A, 0, k);
+        l.submit(1, false);
+
+        let merged = l.start_merged().expect("contiguous run");
+        assert_eq!(
+            merged.iter().map(|j| j.request.offset).collect::<Vec<_>>(),
+            vec![0, u64::from(k), u64::from(2 * k) + MERGE_GAP]
+        );
+        assert_eq!(l.staged, 3 * u64::from(k));
+
+        // 逐条完成：完成第 0 条后，status[0] 必须立即转 S_OK 且 staging 立即释放 k，其余 status 仍 pending。
+        l.finish(&merged[0], Ok(()));
+        assert_eq!(result(array.cast(), 0), S_OK);
+        assert_eq!(result(array.cast(), 1), E_PENDING);
+        assert_eq!(result(array.cast(), 2), E_PENDING);
+        assert_eq!(l.staged, 2 * u64::from(k));
+
+        l.finish(&merged[1], Err(INVALID_DATA));
+        assert_eq!(result(array.cast(), 1), INVALID_DATA);
+        assert_eq!(result(array.cast(), 2), E_PENDING);
+        assert_eq!(l.staged, u64::from(k));
+
+        l.finish(&merged[2], Ok(()));
+        assert_eq!(result(array.cast(), 2), S_OK);
+        assert_eq!(l.staged, 0);
+
+        let other = l.start_merged().expect("other file");
+        assert_eq!(other.len(), 1);
+        let back = l.start_merged().expect("back offset");
+        assert_eq!(back.len(), 1);
+        l.finish(&other[0], Ok(()));
+        l.finish(&back[0], Ok(()));
+        assert_eq!(l.staged, 0);
+        release(array);
+
+        // 2. 合并总跨度严格受限于 `MERGE_MAX`（4 MiB）与 `staging` 上限。
+        let mut l2 = lanes(32 << 20);
+        l2.lanes.insert(0, Lane::new(0, 32));
+        let one_mb: u32 = 1 << 20;
+        for i in 0..5u64 {
+            push_file_read(&mut l2, 0, ZLIB, FILE_A, i * u64::from(one_mb), one_mb);
+        }
+        l2.submit(0, false);
+        let first_batch = l2.start_merged().expect("capped at 4 MiB");
+        assert_eq!(first_batch.len(), 4, "合并总长不得超过 MERGE_MAX (4 MiB)");
+        for job in &first_batch {
+            l2.finish(job, Ok(()));
+        }
+        let rest = l2.start_merged().expect("remaining 1 MiB");
+        assert_eq!(rest.len(), 1);
+        l2.finish(&rest[0], Ok(()));
+
+        // staging 预算不足时在超限处止步。
+        let mut l3 = lanes(2 * u64::from(one_mb) + 1);
+        l3.lanes.insert(0, Lane::new(0, 32));
+        for i in 0..3u64 {
+            push_file_read(&mut l3, 0, ZLIB, FILE_A, i * u64::from(one_mb), one_mb);
+        }
+        l3.submit(0, false);
+        let capped = l3.start_merged().expect("staging capped");
+        assert_eq!(capped.len(), 2);
+        assert_eq!(l3.staged, 2 * u64::from(one_mb));
+        for job in &capped {
+            l3.finish(job, Ok(()));
+        }
+        assert_eq!(l3.staged, 0);
+    }
+
+    #[test]
+    fn span_serves_exact_slices_for_matching_file_only() {
+        const FILE_A: usize = 0x1000;
+        let span_start = 1000u64;
+        let span: Vec<u8> = (0..=255).collect();
+        let _guard = SpanGuard;
+        SPAN.set(Some((FILE_A, span_start, span)));
+
+        let r = request(ZLIB, std::ptr::null_mut(), 8, FILE_A as *const c_void, span_start + 16, 8);
+        let mut out = [0u8; 8];
+        assert_eq!(read_into(&r, &mut out), Ok(()));
+        assert_eq!(out, [16, 17, 18, 19, 20, 21, 22, 23]);
+    }
+
+    #[test]
+    fn merged_file_reads_deliver_exact_data_immediate_statuses_and_eof_fallback() {
+        use crate::modules::xmem;
+
+        // 构造含明文 + 间隔填充 + zlib + 物理页块的真实文件，端到端验证合并读、物理页目标与即时状态回写。
+        let raw_a = pattern(8192);
+        let gap = vec![0xEEu8; 4096]; // 4 KiB <= 64 KiB，合入同一 SPAN
+        let zlib_plain = pattern(32_768);
+        let zlib_packed = compress_zlib(&zlib_plain);
+        let page_plain = pattern(12_000);
+
+        let mut contents = Vec::new();
+        let off_a = contents.len() as u64;
+        contents.extend_from_slice(&raw_a);
+        contents.extend_from_slice(&gap);
+        let off_zlib = contents.len() as u64;
+        contents.extend_from_slice(&zlib_packed);
+        let off_page = contents.len() as u64;
+        contents.extend_from_slice(&page_plain);
+
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(4));
+
+        let mut out_a = vec![0u8; raw_a.len()];
+        let mut out_zlib = vec![0u8; zlib_plain.len()];
+        let mut phys_pages = [0usize; 1];
+        let mut n_pages = 1usize;
+        assert_eq!(
+            xmem::XMemAllocatePhysicalPages(0, &mut n_pages, phys_pages.as_mut_ptr()),
+            1
+        );
+
+        let merged_before = MERGED[0].load(Ordering::Relaxed);
+        let served_before = MERGED[1].load(Ordering::Relaxed);
+
+        enqueue(queue, &request(0, out_a.as_mut_ptr().cast(), out_a.len(), file, off_a, raw_a.len()));
+        enqueue_status(queue, array, 0);
+        enqueue(
+            queue,
+            &request(ZLIB, out_zlib.as_mut_ptr().cast(), out_zlib.len(), file, off_zlib, zlib_packed.len()),
+        );
+        enqueue_status(queue, array, 1);
+        let mut r_page = request(
+            PAGE_DESTINATION,
+            phys_pages.as_mut_ptr().cast(),
+            page_plain.len(),
+            file,
+            off_page,
+            page_plain.len(),
+        );
+        r_page.page_offset = 64;
+        enqueue(queue, &r_page);
+        enqueue_status(queue, array, 2);
+        void(queue, 0x30);
+
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(wait(array, 1), S_OK);
+        assert_eq!(wait(array, 2), S_OK);
+        assert_eq!(out_a, raw_a);
+        assert_eq!(out_zlib, zlib_plain);
+        assert_eq!(
+            xmem::page_window(&phys_pages, 64, page_plain.len()).unwrap().bytes(),
+            page_plain.as_slice()
+        );
+        assert!(MERGED[0].load(Ordering::Relaxed) > merged_before, "应触发至少一次合并发盘读");
+        assert!(MERGED[1].load(Ordering::Relaxed) >= served_before + 3, "3 条相邻文件读应由合并读服务");
+
+        // 尾部越界 EOF 回退测试：同批中第 1 条合法、第 2 条紧邻但越界 EOF，合并探测失败后回退逐条独立读，
+        // 合法请求仍须返回 S_OK 与准确字节，仅越界请求返回 END_OF_FILE。
+        let mut ok_tail = vec![0u8; 64];
+        let mut bad_tail = vec![0u8; 64];
+        let tail_start = (contents.len() - 64) as u64;
+        enqueue(queue, &request(0, ok_tail.as_mut_ptr().cast(), 64, file, tail_start, 64));
+        enqueue_status(queue, array, 0);
+        enqueue(queue, &request(0, bad_tail.as_mut_ptr().cast(), 64, file, contents.len() as u64, 64));
+        enqueue_status(queue, array, 3);
+        void(queue, 0x30);
+
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(wait(array, 3), END_OF_FILE);
+        assert_eq!(ok_tail, contents[tail_start as usize..]);
+
+        void(queue, 0x40);
+        assert_eq!(xmem::XMemFreePhysicalPages(1, phys_pages.as_ptr()), 1);
     }
 }

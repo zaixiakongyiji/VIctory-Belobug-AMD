@@ -25,6 +25,101 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+/// 256 槽紧凑位图（覆盖 `k < 256`，涵盖 `k = 86` 全局大表 0 的静态 SRV/纹理/物化槽位）。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct SlotMask([u64; 4]);
+
+impl SlotMask {
+    const CAP: u32 = 256;
+
+    #[inline]
+    const fn empty() -> Self {
+        Self([0; 4])
+    }
+
+    #[inline]
+    fn from_range(n: u32) -> Self {
+        let mut out = Self::empty();
+        let capped = n.min(Self::CAP);
+        let full_words = (capped >> 6) as usize;
+        for w in &mut out.0[..full_words] {
+            *w = u64::MAX;
+        }
+        let rem = capped & 63;
+        if rem != 0 && full_words < 4 {
+            out.0[full_words] = (1u64 << rem) - 1;
+        }
+        out
+    }
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
+    }
+
+    #[inline]
+    fn set(&mut self, k: u32) {
+        debug_assert!(k < Self::CAP);
+        self.0[(k >> 6) as usize] |= 1u64 << (k & 63);
+    }
+
+    #[inline]
+    fn contains(self, k: u32) -> bool {
+        k < Self::CAP && (self.0[(k >> 6) as usize] & (1u64 << (k & 63))) != 0
+    }
+
+    #[inline]
+    fn or_assign(&mut self, rhs: Self) {
+        self.0[0] |= rhs.0[0];
+        self.0[1] |= rhs.0[1];
+        self.0[2] |= rhs.0[2];
+        self.0[3] |= rhs.0[3];
+    }
+
+    #[inline]
+    fn intersect(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] & rhs.0[0],
+            self.0[1] & rhs.0[1],
+            self.0[2] & rhs.0[2],
+            self.0[3] & rhs.0[3],
+        ])
+    }
+
+    #[inline]
+    fn and_not(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] & !rhs.0[0],
+            self.0[1] & !rhs.0[1],
+            self.0[2] & !rhs.0[2],
+            self.0[3] & !rhs.0[3],
+        ])
+    }
+
+    #[inline]
+    fn is_subset_of(self, superset: Self) -> bool {
+        self.and_not(superset).is_empty()
+    }
+
+    #[inline]
+    fn intersects(self, rhs: Self) -> bool {
+        !self.intersect(rhs).is_empty()
+    }
+
+    #[inline]
+    fn for_each(self, mut f: impl FnMut(u32)) {
+        for (wi, &word) in self.0.iter().enumerate() {
+            let mut m = word;
+            let base = (wi as u32) << 6;
+            while m != 0 {
+                let b = m.trailing_zeros();
+                m &= m - 1;
+                f(base + b);
+            }
+        }
+    }
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -38,7 +133,11 @@ struct TableGroup {
     has_cbv: bool,
     has_uav: bool,
     has_high_srv: bool,
-    srv_mask: u64,
+    srv_mask: SlotMask,
+    /// 本组静态声明（CBV/SRV/UAV）覆盖的 `k < 256` 槽位掩码，供 `FreshTable::populated_mask` 按需物化。
+    used_mask: SlotMask,
+    /// 是否存在 `k >= 256` 或非 8-dword 对齐的静态声明（此时退回 `0..n` 全量物化）。
+    has_high_used: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
@@ -62,7 +161,9 @@ impl TablePlan {
                 has_cbv: false,
                 has_uav: false,
                 has_high_srv: false,
-                srv_mask: 0,
+                srv_mask: SlotMask::empty(),
+                used_mask: SlotMask::empty(),
+                has_high_used: false,
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
@@ -75,13 +176,19 @@ impl TablePlan {
                 .binary_search(&u.slot)
                 .expect("table slot collected from these declarations");
             let group = &mut groups[i];
+            let k = u.table_offset_dwords / 8;
+            let aligned_in_mask = k < SlotMask::CAP && u.table_offset_dwords.is_multiple_of(8);
+            if aligned_in_mask {
+                group.used_mask.set(k);
+            } else {
+                group.has_high_used = true;
+            }
             match u.kind {
                 ResourceType::Cbv => group.has_cbv = true,
                 ResourceType::Uav => group.has_uav = true,
                 ResourceType::Srv => {
-                    let k = u.table_offset_dwords / 8;
-                    if k < 64 && u.table_offset_dwords.is_multiple_of(8) {
-                        group.srv_mask |= 1u64 << k;
+                    if aligned_in_mask {
+                        group.srv_mask.set(k);
                     } else {
                         group.has_high_srv = true;
                     }
@@ -102,6 +209,77 @@ impl TablePlan {
             group.by_descriptor.dedup_by_key(|item| item.0);
         }
         Self { groups, direct }
+    }
+
+    /// 合并同一管线多阶段（如 VS + PS）的 `TablePlan`，消除共享根表重复哈希/查表与 `n_vs < n_ps` 伪未命中；
+    /// 若各阶段 `stores` 不一致、直读表可能膨胀 CBV 动态表长度、或同偏移资源类型冲突，则返回 `None` 退回逐阶段绑定。
+    pub(crate) fn merge_stages(stages: &[crate::pipeline::host::Stage]) -> Option<Self> {
+        if stages.len() < 2 {
+            return None;
+        }
+        let first_stores = stages[0].translated().stores;
+        if stages.iter().any(|s| s.translated().stores != first_stores) {
+            return None;
+        }
+        let plans: Vec<&TablePlan> = stages.iter().map(|s| &s.translated().tables).collect();
+        Self::merge_plans(&plans)
+    }
+
+    fn merge_plans(plans: &[&TablePlan]) -> Option<Self> {
+        if plans.len() < 2 {
+            return None;
+        }
+        // `(slot, any_cbv, max_cbv_dword, any_direct, max_direct_dword, direct_has_indexed)`
+        let mut slot_info: Vec<(u8, bool, u32, bool, u32, bool)> = Vec::new();
+        for plan in plans {
+            for g in &plan.groups {
+                if let Some(info) = slot_info.iter_mut().find(|x| x.0 == g.slot) {
+                    if g.has_cbv {
+                        info.1 = true;
+                        info.2 = info.2.max(g.max_dword);
+                    } else {
+                        info.3 = true;
+                        info.4 = info.4.max(g.max_dword);
+                        info.5 |= !g.indexed.is_empty();
+                    }
+                } else if g.has_cbv {
+                    slot_info.push((g.slot, true, g.max_dword, false, 0, false));
+                } else {
+                    slot_info.push((g.slot, false, 0, true, g.max_dword, !g.indexed.is_empty()));
+                }
+            }
+        }
+        for &(_, any_cbv, max_cbv_dword, any_direct, max_direct_dword, direct_has_indexed) in &slot_info {
+            if any_cbv && any_direct && (max_direct_dword > max_cbv_dword || direct_has_indexed) {
+                return None;
+            }
+        }
+        let mut merged_used: Vec<UsedResource> = Vec::new();
+        let mut merged_indexed: Vec<RootIndexedView> = Vec::new();
+        for plan in plans {
+            for &(gi, ei) in &plan.direct {
+                let u = plan.groups[gi].entries[ei];
+                if let Some(existing) = merged_used.iter().find(|e| {
+                    e.root == u.root
+                        && e.slot == u.slot
+                        && e.table_offset_dwords == u.table_offset_dwords
+                }) {
+                    if existing.kind != u.kind {
+                        return None;
+                    }
+                    continue;
+                }
+                merged_used.push(u);
+            }
+            for g in &plan.groups {
+                for &idx in &g.indexed {
+                    if !merged_indexed.contains(&idx) {
+                        merged_indexed.push(idx);
+                    }
+                }
+            }
+        }
+        Some(Self::new(&merged_used, &merged_indexed))
     }
 }
 
@@ -474,7 +652,8 @@ impl Default for ResetGen {
 }
 
 /// Direct-mapped cache entry for an SRV direct-table slot already mirrored,
-/// marked readable, and tabled at `epoch` for `tested_depth` in this list.
+/// marked readable, and tabled at `epoch` (`buf_epoch` for buffers, `write_epoch` for textures)
+/// in this list.
 #[derive(Clone, Copy, Default)]
 struct DirectSrvEntry {
     state_gen: u64,
@@ -482,17 +661,21 @@ struct DirectSrvEntry {
     words: [u32; 3],
     tested_depth: usize,
     epoch: u64,
+    is_buffer: bool,
+    is_depth: bool,
     depth_hit: bool,
 }
 
 /// Direct-mapped cache entry for an SRV record `words` already marked readable
-/// at `epoch` for `tested_depth` in this list (shared across pipelines/tables).
+/// at `epoch` (`buf_epoch` for buffers, `write_epoch` for textures) in this list.
 #[derive(Clone, Copy, Default)]
 struct SrvReadableEntry {
     state_gen: u64,
     words: [u32; 3],
     tested_depth: usize,
     epoch: u64,
+    is_buffer: bool,
+    is_depth: bool,
     depth_hit: bool,
 }
 
@@ -532,6 +715,12 @@ pub(crate) struct State {
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
+    /// 已解析的静态堆引用缓存，随 `set_heaps`/借堆同步更新，避免每次 `heap_of`/`heap_buffers` 锁全局 `HEAPS`。
+    heaps_cached: [Option<&'static crate::descriptor::Heap>; 2],
+    /// 同录制列表 + 同视图堆的 `heap_buffers` 快速命中缓存 `(recording_id, heaps[0], strides_gpu)`，免重复锁 `list.deferred`。
+    heap_buffers_ready: (u64, usize, u64),
+    /// `State` 级 `Step::Refresh` 无锁去重表（512 槽），按 `(recording_id, buf_epoch, shadow_ptr, address, clamped_len)` 精确对齐 `Deferred::refreshed`。
+    refreshed_seen: Option<Box<[(u64, u64, usize, u64, u64)]>>,
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
@@ -643,6 +832,36 @@ impl Drop for State {
 impl State {
     const DYNAMIC_SLAB: u32 = 128;
     const DYNAMIC_KEPT_SEEN_SLOTS: usize = 512;
+    const REFRESHED_SEEN_SLOTS: usize = 512;
+
+    /// 列表级 `Step::Refresh` 无锁去重：按 `(recording_id, buf_epoch, shadow_ptr, address, clamped_len)`
+    /// 过滤重复调用，100% 保留首次 `Step::Refresh`（含 `in_place` 副本，确保 `card_steps::copied_read` 行为不变）。
+    #[inline]
+    fn refresh_shadow(
+        &mut self,
+        list: &HostList,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+    ) {
+        let (s_start, s_len) = shadow.span();
+        let clamped = len.min((s_start + s_len).saturating_sub(address));
+        let rec_id = list.recording_id();
+        let buf_ep = list.buf_epoch();
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let seen = self
+            .refreshed_seen
+            .get_or_insert_with(|| vec![(0u64, 0u64, 0usize, 0u64, 0u64); Self::REFRESHED_SEEN_SLOTS].into_boxed_slice());
+        let h = ((ptr as u64) ^ address.rotate_left(13) ^ clamped.rotate_left(29))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let slot = ((h >> 55) as usize) & (Self::REFRESHED_SEEN_SLOTS - 1);
+        let entry = &mut seen[slot];
+        if *entry == (rec_id, buf_ep, ptr, address, clamped) {
+            return;
+        }
+        *entry = (rec_id, buf_ep, ptr, address, clamped);
+        shadow.refresh(list, address, clamped);
+    }
 
     /// 列表级动态槽 COM 资源去重保活：每列表首次出现的底层 COM 指针克隆一次存入 `dynamic_kept`，
     /// 其余重复引用零锁、零 `AddRef` 跳过。
@@ -731,6 +950,7 @@ impl State {
         self.cbv_pages.clear();
         self.cbv_refresh_epoch = (0, 0);
         self.scratch_base = (0, 0);
+        self.heap_buffers_ready = (0, 0, 0);
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.window = None;
@@ -770,6 +990,7 @@ impl State {
         self.cbv_pages.clear();
         self.cbv_refresh_epoch = (0, 0);
         self.scratch_base = (0, 0);
+        self.heap_buffers_ready = (0, 0, 0);
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.advance_reset_gen();
@@ -2130,14 +2351,16 @@ impl Drop for HeapTexGuard<'_> {
 static HEAP_TEX_GATE: HeapTexGate = HeapTexGate::new();
 
 /// 非 `VICTORY_SWEEP_PER_HEAP` 模式下全堆共享的 `heap_buffer_pass` 帧认领槽；
-/// `early_textures` 提前预热与 `heap_buffers` 共享同一原子槽，确保单帧至多派发一次。
-static HEAP_BUFFERS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+/// `early_textures` 提前预热与 `heap_buffers` 共享同一单调原子槽（存 `frame.saturating_add(1)`，0 表示未认领），
+/// 确保乱序线程绝不回退帧号或同帧双派发。
+static HEAP_BUFFERS_FRAME: AtomicU64 = AtomicU64::new(0);
 /// 最近出现 `SLOT_STRIDES` 着色器请求的帧号，防止纯菜单/2D 帧提前触发无谓 `hbp_work`。
 static LAST_STRIDES_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[inline]
-fn claim_heap_buffers_frame(slot: &AtomicU64, frame: u64) -> bool {
-    slot.load(Ordering::Relaxed) != frame && slot.swap(frame, Ordering::Relaxed) != frame
+fn admit_heap_pass_frame(slot: &AtomicU64, frame: u64) -> bool {
+    let token = frame.saturating_add(1);
+    slot.load(Ordering::Acquire) < token && slot.fetch_max(token, Ordering::AcqRel) < token
 }
 
 /// 判定是否应在 `early_textures` 入口提前异步发起 `hbp_work`：
@@ -2642,7 +2865,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut found = Vec::with_capacity(active_copies);
     let mut bytes = 0u64;
     let mut hole_bytes = 0u64;
-    let mut next_unwatched = std::collections::HashMap::new();
+    let mut next_unwatched = (every > 1).then(std::collections::HashMap::new);
     for entry in kept.copies.values() {
         hole_bytes = hole_bytes.saturating_add(entry.hole_bytes);
         let intervals = entry.coalesced.as_slice();
@@ -2650,7 +2873,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             continue;
         }
         let shadow = &entry.copy;
-        if every > 1 && shadow.unwatched() {
+        if let Some(next) = next_unwatched.as_mut()
+            && shadow.unwatched()
+        {
             let id = shadow.id();
             if let Some((last, prev)) = kept.unwatched.get(&id)
                 && frame >= *last
@@ -2659,10 +2884,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
                     .iter()
                     .all(|&(from, to)| prev.iter().any(|&(a, b)| a <= from && to <= b))
             {
-                next_unwatched.insert(id, (*last, prev.clone()));
+                next.insert(id, (*last, prev.clone()));
                 continue;
             }
-            next_unwatched.insert(id, (frame, intervals.to_vec()));
+            next.insert(id, (frame, intervals.to_vec()));
         }
         for &(from, to) in intervals {
             let clamped = to.min(from.saturating_add(shadow.left(from)));
@@ -2672,7 +2897,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
         }
     }
-    kept.unwatched = next_unwatched;
+    if let Some(next) = next_unwatched {
+        kept.unwatched = next;
+    } else if !kept.unwatched.is_empty() {
+        kept.unwatched.clear();
+    }
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
@@ -2716,6 +2945,9 @@ impl State {
             reset_gen: _,
             pipeline: state_pipeline,
             heaps,
+            heaps_cached,
+            heap_buffers_ready,
+            refreshed_seen: _,
             graphics,
             compute,
             vertex,
@@ -2767,6 +2999,8 @@ impl State {
         } = self;
         *state_pipeline = pipeline as usize;
         *heaps = [0; 2];
+        *heaps_cached = [None; 2];
+        *heap_buffers_ready = (0, 0, 0);
         graphics.clear();
         compute.clear();
         *vertex = [VertexView::default(); 32];
@@ -2918,7 +3152,7 @@ impl State {
         if req_end <= address {
             return;
         }
-        let key_epoch = (list.epoch(), GPU_WRITE_GEN.get());
+        let key_epoch = (list.buf_epoch(), GPU_WRITE_GEN.get());
         if self.cbv_refresh_epoch != key_epoch {
             self.cbv_refresh_epoch = key_epoch;
             self.cbv_pages.clear();
@@ -2936,7 +3170,7 @@ impl State {
                 let lo = (rs << 12).max(s_start);
                 let hi = (p << 12).min(s_end);
                 if hi > lo {
-                    shadow.refresh(list, lo, hi - lo);
+                    self.refresh_shadow(list, shadow, lo, hi - lo);
                 }
             }
         }
@@ -2944,7 +3178,7 @@ impl State {
             let lo = (rs << 12).max(s_start);
             let hi = ((p1 + 1) << 12).min(s_end);
             if hi > lo {
-                shadow.refresh(list, lo, hi - lo);
+                self.refresh_shadow(list, shadow, lo, hi - lo);
             }
         }
     }
@@ -2959,10 +3193,14 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        self.heaps_cached = [None; 2];
+        self.heap_buffers_ready = (0, 0, 0);
         for &h in heaps {
             if !h.is_null() {
-                let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                let heap = crate::descriptor::heap(h);
+                let idx = usize::from(heap.samplers());
+                self.heaps[idx] = h as usize;
+                self.heaps_cached[idx] = Some(heap);
             }
         }
     }
@@ -3396,13 +3634,25 @@ impl State {
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
     }
 
+    #[inline]
+    fn view_heap(&self) -> Option<&'static crate::descriptor::Heap> {
+        self.heaps_cached[0]
+            .or_else(|| (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This)))
+    }
+
     /// The bound heap holding `handle`.
+    #[inline]
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
-        self.heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| h.index(handle).is_some())
+        for i in 0..2 {
+            let heap = self.heaps_cached[i]
+                .or_else(|| (self.heaps[i] != 0).then(|| crate::descriptor::heap(self.heaps[i] as This)));
+            if let Some(h) = heap
+                && h.index(handle).is_some()
+            {
+                return Some(h);
+            }
+        }
+        None
     }
 
     /// Brings the host list up to date for a draw; `None` if the draw cannot
@@ -3455,7 +3705,7 @@ impl State {
                     let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                         continue;
                     };
-                    shadow.refresh(list, v.address, u64::from(v.size));
+                    self.refresh_shadow(list, &shadow, v.address, u64::from(v.size));
                     views[slot] = D3D12_VERTEX_BUFFER_VIEW {
                         BufferLocation: shadow.gpu(v.address),
                         SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -3481,7 +3731,7 @@ impl State {
                     self.host_ib_valid = false;
                     return None;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size));
+                self.refresh_shadow(list, &shadow, v.address, u64::from(v.size));
                 let view = D3D12_INDEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -3551,6 +3801,8 @@ impl State {
         {
             once!("a dispatch without a view heap that needs one gets the title's");
             self.heaps[0] = heap;
+            self.heaps_cached[0] = Some(crate::descriptor::heap(heap as This));
+            self.heap_buffers_ready = (0, 0, 0);
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`). Set before `tables` so depth-read
@@ -3562,28 +3814,53 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
+        let mut merged_made: Option<Few<(u8, u32), 16>> = None;
         let mut stage_tables_inline: [Option<Few<(u8, u32), 16>>; 6] = [const { None }; 6];
         let mut stage_tables_overflow: Vec<Few<(u8, u32), 16>> = Vec::new();
-        for (idx, stage) in p.stages.iter().enumerate() {
-            let t = stage.translated();
-            STORES.set(t.stores);
-            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
-                crate::picked::runs_in(list);
+        if let Some(merged) = p.merged_tables.as_ref() {
+            for stage in &p.stages {
+                let t = stage.translated();
+                if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
+                    crate::picked::runs_in(list);
+                }
             }
-            let made = self.tables(list, &t.tables, compute);
+            STORES.set(p.stages[0].translated().stores);
+            let made = self.tables(list, merged, compute);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
-            if stage.shader.ambient.is_some() || stage.shader.probe.is_some() {
+            if p.stages
+                .iter()
+                .any(|s| s.shader.ambient.is_some() || s.shader.probe.is_some())
+            {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
-            if let Some(slot) = stage_tables_inline.get_mut(idx) {
-                *slot = Some(made);
-            } else {
-                stage_tables_overflow.push(made);
+            merged_made = Some(made);
+        } else {
+            for (idx, stage) in p.stages.iter().enumerate() {
+                let t = stage.translated();
+                STORES.set(t.stores);
+                if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
+                    crate::picked::runs_in(list);
+                }
+                let made = self.tables(list, &t.tables, compute);
+                STORES.set(true);
+                if made.iter().any(|m| m.1 == u32::MAX) {
+                    once!("a draw whose descriptor table found no free slots is dropped");
+                    return false;
+                }
+                if stage.shader.ambient.is_some() || stage.shader.probe.is_some() {
+                    self.ambient_tables.clear();
+                    self.ambient_tables.extend(made.iter().copied());
+                }
+                if let Some(slot) = stage_tables_inline.get_mut(idx) {
+                    *slot = Some(made);
+                } else {
+                    stage_tables_overflow.push(made);
+                }
             }
         }
         if list.take_plane_clobbered() {
@@ -3660,7 +3937,9 @@ impl State {
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
         for (idx, stage) in p.stages.iter().enumerate() {
-            let made = if idx < stage_tables_inline.len() {
+            let made = if let Some(m) = merged_made.as_ref() {
+                m
+            } else if idx < stage_tables_inline.len() {
                 stage_tables_inline[idx].as_ref().unwrap()
             } else {
                 &stage_tables_overflow[idx - stage_tables_inline.len()]
@@ -3889,9 +4168,9 @@ impl State {
         // (the diagnostics build otherwise rejects that pair of borrows).
         #[cfg(feature = "diagnostics")]
         let pipeline_id = self.pipeline;
-        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+        let ready = |this: &mut Self, a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
-            s.refresh(list, a, len);
+            this.refresh_shadow(list, s, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline_id);
@@ -3906,7 +4185,7 @@ impl State {
                 once!("a root UAV with nothing to bind: the draw is dropped");
                 return false;
             };
-            ready(a, &s);
+            ready(self, a, &s);
             // From the 16 bytes below: the shader adds the rest.
             let gpu = s.gpu(a) - (s.offset(a) & 15);
             // SAFETY: an open list; the address is in a live buffer.
@@ -3921,11 +4200,7 @@ impl State {
             }
             return true;
         }
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some((heap, host)) = self.view_heap().and_then(|h| Some((h, h.host()?))) else {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
@@ -3945,7 +4220,13 @@ impl State {
                     // not on 16 bytes got a null view at first: the
                     // builder's counters are at such addresses.)
                     let bias = offset & 15;
-                    host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                    host.raw_uav_at_dynamic(
+                        index,
+                        &s.buffer,
+                        offset - bias,
+                        s.left(*a).min(limit) + bias,
+                        |res| self.keep_dynamic_resource(res),
+                    );
                 }
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
@@ -3956,7 +4237,7 @@ impl State {
             }
         };
         if let Some((a, s)) = &shadow {
-            ready(*a, s);
+            ready(self, *a, s);
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -3986,11 +4267,7 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some((heap, host)) = self.view_heap().and_then(|h| Some((h, h.host()?))) else {
             once!("a root SRV without a bound view heap: the draw is dropped");
             return false;
         };
@@ -4000,16 +4277,29 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
-        let index = match self.root_srv_slots.get_mut(&key) {
-            Some(entry) => {
-                if let (Some(a), Some(s)) = (address, &entry.shadow) {
-                    let ep = list.write_epoch();
-                    if entry.refreshed_epoch != ep {
-                        s.refresh(list, a, s.left(a));
-                        entry.refreshed_epoch = ep;
-                    }
+        let existing = if let Some(entry) = self.root_srv_slots.get_mut(&key) {
+            let need = if let (Some(a), Some(s)) = (address, &entry.shadow) {
+                let ep = list.buf_epoch();
+                if entry.refreshed_epoch != ep {
+                    entry.refreshed_epoch = ep;
+                    Some((a, s.clone()))
+                } else {
+                    None
                 }
-                entry.index
+            } else {
+                None
+            };
+            Some((entry.index, need))
+        } else {
+            None
+        };
+        let index = match existing {
+            Some((idx, need)) => {
+                if let Some((a, s)) = need {
+                    let left = s.left(a);
+                    self.refresh_shadow(list, &s, a, left);
+                }
+                idx
             }
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
@@ -4023,9 +4313,17 @@ impl State {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
                             let bias = offset & 15;
-                            host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                            host.raw_at_dynamic(
+                                index,
+                                &s.buffer,
+                                offset - bias,
+                                s.left(*a) + bias,
+                                |res| self.keep_dynamic_resource(res),
+                            );
                         } else if offset.is_multiple_of(16) {
-                            host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            host.raw_at_dynamic(index, &s.buffer, offset, s.left(*a), |res| {
+                                self.keep_dynamic_resource(res)
+                            });
                         } else {
                             // Raw views start on 16 bytes; one from the
                             // aligned start would shift every read.
@@ -4038,11 +4336,12 @@ impl State {
                         // As for root descriptors (`root_view`): all that is left of the
                         // buffer is brought up to date. The first 1 MiB only left what lay
                         // past it stale (most mesh vertex streams reach further).
-                        s.refresh(list, *a, s.left(*a));
+                        let left = s.left(*a);
+                        self.refresh_shadow(list, s, *a, left);
                     }
                     None => host.null_raw_at(index),
                 }
-                let ep = list.write_epoch();
+                let ep = list.buf_epoch();
                 self.root_srv_slots.insert(
                     key,
                     RootSrvSlot {
@@ -4107,14 +4406,19 @@ impl State {
         });
     }
 
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _p2_hb = crate::phase2_prof::span(crate::phase2_prof::t::HB_STATE_TOTAL);
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+        let rec_id = list.recording_id();
+        let view_heap_raw = self.heaps[0];
+        if view_heap_raw != 0
+            && self.heap_buffers_ready.0 == rec_id
+            && self.heap_buffers_ready.1 == view_heap_raw
+            && self.heap_buffers_ready.2 != 0
+        {
+            crate::phase2_prof::inc(crate::phase2_prof::c::HB_EARLY_RET);
+            return Some(self.heap_buffers_ready.2);
+        }
+        let heap = self.view_heap().filter(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         // One key per list, as textures have: no title resource is there.
@@ -4124,6 +4428,7 @@ impl State {
         const ONCE: usize = usize::MAX - 0x5e;
         let per_heap = sweep_per_heap();
         if !list.first_use(if per_heap { gpu as usize | 1 } else { ONCE }) {
+            self.heap_buffers_ready = (rec_id, view_heap_raw, gpu);
             crate::phase2_prof::inc(crate::phase2_prof::c::HB_EARLY_RET);
             return Some(gpu);
         }
@@ -4141,13 +4446,14 @@ impl State {
             LAST_STRIDES_FRAME.store(frame, Ordering::Relaxed);
         }
         let last = if per_heap { &host.buffer_frame } else { &HEAP_BUFFERS_FRAME };
-        if !claim_heap_buffers_frame(last, frame) {
+        if !admit_heap_pass_frame(last, frame) {
             if HEAP_TEX_GATE.has_remaining_for(frame) {
                 let _p2_ht = crate::phase2_prof::span(crate::phase2_prof::t::HB_TEXTURES);
                 self.heap_textures(list, heap, host);
             } else {
                 crate::phase2_prof::inc(crate::phase2_prof::c::HB_EARLY_RET);
             }
+            self.heap_buffers_ready = (rec_id, view_heap_raw, gpu);
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -4171,6 +4477,7 @@ impl State {
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.heap_buffers_ready = (rec_id, view_heap_raw, gpu);
         Some(gpu)
     }
 
@@ -4181,7 +4488,7 @@ impl State {
     /// of its own before every draw whose pixel shader is one of the
     /// title's bake programs. The uploads are recorded into `list` ahead
     /// of the draw being bound, as the world's pass records them.
-    fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
+    fn early_textures(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = early_budgets();
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
@@ -4208,13 +4515,7 @@ impl State {
         } else {
             return;
         };
-        let Some(heap) = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())
-        else {
+        let Some(heap) = self.view_heap().filter(|h| !h.samplers()) else {
             return;
         };
         let Some(host) = heap.host() else {
@@ -4250,8 +4551,8 @@ impl State {
                 crate::host::aside::on(),
                 frame,
                 LAST_STRIDES_FRAME.load(Ordering::Relaxed),
-                claim_slot.load(Ordering::Relaxed) == frame,
-            ) && claim_heap_buffers_frame(claim_slot, frame)
+                claim_slot.load(Ordering::Acquire) >= frame.saturating_add(1),
+            ) && admit_heap_pass_frame(claim_slot, frame)
             {
                 let kick_started = std::time::Instant::now();
                 Self::kick_heap_buffers_aside(list, heap, host, gpu, frame, per_heap);
@@ -4360,7 +4661,7 @@ impl State {
     /// are missed (hook the page-mapping events for those).
     /// `VICTORY_HEAP_TEXTURES=0` turns it off.
     fn heap_textures(
-        &self,
+        &mut self,
         list: &HostList,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
@@ -4982,7 +5283,7 @@ impl State {
             {
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 let _ = crate::residency::take_staging_deferred();
-                readable(list, sampled.kind, view);
+                let _ = self.readable(list, sampled.kind, view);
                 crate::texture::PICKING.set(None);
             }
             if ahead.is_none()
@@ -5800,30 +6101,54 @@ impl State {
     }
 
     #[inline]
-    fn srv_readable_hit(&self, words: [u32; 3], tested_depth: usize, epoch: u64) -> Option<bool> {
+    fn srv_readable_hit(
+        &self,
+        words: [u32; 3],
+        tested_depth: usize,
+        buf_epoch: u64,
+        tex_epoch: u64,
+    ) -> Option<(bool, bool, bool)> {
         let cache = self.srv_readable.as_ref()?;
         let slot = ((words[1] ^ words[2].wrapping_mul(0x9E37_79B1)) as usize) & 1023;
         let e = &cache[slot];
-        if e.state_gen == self.reset_gen.0
-            && e.words == words
-            && e.tested_depth == tested_depth
-            && e.epoch == epoch
-            && crate::descriptor::is_view_live(words[1], words[2])
-        {
-            Some(e.depth_hit)
-        } else {
-            None
+        if e.state_gen == self.reset_gen.0 && e.words == words {
+            let ep_ok = if e.is_buffer {
+                e.epoch == buf_epoch
+            } else {
+                e.epoch == tex_epoch && (!e.is_depth || e.tested_depth == tested_depth)
+            };
+            if ep_ok && crate::descriptor::is_view_live(words[1], words[2]) {
+                return Some((e.depth_hit, e.is_buffer, e.is_depth));
+            }
         }
+        None
     }
 
     #[inline]
-    fn note_srv_readable(&mut self, words: [u32; 3], tested_depth: usize, epoch: u64, depth_hit: bool) {
+    fn note_srv_readable(
+        &mut self,
+        words: [u32; 3],
+        tested_depth: usize,
+        epoch: u64,
+        is_buffer: bool,
+        is_depth: bool,
+        depth_hit: bool,
+    ) {
         let state_gen = self.reset_gen.0;
         let cache = self
             .srv_readable
             .get_or_insert_with(|| vec![SrvReadableEntry::default(); 1024].into_boxed_slice());
         let slot = ((words[1] ^ words[2].wrapping_mul(0x9E37_79B1)) as usize) & 1023;
-        cache[slot] = SrvReadableEntry { state_gen, words, tested_depth, epoch, depth_hit };
+        let stored_depth = if is_depth { tested_depth } else { 0 };
+        cache[slot] = SrvReadableEntry {
+            state_gen,
+            words,
+            tested_depth: stored_depth,
+            epoch,
+            is_buffer,
+            is_depth,
+            depth_hit,
+        };
     }
 
     #[inline]
@@ -5854,7 +6179,14 @@ impl State {
             self.scratch_base = (raw_ptr, b);
             b
         };
-        host.constant_at_known(index, &buffer, gpu, gpu.saturating_sub(base), size);
+        host.constant_at_known_dynamic(
+            index,
+            &buffer,
+            gpu,
+            gpu.saturating_sub(base),
+            size,
+            |res| self.keep_dynamic_resource(res),
+        );
     }
 
     fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
@@ -5872,7 +6204,8 @@ impl State {
             // SAFETY: `handle` lies inside the title's live descriptor heap.
             let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
             let tested = TESTED_DEPTH.get();
-            let epoch = list.write_epoch();
+            let buf_ep = list.buf_epoch();
+            let tex_ep = list.write_epoch();
             if words[0] == crate::descriptor::VIEW_TAG {
                 let slot = (((handle >> 5)
                     ^ u64::from(words[1])
@@ -5883,8 +6216,11 @@ impl State {
                     if e.state_gen == self.reset_gen.0
                         && e.handle == handle
                         && e.words == words
-                        && e.tested_depth == tested.0
-                        && e.epoch == epoch
+                        && (if e.is_buffer {
+                            e.epoch == buf_ep
+                        } else {
+                            e.epoch == tex_ep && (!e.is_depth || e.tested_depth == tested.0)
+                        })
                         && host.is_quick_made(index, words)
                         && crate::descriptor::is_view_live(words[1], words[2])
                     {
@@ -5895,18 +6231,21 @@ impl State {
                     }
                 }
                 if let Some(view) = host.mirror(index, handle, true) {
-                    let depth = if let Some(hit) = self.srv_readable_hit(words, tested.0, epoch) {
+                    let (depth, is_buffer, is_depth) = if let Some((hit, is_buf, is_dep)) =
+                        self.srv_readable_hit(words, tested.0, buf_ep, tex_ep)
+                    {
                         if hit {
                             TESTED_DEPTH.set((tested.0, true));
                         }
-                        hit
+                        (hit, is_buf, is_dep)
                     } else {
                         TESTED_DEPTH.set((tested.0, false));
-                        readable(list, u.kind, &view);
+                        let (is_buf, is_dep) = self.readable(list, u.kind, &view);
                         let depth = TESTED_DEPTH.get().1;
                         TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                        self.note_srv_readable(words, tested.0, list.write_epoch(), depth);
-                        depth
+                        let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
+                        self.note_srv_readable(words, tested.0, ep_side, is_buf, is_dep, depth);
+                        (depth, is_buf, is_dep)
                     };
                     // Up to date by this draw: not the texture pass's to make.
                     if crate::descriptor::host::is_texture_view(&view) {
@@ -5918,12 +6257,15 @@ impl State {
                     let cache = self
                         .direct_srv
                         .get_or_insert_with(|| vec![DirectSrvEntry::default(); 1024].into_boxed_slice());
+                    let ep_stored = if is_buffer { list.buf_epoch() } else { list.write_epoch() };
                     cache[slot] = DirectSrvEntry {
                         state_gen,
                         handle,
                         words,
-                        tested_depth: tested.0,
-                        epoch: list.write_epoch(),
+                        tested_depth: if is_depth { tested.0 } else { 0 },
+                        epoch: ep_stored,
+                        is_buffer,
+                        is_depth,
                         depth_hit: depth,
                     };
                 }
@@ -5931,7 +6273,7 @@ impl State {
             }
         }
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            let _ = self.readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -5939,6 +6281,676 @@ impl State {
                 host.slot_tabled(index);
             }
         }
+    }
+
+    /// 物化 `FreshTable` 的指定槽位子集（`populate_mask = Some(mask)`）或全量 `0..n`（`None`）：
+    /// 供 `FreshTable` miss 与跨 PSO 惰性补槽共享，统一走 `ListViews`/`cbv_ring`/`CopyBatch` 与
+    /// `mirror_listed_after_batch` 批量镜像。
+    /// `prep_uav == false`（HIT 惰性补槽）时仅物化描述符、处理 CBV/静态 SRV 与纹理镜像，
+    /// 将 UAV 与 `selected` 的 `readable` 留给紧随其后的 HIT 路径单次执行。
+    #[allow(clippy::too_many_arguments)]
+    fn populate_fresh_slots(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_ptr: usize,
+        table: u64,
+        title_first: Option<u32>,
+        cur_frame: u64,
+        first: u32,
+        n: u32,
+        group: &TableGroup,
+        selected: &[u32],
+        populate_mask: Option<SlotMask>,
+        read_cached: &dyn Fn(u32, u64) -> [u32; 3],
+        buf_ep_before: u64,
+        tex_ep_before: u64,
+        prep_uav: bool,
+    ) -> PopulateAcc {
+        let list_views = crate::descriptor::host::list_views();
+        let mut copy_batch = crate::descriptor::host::CopyBatch::new();
+        let port_cbv_on = crate::port_cbv::on();
+        let recording_id = list.recording_id();
+        let depth_before = TESTED_DEPTH.get();
+        TESTED_DEPTH.set((depth_before.0, false));
+        let mut acc = PopulateAcc { uavs_ok: true, ..PopulateAcc::default() };
+
+        let run_fallback = |this: &mut Self,
+                            k: u32,
+                            index: u32,
+                            words: [u32; 3],
+                            used_kind: Option<ResourceType>,
+                            is_selected: bool,
+                            acc: &mut PopulateAcc| {
+            match crate::descriptor::view_from_words(words) {
+                Some(View::Constant(address, size)) => {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
+                    if !crate::port_cbv::on() {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
+                    } else if !crate::port_cbv::in_place_on() {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PLACE_OFF);
+                    }
+                    if crate::port_cbv::in_place_on() {
+                        let smode = crate::port_cbv::shadow_mode();
+                        let matched = match crate::shadow::find(address, u64::from(size)) {
+                            None => {
+                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_FIND_NONE);
+                                None
+                            }
+                            Some(s) => {
+                                let ok = if s.in_place() {
+                                    true
+                                } else if smode == 0 {
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_INPLACE_SM0);
+                                    false
+                                } else if !s.carded() {
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_CARDED);
+                                    false
+                                } else if smode == 1 {
+                                    true
+                                } else if s.is_gpu_written_in(address, u64::from(size)) {
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_GPU_WRITTEN);
+                                    false
+                                } else {
+                                    true
+                                };
+                                ok.then_some(s)
+                            }
+                        };
+                        match matched {
+                            Some(shadow) => {
+                                let gpu = shadow.gpu(address);
+                                let offset = shadow.offset(address);
+                                let width = shadow.width();
+                                if host.constant_raw_at_known_dynamic(
+                                    index,
+                                    &shadow.buffer,
+                                    gpu,
+                                    offset,
+                                    width,
+                                    size,
+                                    |res| this.keep_dynamic_resource(res),
+                                ) {
+                                    if shadow.in_place() {
+                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
+                                        crate::port_cbv::in_place(size);
+                                    } else {
+                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
+                                        crate::phase2_prof::inc_by(
+                                            crate::phase2_prof::c::CBV_OK_SHADOW_BYTES,
+                                            u64::from(size),
+                                        );
+                                        this.refresh_cbv_pages(list, &shadow, address, size);
+                                        crate::port_cbv::shadow_direct(size);
+                                    }
+                                    return;
+                                }
+                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
+                                crate::port_cbv::copied(false);
+                            }
+                            None => crate::port_cbv::copied(true),
+                        }
+                    }
+                    this.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
+                }
+                Some(view) => {
+                    {
+                        let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
+                        host.make_at_dynamic(index, &view, |res| this.keep_dynamic_resource(res));
+                    }
+                    let eff_kind = if prep_uav {
+                        used_kind.or_else(|| is_selected.then_some(()).and_then(|_| view_kind(&view)))
+                    } else if used_kind == Some(ResourceType::Srv) {
+                        Some(ResourceType::Srv)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = eff_kind {
+                        let prev = TESTED_DEPTH.get().1;
+                        TESTED_DEPTH.set((depth_before.0, false));
+                        let out = this.readable_and_cache(list, kind, [0; 3], &view);
+                        let hit = TESTED_DEPTH.get().1;
+                        TESTED_DEPTH.set((depth_before.0, prev || hit));
+                        if hit && used_kind.is_some() {
+                            acc.static_depth_hit = true;
+                        }
+                        if used_kind == Some(ResourceType::Srv) && group.srv_mask.contains(k) {
+                            if out.is_buffer {
+                                acc.buf_srv_ready_mask.set(k);
+                            } else {
+                                if out.is_depth {
+                                    acc.has_depth_tex = true;
+                                }
+                                acc.tex_srv_ready_mask.set(k);
+                                if hit {
+                                    acc.tex_srv_depth_mask.set(k);
+                                }
+                            }
+                        }
+                        if kind == ResourceType::Uav {
+                            if used_kind.is_some() {
+                                if let Some(a) = out.uav {
+                                    acc.collected_uavs.push(a);
+                                } else {
+                                    acc.uavs_ok = false;
+                                }
+                            } else if is_selected {
+                                acc.selected_uav_ran = true;
+                            }
+                        }
+                    }
+                    let is_tex = crate::descriptor::host::is_texture_view(&view);
+                    if is_tex {
+                        if k < SlotMask::CAP {
+                            acc.tex_mask.set(k);
+                        } else {
+                            acc.tex_high.push(k);
+                        }
+                    }
+                    let used_for_tex = used_kind.is_some() || is_selected;
+                    if let Some(title) = title_first
+                        && is_tex
+                    {
+                        host.texture_slot_tabled_in(title + k, used_for_tex, cur_frame);
+                        if used_for_tex {
+                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                        }
+                    }
+                }
+                None => {
+                    {
+                        let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
+                        host.make_null(index);
+                    }
+                    if let Some(uk) = used_kind {
+                        once!(group.slot, "a table entry without a view");
+                        if uk == ResourceType::Uav {
+                            acc.uavs_ok = false;
+                        } else if uk == ResourceType::Srv && group.srv_mask.contains(k) {
+                            acc.buf_srv_ready_mask.set(k);
+                        }
+                    }
+                }
+            }
+        };
+
+        // 整表循环外单次借用跨帧 `LIST_VIEWS`，分两遍执行：
+        // Pass 1 单次表级 `DRAW_LISTED` span 集中入批；Pass 2 按精确槽序处理后置准备与批量纹理镜像。
+        crate::descriptor::host::with_list_views(list_views, |views| {
+            if let Some(v) = views {
+                let can_fast_epoch = !prep_uav || (!group.has_uav && selected.is_empty());
+                let pass1_buf_epoch = if can_fast_epoch { buf_ep_before } else { u64::MAX };
+                let pass1_tex_epoch = if can_fast_epoch { tex_ep_before } else { u64::MAX };
+                let wgen = GPU_WRITE_GEN.get() as usize;
+                LISTED_POST.with_borrow_mut(|post| {
+                    post.clear();
+                    {
+                        let _p2_li = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_LISTED);
+                        let mut handle_slot = |k: u32| {
+                            let index = first + k;
+                            let words = read_cached(k, u64::from(k) * 32);
+                            if !port_cbv_on
+                                && let Some((address, size)) = crate::descriptor::inline_constant(words)
+                            {
+                                post.push(SlotPost::InlineConstant { index, address, size });
+                                return;
+                            }
+                            let used_kind = group.entry(k).map(|u| u.kind);
+                            let is_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
+                            let p1_kind = if prep_uav {
+                                used_kind
+                            } else if used_kind == Some(ResourceType::Srv) {
+                                Some(ResourceType::Srv)
+                            } else {
+                                None
+                            };
+                            let p1_selected = prep_uav && is_selected;
+                            if words[0] == crate::descriptor::VIEW_TAG {
+                                match host.make_listed_slot(
+                                    v,
+                                    words,
+                                    index,
+                                    recording_id,
+                                    pass1_buf_epoch,
+                                    pass1_tex_epoch,
+                                    depth_before.0,
+                                    wgen,
+                                    p1_kind,
+                                    p1_selected,
+                                    &mut copy_batch,
+                                    |res| self.keep_dynamic_resource(res),
+                                ) {
+                                    crate::descriptor::host::ListedOutcome::Hit {
+                                        slot_idx,
+                                        listed,
+                                        resolved,
+                                    } => {
+                                        if listed.cbv_direct == 1 {
+                                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
+                                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
+                                            crate::port_cbv::in_place(listed.cbv_size);
+                                            return;
+                                        }
+                                        if listed.texture {
+                                            if k < SlotMask::CAP {
+                                                acc.tex_mask.set(k);
+                                            } else {
+                                                acc.tex_high.push(k);
+                                            }
+                                        }
+                                        if listed.cbv_direct == 0
+                                            && can_fast_epoch
+                                            && listed.kind != Some(victory_shader::native::ResourceType::Cbv)
+                                        {
+                                            let eff_kind = p1_kind
+                                                .or_else(|| p1_selected.then_some(()).and(listed.kind));
+                                            let srv_ready_hit = eff_kind == Some(ResourceType::Srv)
+                                                && listed.ready.0 == recording_id
+                                                && if listed.is_buffer {
+                                                    listed.ready.1 == pass1_buf_epoch
+                                                } else {
+                                                    let want_d = if listed.is_depth { depth_before.0 } else { 0 };
+                                                    listed.ready.1 == pass1_tex_epoch
+                                                        && listed.ready.2 == want_d
+                                                };
+                                            let tex_used = used_kind.is_some() || is_selected;
+                                            // Pass-1 纹理无锁快路径：绕过 `listed.tabled` 单地址环抖动，
+                                            // 直接核验 `host.is_tabled_read` + `host.is_quick_made`。
+                                            let tabled_ok = !listed.texture
+                                                || title_first.is_none_or(|tf| {
+                                                    if tex_used {
+                                                        (listed.tabled == Some((cur_frame, heap_ptr, tf + k, true))
+                                                            || host.is_tabled_read(tf + k, cur_frame))
+                                                            && host.is_quick_made(tf + k, words)
+                                                    } else {
+                                                        listed.tabled == Some((cur_frame, heap_ptr, tf + k, false))
+                                                            || host.is_tabled_marked(tf + k, cur_frame)
+                                                    }
+                                                });
+                                            if pass1_can_skip_post(
+                                                listed.cbv_direct,
+                                                can_fast_epoch,
+                                                listed.kind,
+                                                eff_kind,
+                                                srv_ready_hit,
+                                                tabled_ok,
+                                            ) {
+                                                if srv_ready_hit {
+                                                    if listed.ready.3 {
+                                                        TESTED_DEPTH.set((depth_before.0, true));
+                                                        if used_kind.is_some() {
+                                                            acc.static_depth_hit = true;
+                                                        }
+                                                    }
+                                                    if used_kind == Some(ResourceType::Srv)
+                                                        && group.srv_mask.contains(k)
+                                                    {
+                                                        if listed.is_buffer {
+                                                            acc.buf_srv_ready_mask.set(k);
+                                                        } else {
+                                                            if listed.is_depth {
+                                                                acc.has_depth_tex = true;
+                                                            }
+                                                            acc.tex_srv_ready_mask.set(k);
+                                                            if listed.ready.3 {
+                                                                acc.tex_srv_depth_mask.set(k);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                return;
+                                            }
+                                        }
+                                        post.push(SlotPost::ListedHit {
+                                            k,
+                                            slot_idx,
+                                            words,
+                                            listed,
+                                            resolved,
+                                            used_kind,
+                                            is_selected,
+                                        });
+                                    }
+                                    crate::descriptor::host::ListedOutcome::ConstantCopy {
+                                        address,
+                                        size,
+                                        shadow_absent,
+                                    } => {
+                                        post.push(SlotPost::ConstantCopy {
+                                            index,
+                                            address,
+                                            size,
+                                            shadow_absent,
+                                        });
+                                    }
+                                    crate::descriptor::host::ListedOutcome::Fallback => {
+                                        post.push(SlotPost::Fallback {
+                                            k,
+                                            index,
+                                            words,
+                                            used_kind,
+                                            is_selected,
+                                        });
+                                    }
+                                }
+                            } else {
+                                post.push(SlotPost::Fallback {
+                                    k,
+                                    index,
+                                    words,
+                                    used_kind,
+                                    is_selected,
+                                });
+                            }
+                        };
+                        match populate_mask {
+                            Some(mask) => mask.for_each(&mut handle_slot),
+                            None => {
+                                for k in 0..n {
+                                    handle_slot(k);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut mirror_batch: Few<crate::descriptor::host::MirrorListedItem, 16> =
+                        Few::default();
+                    for item in post.drain(..) {
+                        match item {
+                            SlotPost::ListedHit {
+                                k,
+                                slot_idx,
+                                words,
+                                mut listed,
+                                resolved,
+                                used_kind,
+                                is_selected,
+                            } => {
+                                if listed.cbv_direct == 2 {
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_SHADOW_DIRECT);
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
+                                    crate::phase2_prof::inc_by(
+                                        crate::phase2_prof::c::CBV_OK_SHADOW_BYTES,
+                                        u64::from(listed.cbv_size),
+                                    );
+                                    let buf_ep = list.buf_epoch();
+                                    let wgen_now = GPU_WRITE_GEN.get() as usize;
+                                    if listed.ready.0 != recording_id
+                                        || listed.ready.1 != buf_ep
+                                        || listed.ready.2 != wgen_now
+                                    {
+                                        let resolved_buf =
+                                            resolved.or_else(|| v.upgrade_resolved_at(slot_idx, words));
+                                        let refreshed = if let Some(crate::descriptor::host::ResolvedUse::Buffer {
+                                            shadow: sh,
+                                            address,
+                                            len,
+                                        }) = resolved_buf
+                                        {
+                                            self.refresh_cbv_pages(list, &sh, address, len as u32);
+                                            true
+                                        } else if let Some(view) = crate::descriptor::view_words(words)
+                                            && let Some((sh, address, len)) =
+                                                crate::descriptor::host::buffer_copy(&view)
+                                        {
+                                            self.refresh_cbv_pages(list, &sh, address, len as u32);
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        if refreshed {
+                                            listed.ready = (recording_id, buf_ep, wgen_now, false);
+                                            v.update_listed_at(slot_idx, words, listed);
+                                        }
+                                    }
+                                    crate::port_cbv::shadow_direct(listed.cbv_size);
+                                    continue;
+                                }
+                                if listed.kind == Some(victory_shader::native::ResourceType::Cbv) {
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_LISTED_COPY);
+                                }
+                                let kind = if prep_uav {
+                                    used_kind.or_else(|| is_selected.then_some(()).and(listed.kind))
+                                } else if used_kind == Some(ResourceType::Srv) {
+                                    Some(ResourceType::Srv)
+                                } else {
+                                    None
+                                };
+                                let was = (listed.ready, listed.tabled);
+                                if let Some(kind) = kind {
+                                    if kind == ResourceType::Srv {
+                                        let cur_buf_ep = list.buf_epoch();
+                                        let cur_tex_ep = list.write_epoch();
+                                        let want_depth = if listed.is_depth { depth_before.0 } else { 0 };
+                                        let cur_ep = if listed.is_buffer { cur_buf_ep } else { cur_tex_ep };
+                                        let srv_hit = if listed.ready.0 == recording_id
+                                            && listed.ready.1 == cur_ep
+                                            && listed.ready.2 == want_depth
+                                        {
+                                            if listed.ready.3 {
+                                                TESTED_DEPTH.set((depth_before.0, true));
+                                                if used_kind.is_some() {
+                                                    acc.static_depth_hit = true;
+                                                }
+                                            }
+                                            Some(listed.ready.3)
+                                        } else if let Some((hit, _, _)) = self.srv_readable_hit(
+                                            words,
+                                            depth_before.0,
+                                            cur_buf_ep,
+                                            cur_tex_ep,
+                                        ) {
+                                            if hit {
+                                                TESTED_DEPTH.set((depth_before.0, true));
+                                                if used_kind.is_some() {
+                                                    acc.static_depth_hit = true;
+                                                }
+                                            }
+                                            listed.ready = (recording_id, cur_ep, want_depth, hit);
+                                            Some(hit)
+                                        } else if let Some(target) = resolved.as_ref() {
+                                            let prev = TESTED_DEPTH.get().1;
+                                            TESTED_DEPTH.set((depth_before.0, false));
+                                            let _ = self.readable_resolved_use(list, kind, target);
+                                            let hit = TESTED_DEPTH.get().1;
+                                            TESTED_DEPTH.set((depth_before.0, prev || hit));
+                                            if hit && used_kind.is_some() {
+                                                acc.static_depth_hit = true;
+                                            }
+                                            let ep_after = if listed.is_buffer {
+                                                list.buf_epoch()
+                                            } else {
+                                                list.write_epoch()
+                                            };
+                                            listed.ready = (recording_id, ep_after, want_depth, hit);
+                                            self.note_srv_readable(
+                                                words,
+                                                depth_before.0,
+                                                ep_after,
+                                                listed.is_buffer,
+                                                listed.is_depth,
+                                                hit,
+                                            );
+                                            Some(hit)
+                                        } else if let Some(target) = v.upgrade_resolved_at(slot_idx, words) {
+                                            let prev = TESTED_DEPTH.get().1;
+                                            TESTED_DEPTH.set((depth_before.0, false));
+                                            let _ = self.readable_resolved_use(list, kind, &target);
+                                            let hit = TESTED_DEPTH.get().1;
+                                            TESTED_DEPTH.set((depth_before.0, prev || hit));
+                                            if hit && used_kind.is_some() {
+                                                acc.static_depth_hit = true;
+                                            }
+                                            let ep_after = if listed.is_buffer {
+                                                list.buf_epoch()
+                                            } else {
+                                                list.write_epoch()
+                                            };
+                                            listed.ready = (recording_id, ep_after, want_depth, hit);
+                                            self.note_srv_readable(
+                                                words,
+                                                depth_before.0,
+                                                ep_after,
+                                                listed.is_buffer,
+                                                listed.is_depth,
+                                                hit,
+                                            );
+                                            Some(hit)
+                                        } else if let Some(view) = crate::descriptor::view_words(words) {
+                                            let prev = TESTED_DEPTH.get().1;
+                                            TESTED_DEPTH.set((depth_before.0, false));
+                                            let (is_buf, is_dep) = self.readable(list, kind, &view);
+                                            let hit = TESTED_DEPTH.get().1;
+                                            TESTED_DEPTH.set((depth_before.0, prev || hit));
+                                            if hit && used_kind.is_some() {
+                                                acc.static_depth_hit = true;
+                                            }
+                                            let ep_after = if is_buf {
+                                                list.buf_epoch()
+                                            } else {
+                                                list.write_epoch()
+                                            };
+                                            let wd = if is_dep { depth_before.0 } else { 0 };
+                                            listed.ready = (recording_id, ep_after, wd, hit);
+                                            self.note_srv_readable(
+                                                words,
+                                                depth_before.0,
+                                                ep_after,
+                                                is_buf,
+                                                is_dep,
+                                                hit,
+                                            );
+                                            Some(hit)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(hit) = srv_hit
+                                            && used_kind == Some(ResourceType::Srv)
+                                            && group.srv_mask.contains(k)
+                                        {
+                                            if listed.is_buffer {
+                                                acc.buf_srv_ready_mask.set(k);
+                                            } else {
+                                                if listed.is_depth {
+                                                    acc.has_depth_tex = true;
+                                                }
+                                                acc.tex_srv_ready_mask.set(k);
+                                                if hit {
+                                                    acc.tex_srv_depth_mask.set(k);
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(target) = resolved.as_ref() {
+                                        if let Some(act) = self.readable_resolved_use(list, kind, target) {
+                                            if kind == ResourceType::Uav {
+                                                if used_kind.is_some() {
+                                                    acc.collected_uavs.push(act);
+                                                } else if is_selected {
+                                                    acc.selected_uav_ran = true;
+                                                }
+                                            }
+                                        } else if kind == ResourceType::Uav {
+                                            if used_kind.is_some() {
+                                                acc.uavs_ok = false;
+                                            } else if is_selected {
+                                                acc.selected_uav_ran = true;
+                                            }
+                                        }
+                                    } else if kind == ResourceType::Uav {
+                                        if used_kind.is_some() {
+                                            acc.uavs_ok = false;
+                                        } else if is_selected {
+                                            acc.selected_uav_ran = true;
+                                        }
+                                    }
+                                }
+                                let tex_used = used_kind.is_some() || is_selected;
+                                if let Some(title) = title_first
+                                    && listed.texture
+                                {
+                                    let tabled_key = (cur_frame, heap_ptr, title + k, tex_used);
+                                    let already_tabled = if tex_used {
+                                        (listed.tabled == Some(tabled_key)
+                                            || host.is_tabled_read(title + k, cur_frame))
+                                            && host.is_quick_made(title + k, words)
+                                    } else {
+                                        listed.tabled == Some(tabled_key)
+                                            || host.is_tabled_marked(title + k, cur_frame)
+                                    };
+                                    if !already_tabled {
+                                        listed.tabled = Some(tabled_key);
+                                        host.texture_slot_tabled_in(title + k, tex_used, cur_frame);
+                                        if tex_used && !host.is_quick_made(title + k, words) {
+                                            mirror_batch.push(
+                                                crate::descriptor::host::MirrorListedItem {
+                                                    index: title + k,
+                                                    handle: table + u64::from(k) * 32,
+                                                    words,
+                                                    slot_idx: Some(slot_idx),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                if was != (listed.ready, listed.tabled) {
+                                    v.update_listed_at(slot_idx, words, listed);
+                                }
+                            }
+                            SlotPost::InlineConstant { index, address, size } => {
+                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
+                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
+                                self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
+                            }
+                            SlotPost::ConstantCopy { index, address, size, shadow_absent } => {
+                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
+                                if crate::port_cbv::in_place_on() {
+                                    crate::port_cbv::copied(shadow_absent);
+                                }
+                                self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
+                            }
+                            SlotPost::Fallback { k, index, words, used_kind, is_selected } => {
+                                run_fallback(self, k, index, words, used_kind, is_selected, &mut acc);
+                            }
+                        }
+                    }
+                    if !mirror_batch.is_empty() {
+                        let _p2_ma = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MIR_AFTER);
+                        host.mirror_listed_after_batch(list, v, &mirror_batch);
+                    }
+                });
+            } else {
+                let mut run_one = |k: u32| {
+                    let index = first + k;
+                    let words = read_cached(k, u64::from(k) * 32);
+                    if !port_cbv_on
+                        && let Some((address, size)) = crate::descriptor::inline_constant(words)
+                    {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
+                        self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
+                        return;
+                    }
+                    let used_kind = group.entry(k).map(|u| u.kind);
+                    let is_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
+                    run_fallback(self, k, index, words, used_kind, is_selected, &mut acc);
+                };
+                match populate_mask {
+                    Some(mask) => mask.for_each(&mut run_one),
+                    None => {
+                        for k in 0..n {
+                            run_one(k);
+                        }
+                    }
+                }
+            }
+        });
+        {
+            let _p2_fl = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FLUSH);
+            host.flush_copy_batch(&mut copy_batch);
+        }
+        let table_depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((depth_before.0, depth_before.1 || table_depth));
+        acc
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -6047,10 +7059,11 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // 按内容 128 位指纹 `(heap_ptr, n, h0, h1)` 去重（同列表不同环形表址若内容一致可复用同一批动态槽）。
+            // 按内容 128 位指纹 `(heap_ptr, n, h0, h1)` 去重；128 槽栈缓存覆盖全局大表 0（`n = 87`）。
             let heap_ptr = std::ptr::from_ref(heap) as usize;
-            let mut cached_words = [std::mem::MaybeUninit::<[u32; 3]>::uninit(); 64];
-            let cached_len = (n as usize).min(64);
+            const CACHED_CAP: usize = 128;
+            let mut cached_words = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; CACHED_CAP];
+            let cached_len = (n as usize).min(CACHED_CAP);
             let key = {
                 let _p2_thash = crate::phase2_prof::span(crate::phase2_prof::t::TBL_HASH);
                 let mut h = RecordHash::default();
@@ -6058,7 +7071,7 @@ impl State {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
-                    if (k as usize) < 64 {
+                    if (k as usize) < CACHED_CAP {
                         cached_words[k as usize].write(w);
                     }
                     h.add(w);
@@ -6074,66 +7087,164 @@ impl State {
                     unsafe { ((table + byte_off) as *const [u32; 3]).read_unaligned() }
                 }
             };
+            let lazy_eligible = n <= SlotMask::CAP
+                && !group.has_high_used
+                && selected.iter().all(|&k| k < SlotMask::CAP);
+            let mut want_mask = group.used_mask;
+            if lazy_eligible {
+                for &k in selected.iter() {
+                    want_mask.set(k);
+                }
+            }
             let plan_ptr = std::ptr::from_ref(plan) as usize;
             let plan_slot = (plan_ptr, slot);
             let reader = (plan_ptr, slot, plan.direct.len(), TESTED_DEPTH.get().0);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+
+            // 若命中 `fresh_tables`，先检查是否需为新 PSO 惰性补齐尚未物化的槽位（`want_mask & !populated_mask`）。
+            let lazy_fill_req = if let Some(known) = self.fresh_tables.get(&key) {
+                if known.populated_all {
+                    Some((known.first, None))
+                } else if lazy_eligible {
+                    let missing = want_mask.and_not(known.populated_mask);
+                    Some((known.first, (!missing.is_empty()).then_some((missing, false))))
+                } else {
+                    let missing = SlotMask::from_range(n).and_not(known.populated_mask);
+                    Some((known.first, (!missing.is_empty()).then_some((missing, true))))
+                }
+            } else {
+                None
+            };
+            if let Some((first, need_fill)) = lazy_fill_req {
                 let _p2_fhit = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FRESH_HIT);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_HIT);
-                let first = known.first;
-                // 内容命中新标题表址时，同步标记新标题槽位为 tabled 并按当前 `group`/`selected` 补齐纹理槽镜像；
-                // `last_tables` 内联记录 4 个表址防多表交替重扫，镜像走 `mirror_listed_after` 免二次 `view()`。
+                if let Some((missing, promote_all)) = need_fill {
+                    let title_first = heap.index(table).filter(|tf| tf + n <= host.count());
+                    let cur_frame = crate::frame::current();
+                    if let Some(title) = title_first {
+                        missing.for_each(|k| host.slots_tabled(title + k, 1, cur_frame));
+                    }
+                    let buf_ep_before = list.buf_epoch();
+                    let tex_ep_before = list.write_epoch();
+                    let fill_depth = TESTED_DEPTH.get().0;
+                    let fill_acc = self.populate_fresh_slots(
+                        list,
+                        host,
+                        heap_ptr,
+                        table,
+                        title_first,
+                        cur_frame,
+                        first,
+                        n,
+                        group,
+                        &selected,
+                        Some(missing),
+                        &read_cached,
+                        buf_ep_before,
+                        tex_ep_before,
+                        false,
+                    );
+                    if let Some(known) = self.fresh_tables.get_mut(&key) {
+                        known.populated_mask.or_assign(missing);
+                        if promote_all {
+                            known.populated_all = true;
+                        }
+                        known.tex_mask.or_assign(fill_acc.tex_mask);
+                        if !fill_acc.tex_high.is_empty() {
+                            let cold = known.cold_mut();
+                            for k in fill_acc.tex_high {
+                                if !cold.tex_high.contains(&k) {
+                                    cold.tex_high.push(k);
+                                }
+                            }
+                        }
+                        if ready_once() {
+                            let buf_ep_after = list.buf_epoch();
+                            let tex_ep_after = list.write_epoch();
+                            known.commit_buf_srv(
+                                buf_ep_before,
+                                buf_ep_after,
+                                fill_acc.selected_uav_ran,
+                                fill_acc.buf_srv_ready_mask,
+                            );
+                            known.commit_tex_srv(
+                                tex_ep_before,
+                                tex_ep_after,
+                                fill_depth,
+                                fill_acc.selected_uav_ran,
+                                fill_acc.tex_srv_ready_mask,
+                                fill_acc.tex_srv_depth_mask,
+                                fill_acc.has_depth_tex,
+                            );
+                        }
+                    }
+                }
+                let known = self.fresh_tables.get_mut(&key).expect("fresh_tables hit exists");
+                // 内容命中新标题表址时，同步标记新标题槽位为 tabled 并批量镜像纹理槽。
                 if !known.seen_table(table) {
-                    if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
+                    if let Some(title) = heap.index(table).filter(|tf| tf + n <= host.count()) {
                         let frame = crate::frame::current();
                         if n <= 64 {
                             host.slots_tabled(title, n, frame);
-                        } else {
-                            for k in (0..n).filter(|&k| group.entry(k).is_some()) {
+                        } else if !group.has_high_used {
+                            group.used_mask.for_each(|k| host.slots_tabled(title + k, 1, frame));
+                            for &k in selected.iter() {
                                 host.slots_tabled(title + k, 1, frame);
                             }
-                        }
-                        let mut need_mirror: Few<(u32, [u32; 3]), 16> = Few::default();
-                        let mut mask = known.tex_mask;
-                        while mask != 0 {
-                            let k = mask.trailing_zeros();
-                            mask &= mask - 1;
-                            let used_tex = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
-                            host.texture_slot_tabled(title + k, used_tex);
-                            if used_tex {
-                                let w = read_cached(k, u64::from(k) * 32);
-                                if fresh_table_needs_mirror_after(
-                                    true,
-                                    host.is_quick_texture_ready(title + k, w),
-                                ) {
-                                    need_mirror.push((k, w));
-                                }
+                        } else {
+                            for u in entries {
+                                host.slots_tabled(title + u.table_offset_dwords / 8, 1, frame);
                             }
                         }
-                        for &k in &known.tex_high {
+                        let mut need_mirror: Few<crate::descriptor::host::MirrorListedItem, 16> =
+                            Few::default();
+                        let mut collect_tex = |k: u32| {
                             let used_tex = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
-                            host.texture_slot_tabled(title + k, used_tex);
+                            host.texture_slot_tabled_in(title + k, used_tex, frame);
                             if used_tex {
                                 let w = read_cached(k, u64::from(k) * 32);
                                 if fresh_table_needs_mirror_after(
                                     true,
                                     host.is_quick_texture_ready(title + k, w),
                                 ) {
-                                    need_mirror.push((k, w));
+                                    need_mirror.push(crate::descriptor::host::MirrorListedItem {
+                                        index: title + k,
+                                        handle: table + u64::from(k) * 32,
+                                        words: w,
+                                        slot_idx: None,
+                                    });
                                 }
+                            }
+                        };
+                        known.tex_mask.for_each(&mut collect_tex);
+                        if let Some(cold) = known.cold.as_deref() {
+                            for &k in &cold.tex_high {
+                                collect_tex(k);
                             }
                         }
                         if !need_mirror.is_empty() {
                             let list_views = crate::descriptor::host::list_views();
                             crate::descriptor::host::with_list_views(list_views, |views| {
-                                for &(k, w) in need_mirror.iter() {
-                                    let h = table + u64::from(k) * 32;
-                                    if let Some(v) = views.as_deref()
-                                        && w[0] == crate::descriptor::VIEW_TAG
-                                    {
-                                        host.mirror_listed_after(list, title + k, h, w, v, None);
-                                    } else {
-                                        host.mirror_after(list, title + k, h);
+                                if let Some(v) = views.as_deref() {
+                                    let mut listed_items: Few<crate::descriptor::host::MirrorListedItem, 16> =
+                                        Few::default();
+                                    for it in need_mirror.iter() {
+                                        if it.words[0] == crate::descriptor::VIEW_TAG {
+                                            listed_items.push(crate::descriptor::host::MirrorListedItem {
+                                                index: it.index,
+                                                handle: it.handle,
+                                                words: it.words,
+                                                slot_idx: None,
+                                            });
+                                        } else {
+                                            host.mirror_after(list, it.index, it.handle);
+                                        }
+                                    }
+                                    if !listed_items.is_empty() {
+                                        host.mirror_listed_after_batch(list, v, &listed_items);
+                                    }
+                                } else {
+                                    for it in need_mirror.iter() {
+                                        host.mirror_after(list, it.index, it.handle);
                                     }
                                 }
                             });
@@ -6141,29 +7252,33 @@ impl State {
                     }
                     known.note_table(table);
                 }
-                let cur_epoch = list.write_epoch();
+                let cur_buf_ep = list.buf_epoch();
+                let cur_tex_ep = list.write_epoch();
                 let depth_before = TESTED_DEPTH.get();
-                // 静态 SRV 与 UAV 分离快速路径：
-                // 1) 同 `write_epoch` & 同 `tested_depth` 且所需 `k < 64` 静态 SRV 掩码已全被任一 PSO 就绪 -> O(1) 跨 PSO 直过；
-                // 2) 同 `write_epoch` & 同 `tested_depth` 且无 UAV/高位 SRV -> 仅增量准备差集 SRV 槽，不触发 `built_static`。
-                let fast_uav_ok = !group.has_uav || (known.uav_plan == plan_slot && known.uavs.is_some());
+                // 256 槽分离代数快速路径：
+                // - 缓冲 SRV 仅校验 `buf_epoch`（免纹理状态变更/深度翻转误失效）；
+                // - 非深度纹理 SRV 仅校验 `write_epoch`（免深度翻转误失效）；
+                // - 深度纹理 SRV 同时校验 `(write_epoch, tested_depth)`。
+                let fast_uav_ok = !group.has_uav
+                    || known
+                        .cold
+                        .as_deref()
+                        .is_some_and(|c| c.uav_plan == plan_slot && c.uavs.is_some());
+                let (eff_ready, eff_depth) =
+                    known.effective_srv_ready(cur_buf_ep, cur_tex_ep, depth_before.0);
                 let static_srv_fast = if !group.has_high_srv {
-                    known.srv_mask_ready(cur_epoch, depth_before.0, group.srv_mask, false)
-                } else if known.srv_epoch == cur_epoch {
-                    known.srv_ready_high.iter().find(|(r, _)| *r == reader).map(|&(_, d)| d)
+                    known.srv_mask_ready(cur_buf_ep, cur_tex_ep, depth_before.0, group.srv_mask, false)
                 } else {
-                    None
+                    known.high_srv_ready(cur_buf_ep, cur_tex_ep, reader)
                 };
                 let mut static_fast_done = false;
-                let mut fast_srv_ready_mask = 0u64;
-                let mut fast_srv_depth_mask = 0u64;
                 if ready_once()
                     && fast_uav_ok
                     && let Some(depth) = static_srv_fast
                 {
                     let mut uav_ok = true;
                     if group.has_uav
-                        && let Some(uavs) = known.uavs.as_deref()
+                        && let Some(uavs) = known.cold.as_deref().and_then(|c| c.uavs.as_deref())
                     {
                         for act in uavs {
                             match act {
@@ -6185,31 +7300,27 @@ impl State {
                         if depth {
                             TESTED_DEPTH.set((depth_before.0, true));
                         }
-                        if !group.has_uav
-                            && known.srv_epoch == cur_epoch
-                            && known.srv_ready_depth == depth_before.0
-                        {
-                            fast_srv_ready_mask = known.srv_ready_mask;
-                            fast_srv_depth_mask = known.srv_depth_hit_mask;
-                        }
                         static_fast_done = true;
                     }
                 }
+                let has_cached_plan = known
+                    .cold
+                    .as_deref()
+                    .is_some_and(|c| c.has_static_plan(plan_slot));
                 let delta_srv = if !static_fast_done
                     && ready_once()
                     && !group.has_uav
                     && !group.has_high_srv
-                    && known.srv_epoch == cur_epoch
-                    && known.srv_ready_depth == depth_before.0
+                    && (!eff_ready.is_empty() || !has_cached_plan)
                 {
-                    let delta = group.srv_mask & !known.srv_ready_mask;
-                    let prev_depth_hit =
-                        (group.srv_mask & known.srv_ready_mask & known.srv_depth_hit_mask) != 0;
-                    Some((delta, prev_depth_hit, known.srv_ready_mask, known.srv_depth_hit_mask))
+                    let delta = group.srv_mask.and_not(eff_ready);
+                    let prev_depth_hit = group.srv_mask.intersect(eff_ready).intersects(eff_depth);
+                    Some((delta, prev_depth_hit))
                 } else {
                     None
                 };
-                let was_epoch = known.srv_epoch;
+                let was_ep_stale =
+                    known.buf_srv_epoch != cur_buf_ep || known.tex_srv_epoch != cur_tex_ep;
                 let mut cached_static = if !static_fast_done && delta_srv.is_none() {
                     known.take_static_plan(plan_slot)
                 } else {
@@ -6222,18 +7333,23 @@ impl State {
                                 continue;
                             }
                             if !group.has_uav
-                                && k < 64
-                                && (fast_srv_ready_mask & (1u64 << k)) != 0
-                                && list.write_epoch() == cur_epoch
+                                && eff_ready.contains(k)
+                                && list.buf_epoch() == cur_buf_ep
+                                && list.write_epoch() == cur_tex_ep
                             {
-                                if (fast_srv_depth_mask & (1u64 << k)) != 0 {
+                                if eff_depth.contains(k) {
                                     TESTED_DEPTH.set((depth_before.0, true));
                                 }
                                 continue;
                             }
                             let w = read_cached(k, u64::from(k) * 32);
                             if w[0] == crate::descriptor::VIEW_TAG
-                                && let Some(hit) = self.srv_readable_hit(w, depth_before.0, list.write_epoch())
+                                && let Some((hit, _, _)) = self.srv_readable_hit(
+                                    w,
+                                    depth_before.0,
+                                    list.buf_epoch(),
+                                    list.write_epoch(),
+                                )
                             {
                                 if hit {
                                     TESTED_DEPTH.set((depth_before.0, true));
@@ -6246,12 +7362,13 @@ impl State {
                                 if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                                     let prev = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((depth_before.0, false));
-                                    readable(list, kind, &view);
+                                    let (is_buf, is_dep) = self.readable(list, kind, &view);
                                     let hit = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((depth_before.0, prev || hit));
-                                    self.note_srv_readable(w, depth_before.0, list.write_epoch(), hit);
+                                    let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
+                                    self.note_srv_readable(w, depth_before.0, ep_side, is_buf, is_dep, hit);
                                 } else {
-                                    readable(list, kind, &view);
+                                    let _ = self.readable(list, kind, &view);
                                 }
                             }
                         }
@@ -6259,88 +7376,174 @@ impl State {
                     made.push((slot, first * 32));
                     continue;
                 }
-                if let Some((delta_mask, prev_depth_hit, mut ready_mask, mut depth_mask)) = delta_srv {
+                if let Some((delta_mask, prev_depth_hit)) = delta_srv {
                     let mut delta_depth_hit = prev_depth_hit;
-                    let mut add_ready = 0u64;
-                    let mut add_depth = 0u64;
-                    let mut epoch_ok = true;
-                    let mut m = delta_mask;
-                    while m != 0 {
-                        let k = m.trailing_zeros();
-                        m &= m - 1;
+                    let mut add_buf_ready = SlotMask::empty();
+                    let mut add_tex_ready = SlotMask::empty();
+                    let mut add_tex_depth = SlotMask::empty();
+                    let mut add_has_depth_tex = false;
+                    let mut buf_ep_ok = true;
+                    let mut tex_ep_ok = true;
+                    delta_mask.for_each(|k| {
                         let w = read_cached(k, u64::from(k) * 32);
-                        let ep_now = list.write_epoch();
+                        let buf_now = list.buf_epoch();
+                        let tex_now = list.write_epoch();
                         if w[0] == crate::descriptor::VIEW_TAG
-                            && let Some(hit) = self.srv_readable_hit(w, depth_before.0, ep_now)
+                            && let Some((hit, is_buf, is_dep)) =
+                                self.srv_readable_hit(w, depth_before.0, buf_now, tex_now)
                         {
                             if hit {
                                 delta_depth_hit = true;
-                                add_depth |= 1u64 << k;
                             }
-                            if ep_now == cur_epoch {
-                                add_ready |= 1u64 << k;
+                            if is_buf {
+                                if buf_now == cur_buf_ep {
+                                    add_buf_ready.set(k);
+                                } else {
+                                    buf_ep_ok = false;
+                                }
+                            } else if tex_now == cur_tex_ep {
+                                if is_dep {
+                                    add_has_depth_tex = true;
+                                }
+                                add_tex_ready.set(k);
+                                if hit {
+                                    add_tex_depth.set(k);
+                                }
                             } else {
-                                epoch_ok = false;
+                                tex_ep_ok = false;
                             }
-                            continue;
+                            return;
+                        }
+                        // 优先窥视线程局部 `ListViews` 预解析目标免二次 `view_words`/`placed_texture`/`buffer_copy`。
+                        let peeked = (w[0] == crate::descriptor::VIEW_TAG)
+                            .then(|| crate::descriptor::host::peek_list_view_resolved(w))
+                            .flatten();
+                        let ran_peeked = if let Some((tgt, ep, mip_def)) = peeked
+                            && !mip_def
+                            && cached_entry_from_listed(ResourceType::Srv, w, tgt, ep, false)
+                                .is_some_and(|ce| {
+                                    if let Some((is_buf, is_dep, _)) = self.replay_cached_static_entry_info(
+                                        list,
+                                        &ce,
+                                        depth_before.0,
+                                        &mut delta_depth_hit,
+                                        &mut add_buf_ready,
+                                        &mut add_tex_ready,
+                                        &mut add_tex_depth,
+                                        &mut add_has_depth_tex,
+                                        k,
+                                        cur_buf_ep,
+                                        cur_tex_ep,
+                                        &mut buf_ep_ok,
+                                        &mut tex_ep_ok,
+                                    ) {
+                                        let _ = (is_buf, is_dep);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                        {
+                            true
+                        } else {
+                            false
+                        };
+                        if ran_peeked {
+                            return;
                         }
                         if let Some(view) = crate::descriptor::view_words(w) {
                             let prev = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, false));
-                            readable(list, ResourceType::Srv, &view);
+                            let (is_buf, is_dep) = self.readable(list, ResourceType::Srv, &view);
                             let hit = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
-                            let ep_after = list.write_epoch();
+                            let buf_after = list.buf_epoch();
+                            let tex_after = list.write_epoch();
+                            let ep_side = if is_buf { buf_after } else { tex_after };
                             if w[0] == crate::descriptor::VIEW_TAG {
-                                self.note_srv_readable(w, depth_before.0, ep_after, hit);
+                                self.note_srv_readable(w, depth_before.0, ep_side, is_buf, is_dep, hit);
                             }
                             if hit {
                                 delta_depth_hit = true;
-                                add_depth |= 1u64 << k;
                             }
-                            if ep_after == cur_epoch {
-                                add_ready |= 1u64 << k;
+                            if is_buf {
+                                if buf_after == cur_buf_ep {
+                                    add_buf_ready.set(k);
+                                } else {
+                                    buf_ep_ok = false;
+                                }
+                            } else if tex_after == cur_tex_ep {
+                                if is_dep {
+                                    add_has_depth_tex = true;
+                                }
+                                add_tex_ready.set(k);
+                                if hit {
+                                    add_tex_depth.set(k);
+                                }
                             } else {
-                                epoch_ok = false;
+                                tex_ep_ok = false;
                             }
-                        } else if ep_now == cur_epoch {
-                            add_ready |= 1u64 << k;
+                        } else if buf_now == cur_buf_ep {
+                            add_buf_ready.set(k);
                         } else {
-                            epoch_ok = false;
+                            buf_ep_ok = false;
                         }
-                    }
+                    });
                     if delta_depth_hit {
                         TESTED_DEPTH.set((depth_before.0, true));
                     }
-                    if epoch_ok && list.write_epoch() == cur_epoch {
-                        ready_mask |= add_ready;
-                        depth_mask |= add_depth & add_ready;
-                        if let Some(known) = self.fresh_tables.get_mut(&key) {
-                            known.srv_ready_mask |= add_ready;
-                            known.srv_depth_hit_mask |= add_depth & add_ready;
+                    let buf_ep_after = list.buf_epoch();
+                    let tex_ep_after = list.write_epoch();
+                    let mut post_ready = eff_ready;
+                    let mut post_depth = eff_depth;
+                    if let Some(known) = self.fresh_tables.get_mut(&key) {
+                        if buf_ep_ok && buf_ep_after == cur_buf_ep {
+                            known.commit_buf_srv(cur_buf_ep, buf_ep_after, false, add_buf_ready);
+                            post_ready.or_assign(add_buf_ready);
+                        } else if buf_ep_after != cur_buf_ep {
+                            known.reset_buf_srv_state(buf_ep_after);
+                            post_ready = SlotMask::empty();
                         }
-                    } else if let Some(known) = self.fresh_tables.get_mut(&key) {
-                        known.reset_srv_state(list.write_epoch(), depth_before.0);
-                        ready_mask = 0;
-                        depth_mask = 0;
+                        if tex_ep_ok && tex_ep_after == cur_tex_ep {
+                            known.commit_tex_srv(
+                                cur_tex_ep,
+                                tex_ep_after,
+                                depth_before.0,
+                                false,
+                                add_tex_ready,
+                                add_tex_depth,
+                                add_has_depth_tex,
+                            );
+                            post_ready.or_assign(add_tex_ready);
+                            post_depth.or_assign(add_tex_depth);
+                        } else if tex_ep_after != cur_tex_ep {
+                            known.reset_tex_srv_state(tex_ep_after, depth_before.0);
+                            post_ready = SlotMask::empty();
+                            post_depth = SlotMask::empty();
+                        }
                     }
                     if !selected.is_empty() {
                         for &k in selected.iter() {
                             if group.entry(k).is_some() {
                                 continue;
                             }
-                            if k < 64
-                                && (ready_mask & (1u64 << k)) != 0
-                                && list.write_epoch() == cur_epoch
+                            if post_ready.contains(k)
+                                && list.buf_epoch() == cur_buf_ep
+                                && list.write_epoch() == cur_tex_ep
                             {
-                                if (depth_mask & (1u64 << k)) != 0 {
+                                if post_depth.contains(k) {
                                     TESTED_DEPTH.set((depth_before.0, true));
                                 }
                                 continue;
                             }
                             let w = read_cached(k, u64::from(k) * 32);
                             if w[0] == crate::descriptor::VIEW_TAG
-                                && let Some(hit) = self.srv_readable_hit(w, depth_before.0, list.write_epoch())
+                                && let Some((hit, _, _)) = self.srv_readable_hit(
+                                    w,
+                                    depth_before.0,
+                                    list.buf_epoch(),
+                                    list.write_epoch(),
+                                )
                             {
                                 if hit {
                                     TESTED_DEPTH.set((depth_before.0, true));
@@ -6353,12 +7556,13 @@ impl State {
                                 if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                                     let prev = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((depth_before.0, false));
-                                    readable(list, kind, &view);
+                                    let (is_buf, is_dep) = self.readable(list, kind, &view);
                                     let hit = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((depth_before.0, prev || hit));
-                                    self.note_srv_readable(w, depth_before.0, list.write_epoch(), hit);
+                                    let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
+                                    self.note_srv_readable(w, depth_before.0, ep_side, is_buf, is_dep, hit);
                                 } else {
-                                    readable(list, kind, &view);
+                                    let _ = self.readable(list, kind, &view);
                                 }
                             }
                         }
@@ -6372,9 +7576,11 @@ impl State {
                 let mut static_cache_valid = cached_static.is_some();
                 let mut built_static: Vec<CachedStaticEntry> = Vec::new();
                 let mut built_static_ok =
-                    cached_static.is_none() && (was_epoch != cur_epoch || group.has_uav || group.has_high_srv);
-                let mut slow_srv_ready_mask = 0u64;
-                let mut slow_srv_depth_mask = 0u64;
+                    cached_static.is_none() && (was_ep_stale || group.has_uav || group.has_high_srv);
+                let mut slow_buf_ready = SlotMask::empty();
+                let mut slow_tex_ready = SlotMask::empty();
+                let mut slow_tex_depth = SlotMask::empty();
+                let mut slow_has_depth_tex = false;
                 if let Some(cached) = cached_static.as_mut() {
                     for (entry, u) in cached
                         .iter_mut()
@@ -6382,54 +7588,79 @@ impl State {
                     {
                         if entry.kind == ResourceType::Srv {
                             let k = u.table_offset_dwords / 8;
-                            let track_bit = k < 64 && u.table_offset_dwords.is_multiple_of(8);
-                            if let Some(hit) = self.srv_readable_hit(entry.words, depth_before.0, list.write_epoch()) {
+                            let track_bit =
+                                k < SlotMask::CAP && u.table_offset_dwords.is_multiple_of(8);
+                            if let Some((hit, is_buf, is_dep)) = self.srv_readable_hit(
+                                entry.words,
+                                depth_before.0,
+                                list.buf_epoch(),
+                                list.write_epoch(),
+                            ) {
                                 if hit {
                                     TESTED_DEPTH.set((depth_before.0, true));
                                 }
                                 if track_bit {
-                                    slow_srv_ready_mask |= 1u64 << k;
-                                    if hit {
-                                        slow_srv_depth_mask |= 1u64 << k;
+                                    if is_buf {
+                                        slow_buf_ready.set(k);
+                                    } else {
+                                        if is_dep {
+                                            slow_has_depth_tex = true;
+                                        }
+                                        slow_tex_ready.set(k);
+                                        if hit {
+                                            slow_tex_depth.set(k);
+                                        }
                                     }
                                 }
                                 continue;
                             }
                             let prev = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, false));
-                            if replay_cached_static_entry(list, entry).is_none() {
-                                if let Some(view) = crate::descriptor::view_words(entry.words) {
-                                    let (_, refreshed) = readable_and_cache(list, entry.kind, entry.words, &view);
-                                    if let Some(new_entry) = refreshed {
-                                        *entry = new_entry;
-                                    } else {
-                                        static_cache_valid = false;
-                                    }
+                            let (is_buf, is_dep) = if let Some((_, b, d)) =
+                                self.replay_cached_static_entry(list, entry)
+                            {
+                                (b, d)
+                            } else if let Some(view) = crate::descriptor::view_words(entry.words) {
+                                let out = self.readable_and_cache(list, entry.kind, entry.words, &view);
+                                if let Some(new_entry) = out.cached {
+                                    *entry = new_entry;
                                 } else {
                                     static_cache_valid = false;
                                 }
-                            }
+                                (out.is_buffer, out.is_depth)
+                            } else {
+                                static_cache_valid = false;
+                                (true, false)
+                            };
                             let hit = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
-                            self.note_srv_readable(entry.words, depth_before.0, list.write_epoch(), hit);
+                            let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
+                            self.note_srv_readable(entry.words, depth_before.0, ep_side, is_buf, is_dep, hit);
                             if track_bit {
-                                slow_srv_ready_mask |= 1u64 << k;
-                                if hit {
-                                    slow_srv_depth_mask |= 1u64 << k;
+                                if is_buf {
+                                    slow_buf_ready.set(k);
+                                } else {
+                                    if is_dep {
+                                        slow_has_depth_tex = true;
+                                    }
+                                    slow_tex_ready.set(k);
+                                    if hit {
+                                        slow_tex_depth.set(k);
+                                    }
                                 }
                             }
                         } else {
-                            let act = match replay_cached_static_entry(list, entry) {
-                                Some(act) => act,
+                            let act = match self.replay_cached_static_entry(list, entry) {
+                                Some((act, _, _)) => act,
                                 None => {
                                     if let Some(view) = crate::descriptor::view_words(entry.words) {
-                                        let (act, refreshed) = readable_and_cache(list, entry.kind, entry.words, &view);
-                                        if let Some(new_entry) = refreshed {
+                                        let out = self.readable_and_cache(list, entry.kind, entry.words, &view);
+                                        if let Some(new_entry) = out.cached {
                                             *entry = new_entry;
                                         } else {
                                             static_cache_valid = false;
                                         }
-                                        act
+                                        out.uav
                                     } else {
                                         static_cache_valid = false;
                                         None
@@ -6446,22 +7677,33 @@ impl State {
                 } else {
                     for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                         let k = u.table_offset_dwords / 8;
-                        let track_bit =
-                            u.kind == ResourceType::Srv && k < 64 && u.table_offset_dwords.is_multiple_of(8);
+                        let track_bit = u.kind == ResourceType::Srv
+                            && k < SlotMask::CAP
+                            && u.table_offset_dwords.is_multiple_of(8);
                         let w = read_cached(k, u64::from(u.table_offset_dwords) * 4);
                         if u.kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
-                            if let Some(hit) = self.srv_readable_hit(w, depth_before.0, list.write_epoch()) {
+                            if let Some((hit, is_buf, is_dep)) = self.srv_readable_hit(
+                                w,
+                                depth_before.0,
+                                list.buf_epoch(),
+                                list.write_epoch(),
+                            ) {
                                 if hit {
                                     TESTED_DEPTH.set((depth_before.0, true));
                                 }
                                 if track_bit {
-                                    slow_srv_ready_mask |= 1u64 << k;
-                                    if hit {
-                                        slow_srv_depth_mask |= 1u64 << k;
+                                    if is_buf {
+                                        slow_buf_ready.set(k);
+                                    } else {
+                                        if is_dep {
+                                            slow_has_depth_tex = true;
+                                        }
+                                        slow_tex_ready.set(k);
+                                        if hit {
+                                            slow_tex_depth.set(k);
+                                        }
                                     }
                                 }
-                                // 命中 `SrvReadableCache` 时直接从线程局部 `ListViews` 复用预解析目标构建多 PSO 静态缓存，
-                                // 不再误置 `built_static_ok = false` 导致跨 PSO 反复失效。
                                 if built_static_ok {
                                     if let Some((tgt, ep, mip_def)) =
                                         crate::descriptor::host::peek_list_view_resolved(w)
@@ -6477,18 +7719,37 @@ impl State {
                             if let Some(view) = crate::descriptor::view_words(w) {
                                 let prev = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((depth_before.0, false));
-                                let (_, cached_entry) = readable_and_cache(list, u.kind, w, &view);
+                                let out = self.readable_and_cache(list, u.kind, w, &view);
                                 let hit = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((depth_before.0, prev || hit));
-                                self.note_srv_readable(w, depth_before.0, list.write_epoch(), hit);
+                                let ep_side = if out.is_buffer {
+                                    list.buf_epoch()
+                                } else {
+                                    list.write_epoch()
+                                };
+                                self.note_srv_readable(
+                                    w,
+                                    depth_before.0,
+                                    ep_side,
+                                    out.is_buffer,
+                                    out.is_depth,
+                                    hit,
+                                );
                                 if track_bit {
-                                    slow_srv_ready_mask |= 1u64 << k;
-                                    if hit {
-                                        slow_srv_depth_mask |= 1u64 << k;
+                                    if out.is_buffer {
+                                        slow_buf_ready.set(k);
+                                    } else {
+                                        if out.is_depth {
+                                            slow_has_depth_tex = true;
+                                        }
+                                        slow_tex_ready.set(k);
+                                        if hit {
+                                            slow_tex_depth.set(k);
+                                        }
                                     }
                                 }
                                 if built_static_ok {
-                                    if let Some(ce) = cached_entry {
+                                    if let Some(ce) = out.cached {
                                         built_static.push(ce);
                                     } else {
                                         built_static_ok = false;
@@ -6496,7 +7757,7 @@ impl State {
                                 }
                             } else {
                                 if track_bit {
-                                    slow_srv_ready_mask |= 1u64 << k;
+                                    slow_buf_ready.set(k);
                                 }
                                 built_static_ok = false;
                             }
@@ -6510,22 +7771,29 @@ impl State {
                             } else {
                                 false
                             };
-                            let (act, cached_entry) = readable_and_cache(list, u.kind, w, &view);
+                            let out = self.readable_and_cache(list, u.kind, w, &view);
                             if track_bit {
                                 let hit = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((depth_before.0, prev || hit));
-                                slow_srv_ready_mask |= 1u64 << k;
-                                if hit {
-                                    slow_srv_depth_mask |= 1u64 << k;
+                                if out.is_buffer {
+                                    slow_buf_ready.set(k);
+                                } else {
+                                    if out.is_depth {
+                                        slow_has_depth_tex = true;
+                                    }
+                                    slow_tex_ready.set(k);
+                                    if hit {
+                                        slow_tex_depth.set(k);
+                                    }
                                 }
                             }
-                            if let Some(act) = act {
+                            if let Some(act) = out.uav {
                                 collected_uavs.push(act);
                             } else if u.kind == ResourceType::Uav {
                                 uavs_ok = false;
                             }
                             if built_static_ok {
-                                if let Some(ce) = cached_entry {
+                                if let Some(ce) = out.cached {
                                     built_static.push(ce);
                                 } else {
                                     built_static_ok = false;
@@ -6533,7 +7801,7 @@ impl State {
                             }
                         } else {
                             if track_bit {
-                                slow_srv_ready_mask |= 1u64 << k;
+                                slow_buf_ready.set(k);
                             }
                             if u.kind == ResourceType::Uav {
                                 uavs_ok = false;
@@ -6549,7 +7817,12 @@ impl State {
                     }
                     let w = read_cached(k, u64::from(k) * 32);
                     if w[0] == crate::descriptor::VIEW_TAG
-                        && let Some(hit) = self.srv_readable_hit(w, depth_before.0, list.write_epoch())
+                        && let Some((hit, _, _)) = self.srv_readable_hit(
+                            w,
+                            depth_before.0,
+                            list.buf_epoch(),
+                            list.write_epoch(),
+                        )
                     {
                         if hit {
                             TESTED_DEPTH.set((depth_before.0, true));
@@ -6562,35 +7835,41 @@ impl State {
                         if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                             let prev = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, false));
-                            readable(list, kind, &view);
+                            let (is_buf, is_dep) = self.readable(list, kind, &view);
                             let hit = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
-                            self.note_srv_readable(w, depth_before.0, list.write_epoch(), hit);
+                            let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
+                            self.note_srv_readable(w, depth_before.0, ep_side, is_buf, is_dep, hit);
                         } else {
-                            readable(list, kind, &view);
+                            let _ = self.readable(list, kind, &view);
                         }
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
                 if ready_once() && let Some(known) = self.fresh_tables.get_mut(&key) {
-                    let epoch = list.write_epoch();
-                    if known.srv_epoch != epoch || known.srv_ready_depth != depth_before.0 {
-                        known.reset_srv_state(epoch, depth_before.0);
+                    let buf_ep = list.buf_epoch();
+                    let tex_ep = list.write_epoch();
+                    known.commit_buf_srv(cur_buf_ep, buf_ep, false, slow_buf_ready);
+                    known.commit_tex_srv(
+                        cur_tex_ep,
+                        tex_ep,
+                        depth_before.0,
+                        false,
+                        slow_tex_ready,
+                        slow_tex_depth,
+                        slow_has_depth_tex,
+                    );
+                    if group.has_high_srv
+                        && fresh_table_can_commit_srv_mask(cur_buf_ep, buf_ep, false)
+                        && fresh_table_can_commit_srv_mask(cur_tex_ep, tex_ep, false)
+                    {
+                        known.note_high_srv(buf_ep, tex_ep, reader, static_depth);
                     }
-                    if fresh_table_can_commit_srv_mask(cur_epoch, epoch, false) {
-                        known.srv_ready_mask |= slow_srv_ready_mask;
-                        known.srv_depth_hit_mask |= slow_srv_depth_mask;
-                        if group.has_high_srv
-                            && known.srv_ready_high.len() < 16
-                            && !known.srv_ready_high.iter().any(|(r, _)| *r == reader)
-                        {
-                            known.srv_ready_high.push((reader, static_depth));
-                        }
-                    }
-                    if uavs_ok {
-                        known.uav_plan = plan_slot;
-                        known.uavs = Some(collected_uavs);
+                    if uavs_ok && group.has_uav {
+                        let cold = known.cold_mut();
+                        cold.uav_plan = plan_slot;
+                        cold.uavs = Some(collected_uavs);
                     }
                     if static_cache_valid && let Some(cached) = cached_static {
                         known.put_static_plan(plan_slot, cached);
@@ -6616,558 +7895,83 @@ impl State {
                 first
             };
             let mut fresh_entry = FreshTable::new_on_miss(first, table);
-            // The title's own slots of this table: what the draw reads of
-            // them it brings up to date here, in the dynamic slots.
-            let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            let title_first = heap.index(table).filter(|tf| tf + n <= host.count());
             let cur_frame = crate::frame::current();
-            // They are such a table's, whatever they hold. (Of a big one,
-            // which may lie over slots shaders pick by index, only the ones
-            // the shader names.)
             if let Some(title) = title_first {
                 let _p2_dyn = crate::phase2_prof::span(crate::phase2_prof::t::TBL_DYN);
                 if n <= 64 {
                     host.slots_tabled(title, n, cur_frame);
-                } else {
-                    for k in (0..n).filter(|&k| group.entry(k).is_some()) {
+                } else if !group.has_high_used {
+                    group.used_mask.for_each(|k| host.slots_tabled(title + k, 1, cur_frame));
+                    for &k in selected.iter() {
                         host.slots_tabled(title + k, 1, cur_frame);
                     }
-                }
-            }
-            let list_views = crate::descriptor::host::list_views();
-            let mut copy_batch = crate::descriptor::host::CopyBatch::new();
-            let port_cbv_on = crate::port_cbv::on();
-            let recording_id = list.recording_id();
-            let ep_before = list.write_epoch();
-            let depth_before = TESTED_DEPTH.get();
-            TESTED_DEPTH.set((depth_before.0, false));
-            struct MissAcc {
-                static_depth_hit: bool,
-                collected_uavs: Vec<UavAction>,
-                uavs_ok: bool,
-                tex_mask: u64,
-                tex_high: Vec<u32>,
-                srv_ready_mask: u64,
-                srv_depth_mask: u64,
-                selected_uav_ran: bool,
-            }
-            let mut acc = MissAcc {
-                static_depth_hit: false,
-                collected_uavs: Vec::new(),
-                uavs_ok: true,
-                tex_mask: 0,
-                tex_high: Vec::new(),
-                srv_ready_mask: 0,
-                srv_depth_mask: 0,
-                selected_uav_ran: false,
-            };
-            let run_fallback = |this: &mut Self,
-                                k: u32,
-                                index: u32,
-                                words: [u32; 3],
-                                used_kind: Option<ResourceType>,
-                                is_selected: bool,
-                                acc: &mut MissAcc| {
-                match crate::descriptor::view_from_words(words) {
-                    Some(View::Constant(address, size)) => {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
-                        if !crate::port_cbv::on() {
-                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
-                        } else if !crate::port_cbv::in_place_on() {
-                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PLACE_OFF);
-                        }
-                        if crate::port_cbv::in_place_on() {
-                            let smode = crate::port_cbv::shadow_mode();
-                            let matched = match crate::shadow::find(address, u64::from(size)) {
-                                None => {
-                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_FIND_NONE);
-                                    None
-                                }
-                                Some(s) => {
-                                    let ok = if s.in_place() {
-                                        true
-                                    } else if smode == 0 {
-                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_INPLACE_SM0);
-                                        false
-                                    } else if !s.carded() {
-                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_CARDED);
-                                        false
-                                    } else if smode == 1 {
-                                        true
-                                    } else if s.is_gpu_written_in(address, u64::from(size)) {
-                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_GPU_WRITTEN);
-                                        false
-                                    } else {
-                                        true
-                                    };
-                                    ok.then_some(s)
-                                }
-                            };
-                            match matched {
-                                Some(shadow) => {
-                                    let gpu = shadow.gpu(address);
-                                    let offset = shadow.offset(address);
-                                    let width = shadow.width();
-                                    if host.constant_raw_at_known(index, &shadow.buffer, gpu, offset, width, size) {
-                                        if shadow.in_place() {
-                                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
-                                            crate::port_cbv::in_place(size);
-                                        } else {
-                                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
-                                            crate::phase2_prof::inc_by(
-                                                crate::phase2_prof::c::CBV_OK_SHADOW_BYTES,
-                                                u64::from(size),
-                                            );
-                                            this.refresh_cbv_pages(list, &shadow, address, size);
-                                            crate::port_cbv::shadow_direct(size);
-                                        }
-                                        return;
-                                    }
-                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
-                                    crate::port_cbv::copied(false);
-                                }
-                                None => crate::port_cbv::copied(true),
-                            }
-                        }
-                        this.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
-                    }
-                    Some(view) => {
-                        {
-                            let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
-                            host.make_at(index, &view);
-                        }
-                        let kind = used_kind.or_else(|| is_selected.then_some(()).and_then(|_| view_kind(&view)));
-                        if let Some(kind) = kind {
-                            let prev = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((depth_before.0, false));
-                            let (act, _) = readable_and_cache(list, kind, [0; 3], &view);
-                            let hit = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((depth_before.0, prev || hit));
-                            if hit && used_kind.is_some() {
-                                acc.static_depth_hit = true;
-                            }
-                            if used_kind == Some(ResourceType::Srv)
-                                && k < 64
-                                && (group.srv_mask & (1u64 << k)) != 0
-                            {
-                                acc.srv_ready_mask |= 1u64 << k;
-                                if hit {
-                                    acc.srv_depth_mask |= 1u64 << k;
-                                }
-                            }
-                            if kind == ResourceType::Uav {
-                                if used_kind.is_some() {
-                                    if let Some(a) = act {
-                                        acc.collected_uavs.push(a);
-                                    } else {
-                                        acc.uavs_ok = false;
-                                    }
-                                } else if is_selected {
-                                    acc.selected_uav_ran = true;
-                                }
-                            }
-                        }
-                        let is_tex = crate::descriptor::host::is_texture_view(&view);
-                        if is_tex {
-                            if k < 64 {
-                                acc.tex_mask |= 1u64 << k;
-                            } else {
-                                acc.tex_high.push(k);
-                            }
-                        }
-                        if let Some(title) = title_first
-                            && is_tex
-                        {
-                            host.texture_slot_tabled(title + k, kind.is_some());
-                            if kind.is_some() {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
-                            }
-                        }
-                    }
-                    None => {
-                        {
-                            let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
-                            host.make_null(index);
-                        }
-                        if let Some(uk) = used_kind {
-                            once!(slot, "a table entry without a view");
-                            if uk == ResourceType::Uav {
-                                acc.uavs_ok = false;
-                            } else if uk == ResourceType::Srv
-                                && k < 64
-                                && (group.srv_mask & (1u64 << k)) != 0
-                            {
-                                acc.srv_ready_mask |= 1u64 << k;
-                            }
-                        }
-                    }
-                }
-            };
-            // 整表循环外单次借用跨帧 `LIST_VIEWS`，分两遍执行：
-            // Pass 1 用单次表级 `DRAW_LISTED` span 集中完成全部槽位描述符拷贝入批（砍掉逐槽 `Instant::now()`），
-            // Pass 2 按精确槽序 `0..n` 仅处理需后置准备的槽位，零额外 `ListViews` 查找与二次 `ResolvedTarget::clone`。
-            crate::descriptor::host::with_list_views(list_views, |views| {
-                if let Some(v) = views {
-                    let can_fast_epoch = !group.has_uav && selected.is_empty();
-                    // `!can_fast_epoch` 时传入哨兵 `u64::MAX`（永不等于真实 `write_epoch`），
-                    // 确保 `make_listed_slot` 对 SRV 与 `cbv_direct == 2` 均返回 `resolved` 供 Pass 2 使用。
-                    let pass1_epoch = if can_fast_epoch { ep_before } else { u64::MAX };
-                    let wgen = GPU_WRITE_GEN.get() as usize;
-                    LISTED_POST.with_borrow_mut(|post| {
-                        post.clear();
-                        {
-                            let _p2_li = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_LISTED);
-                            for k in 0..n {
-                                let index = first + k;
-                                let words = read_cached(k, u64::from(k) * 32);
-                                if !port_cbv_on
-                                    && let Some((address, size)) = crate::descriptor::inline_constant(words)
-                                {
-                                    post.push(SlotPost::InlineConstant { index, address, size });
-                                    continue;
-                                }
-                                let used_kind = group.entry(k).map(|u| u.kind);
-                                let is_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
-                                if words[0] == crate::descriptor::VIEW_TAG {
-                                    // `FreshTable::static_plans` 改为首次跨 `write_epoch`/多 PSO 命中时惰性构建：
-                                    // miss 阶段不预构造静态缓存，放开 Pass-1 零克隆快路径并省去单次表无谓 `Vec` 分配。
-                                    match host.make_listed_slot(
-                                        v,
-                                        words,
-                                        index,
-                                        recording_id,
-                                        pass1_epoch,
-                                        depth_before.0,
-                                        wgen,
-                                        used_kind,
-                                        is_selected,
-                                        &mut copy_batch,
-                                        |res| self.keep_dynamic_resource(res),
-                                    ) {
-                                        crate::descriptor::host::ListedOutcome::Hit {
-                                            slot_idx,
-                                            listed,
-                                            resolved,
-                                        } => {
-                                            if listed.cbv_direct == 1 {
-                                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
-                                                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
-                                                crate::port_cbv::in_place(listed.cbv_size);
-                                                continue;
-                                            }
-                                            if listed.texture {
-                                                if k < 64 {
-                                                    acc.tex_mask |= 1u64 << k;
-                                                } else {
-                                                    acc.tex_high.push(k);
-                                                }
-                                            }
-                                            if listed.cbv_direct == 0
-                                                && can_fast_epoch
-                                                && listed.kind != Some(victory_shader::native::ResourceType::Cbv)
-                                            {
-                                                let eff_kind = used_kind
-                                                    .or_else(|| is_selected.then_some(()).and(listed.kind));
-                                                let srv_ready_hit = eff_kind == Some(ResourceType::Srv)
-                                                    && listed.ready.0 == recording_id
-                                                    && listed.ready.1 == pass1_epoch
-                                                    && listed.ready.2 == depth_before.0;
-                                                let tabled_ok = !listed.texture
-                                                    || title_first.is_none_or(|tf| {
-                                                        listed.tabled
-                                                            == Some((cur_frame, heap_ptr, tf + k, eff_kind.is_some()))
-                                                            && (eff_kind.is_none()
-                                                                || host.is_quick_made(tf + k, words))
-                                                    });
-                                                if pass1_can_skip_post(
-                                                    listed.cbv_direct,
-                                                    can_fast_epoch,
-                                                    listed.kind,
-                                                    eff_kind,
-                                                    srv_ready_hit,
-                                                    tabled_ok,
-                                                ) {
-                                                    if srv_ready_hit {
-                                                        if listed.ready.3 {
-                                                            TESTED_DEPTH.set((depth_before.0, true));
-                                                            if used_kind.is_some() {
-                                                                acc.static_depth_hit = true;
-                                                            }
-                                                        }
-                                                        if used_kind == Some(ResourceType::Srv)
-                                                            && k < 64
-                                                            && (group.srv_mask & (1u64 << k)) != 0
-                                                        {
-                                                            acc.srv_ready_mask |= 1u64 << k;
-                                                            if listed.ready.3 {
-                                                                acc.srv_depth_mask |= 1u64 << k;
-                                                            }
-                                                        }
-                                                    }
-                                                    continue;
-                                                }
-                                            }
-                                            post.push(SlotPost::ListedHit {
-                                                k,
-                                                slot_idx,
-                                                words,
-                                                listed,
-                                                resolved,
-                                                used_kind,
-                                                is_selected,
-                                            });
-                                        }
-                                        crate::descriptor::host::ListedOutcome::ConstantCopy {
-                                            address,
-                                            size,
-                                            shadow_absent,
-                                        } => {
-                                            post.push(SlotPost::ConstantCopy {
-                                                index,
-                                                address,
-                                                size,
-                                                shadow_absent,
-                                            });
-                                        }
-                                        crate::descriptor::host::ListedOutcome::Fallback => {
-                                            post.push(SlotPost::Fallback {
-                                                k,
-                                                index,
-                                                words,
-                                                used_kind,
-                                                is_selected,
-                                            });
-                                        }
-                                    }
-                                } else {
-                                    post.push(SlotPost::Fallback {
-                                        k,
-                                        index,
-                                        words,
-                                        used_kind,
-                                        is_selected,
-                                    });
-                                }
-                            }
-                        }
-
-                        for item in post.drain(..) {
-                            match item {
-                                SlotPost::ListedHit {
-                                    k,
-                                    slot_idx,
-                                    words,
-                                    mut listed,
-                                    resolved,
-                                    used_kind,
-                                    is_selected,
-                                } => {
-                                    if listed.cbv_direct == 2 {
-                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_SHADOW_DIRECT);
-                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
-                                        crate::phase2_prof::inc_by(
-                                            crate::phase2_prof::c::CBV_OK_SHADOW_BYTES,
-                                            u64::from(listed.cbv_size),
-                                        );
-                                        let epoch = list.write_epoch();
-                                        let wgen_now = GPU_WRITE_GEN.get() as usize;
-                                        if listed.ready.0 != recording_id
-                                            || listed.ready.1 != epoch
-                                            || listed.ready.2 != wgen_now
-                                        {
-                                            if let Some(crate::descriptor::host::ResolvedTarget::Buffer {
-                                                shadow,
-                                                address,
-                                                len,
-                                            }) = resolved
-                                                && let Some(sh) = shadow.upgrade()
-                                            {
-                                                self.refresh_cbv_pages(list, &sh, address, len as u32);
-                                            }
-                                            listed.ready = (recording_id, epoch, wgen_now, false);
-                                            v.update_listed_at(slot_idx, words, listed);
-                                        }
-                                        crate::port_cbv::shadow_direct(listed.cbv_size);
-                                        continue;
-                                    }
-                                    if listed.kind == Some(victory_shader::native::ResourceType::Cbv) {
-                                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_LISTED_COPY);
-                                    }
-                                    let kind = used_kind
-                                        .or_else(|| is_selected.then_some(()).and(listed.kind));
-                                    let was = (listed.ready, listed.tabled);
-                                    if let Some(kind) = kind {
-                                        if kind == ResourceType::Srv {
-                                            let cur_ep = list.write_epoch();
-                                            let srv_hit = if listed.ready.0 == recording_id
-                                                && listed.ready.1 == cur_ep
-                                                && listed.ready.2 == depth_before.0
-                                            {
-                                                if listed.ready.3 {
-                                                    TESTED_DEPTH.set((depth_before.0, true));
-                                                    if used_kind.is_some() {
-                                                        acc.static_depth_hit = true;
-                                                    }
-                                                }
-                                                Some(listed.ready.3)
-                                            } else if let Some(hit) =
-                                                self.srv_readable_hit(words, depth_before.0, cur_ep)
-                                            {
-                                                if hit {
-                                                    TESTED_DEPTH.set((depth_before.0, true));
-                                                    if used_kind.is_some() {
-                                                        acc.static_depth_hit = true;
-                                                    }
-                                                }
-                                                listed.ready = (recording_id, cur_ep, depth_before.0, hit);
-                                                Some(hit)
-                                            } else if let Some(target) = resolved.as_ref() {
-                                                let prev = TESTED_DEPTH.get().1;
-                                                TESTED_DEPTH.set((depth_before.0, false));
-                                                let _ = readable_resolved(list, kind, target);
-                                                let hit = TESTED_DEPTH.get().1;
-                                                TESTED_DEPTH.set((depth_before.0, prev || hit));
-                                                if hit && used_kind.is_some() {
-                                                    acc.static_depth_hit = true;
-                                                }
-                                                let ep = list.write_epoch();
-                                                listed.ready = (recording_id, ep, depth_before.0, hit);
-                                                self.note_srv_readable(words, depth_before.0, ep, hit);
-                                                Some(hit)
-                                            } else if can_fast_epoch
-                                                && listed.ready.0 == recording_id
-                                                && listed.ready.1 == pass1_epoch
-                                                && listed.ready.2 == depth_before.0
-                                            {
-                                                if listed.ready.3 {
-                                                    TESTED_DEPTH.set((depth_before.0, true));
-                                                    if used_kind.is_some() {
-                                                        acc.static_depth_hit = true;
-                                                    }
-                                                }
-                                                Some(listed.ready.3)
-                                            } else {
-                                                None
-                                            };
-                                            if let Some(hit) = srv_hit
-                                                && used_kind == Some(ResourceType::Srv)
-                                                && k < 64
-                                                && (group.srv_mask & (1u64 << k)) != 0
-                                            {
-                                                acc.srv_ready_mask |= 1u64 << k;
-                                                if hit {
-                                                    acc.srv_depth_mask |= 1u64 << k;
-                                                }
-                                            }
-                                        } else if let Some(target) = resolved.as_ref() {
-                                            if let Some(act) = readable_resolved(list, kind, target) {
-                                                if kind == ResourceType::Uav {
-                                                    if used_kind.is_some() {
-                                                        acc.collected_uavs.push(act);
-                                                    } else if is_selected {
-                                                        acc.selected_uav_ran = true;
-                                                    }
-                                                }
-                                            } else if kind == ResourceType::Uav {
-                                                if used_kind.is_some() {
-                                                    acc.uavs_ok = false;
-                                                } else if is_selected {
-                                                    acc.selected_uav_ran = true;
-                                                }
-                                            }
-                                        } else if kind == ResourceType::Uav {
-                                            if used_kind.is_some() {
-                                                acc.uavs_ok = false;
-                                            } else if is_selected {
-                                                acc.selected_uav_ran = true;
-                                            }
-                                        }
-                                    }
-                                    if let Some(title) = title_first
-                                        && listed.texture
-                                    {
-                                        let tabled_key = (cur_frame, heap_ptr, title + k, kind.is_some());
-                                        let already_tabled = listed.tabled == Some(tabled_key)
-                                            && (kind.is_none() || host.is_quick_made(title + k, words));
-                                        if !already_tabled {
-                                            let _p2_ma = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MIR_AFTER);
-                                            listed.tabled = Some(tabled_key);
-                                            host.texture_slot_tabled(title + k, kind.is_some());
-                                            if kind.is_some() {
-                                                host.mirror_listed_after(
-                                                    list,
-                                                    title + k,
-                                                    table + u64::from(k) * 32,
-                                                    words,
-                                                    v,
-                                                    Some(slot_idx),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    if was != (listed.ready, listed.tabled) {
-                                        v.update_listed_at(slot_idx, words, listed);
-                                    }
-                                }
-                                SlotPost::InlineConstant { index, address, size } => {
-                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
-                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
-                                    self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
-                                }
-                                SlotPost::ConstantCopy { index, address, size, shadow_absent } => {
-                                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
-                                    if crate::port_cbv::in_place_on() {
-                                        crate::port_cbv::copied(shadow_absent);
-                                    }
-                                    self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
-                                }
-                                SlotPost::Fallback { k, index, words, used_kind, is_selected } => {
-                                    run_fallback(self, k, index, words, used_kind, is_selected, &mut acc);
-                                }
-                            }
-                        }
-                    });
                 } else {
-                    for k in 0..n {
-                        let index = first + k;
-                        let words = read_cached(k, u64::from(k) * 32);
-                        if !port_cbv_on
-                            && let Some((address, size)) = crate::descriptor::inline_constant(words)
-                        {
-                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
-                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
-                            self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
-                            continue;
-                        }
-                        let used_kind = group.entry(k).map(|u| u.kind);
-                        let is_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
-                        run_fallback(self, k, index, words, used_kind, is_selected, &mut acc);
+                    for u in entries {
+                        host.slots_tabled(title + u.table_offset_dwords / 8, 1, cur_frame);
                     }
                 }
-            });
-            {
-                let _p2_fl = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FLUSH);
-                host.flush_copy_batch(&mut copy_batch);
             }
-            let table_depth = TESTED_DEPTH.get().1;
-            TESTED_DEPTH.set((depth_before.0, depth_before.1 || table_depth));
-            // 首次 miss 结束时填充 `FreshTable` 并单次插入 `self.fresh_tables`（免二次哈希查找；
-            // `static_plans` 保持空，延迟到真正发生跨 `write_epoch`/UAV/高位 SRV 命中时按需构建）。
+            let buf_ep_before = list.buf_epoch();
+            let tex_ep_before = list.write_epoch();
+            let depth_before_val = TESTED_DEPTH.get().0;
+            let populate_mask = lazy_eligible.then_some(want_mask);
+            let acc = self.populate_fresh_slots(
+                list,
+                host,
+                heap_ptr,
+                table,
+                title_first,
+                cur_frame,
+                first,
+                n,
+                group,
+                &selected,
+                populate_mask,
+                &read_cached,
+                buf_ep_before,
+                tex_ep_before,
+                true,
+            );
+            if let Some(mask) = populate_mask {
+                fresh_entry.populated_mask = mask;
+                fresh_entry.populated_all = false;
+            } else {
+                fresh_entry.populated_mask = SlotMask::from_range(n);
+                fresh_entry.populated_all = true;
+            }
             fresh_entry.tex_mask = acc.tex_mask;
-            fresh_entry.tex_high = acc.tex_high;
+            if !acc.tex_high.is_empty() {
+                fresh_entry.cold_mut().tex_high = acc.tex_high;
+            }
             if ready_once() {
-                let ep_after = list.write_epoch();
-                fresh_entry.srv_epoch = ep_after;
-                fresh_entry.srv_ready_depth = depth_before.0;
-                if fresh_table_can_commit_srv_mask(ep_before, ep_after, acc.selected_uav_ran) {
-                    fresh_entry.srv_ready_mask = acc.srv_ready_mask;
-                    fresh_entry.srv_depth_hit_mask = acc.srv_depth_mask;
-                    if group.has_high_srv {
-                        fresh_entry.srv_ready_high.push((reader, acc.static_depth_hit));
-                    }
+                let buf_ep_after = list.buf_epoch();
+                let tex_ep_after = list.write_epoch();
+                fresh_entry.commit_buf_srv(
+                    buf_ep_before,
+                    buf_ep_after,
+                    acc.selected_uav_ran,
+                    acc.buf_srv_ready_mask,
+                );
+                fresh_entry.commit_tex_srv(
+                    tex_ep_before,
+                    tex_ep_after,
+                    depth_before_val,
+                    acc.selected_uav_ran,
+                    acc.tex_srv_ready_mask,
+                    acc.tex_srv_depth_mask,
+                    acc.has_depth_tex,
+                );
+                if group.has_high_srv
+                    && fresh_table_can_commit_srv_mask(buf_ep_before, buf_ep_after, acc.selected_uav_ran)
+                    && fresh_table_can_commit_srv_mask(tex_ep_before, tex_ep_after, acc.selected_uav_ran)
+                {
+                    fresh_entry.note_high_srv(buf_ep_after, tex_ep_after, reader, acc.static_depth_hit);
                 }
-                if acc.uavs_ok {
-                    fresh_entry.uav_plan = plan_slot;
-                    fresh_entry.uavs = Some(acc.collected_uavs);
+                if acc.uavs_ok && group.has_uav {
+                    let cold = fresh_entry.cold_mut();
+                    cold.uav_plan = plan_slot;
+                    cold.uavs = Some(acc.collected_uavs);
                 }
             }
             self.fresh_tables.insert(key, fresh_entry);
@@ -7175,6 +7979,233 @@ impl State {
         }
         crate::host::flush_retired_tls();
         made
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_cached_static_entry_info(
+        &mut self,
+        list: &HostList,
+        entry: &CachedStaticEntry,
+        tested_depth: usize,
+        delta_depth_hit: &mut bool,
+        add_buf_ready: &mut SlotMask,
+        add_tex_ready: &mut SlotMask,
+        add_tex_depth: &mut SlotMask,
+        add_has_depth_tex: &mut bool,
+        k: u32,
+        cur_buf_ep: u64,
+        cur_tex_ep: u64,
+        buf_ep_ok: &mut bool,
+        tex_ep_ok: &mut bool,
+    ) -> Option<(bool, bool, bool)> {
+        let prev = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((tested_depth, false));
+        let Some((_, is_buf, is_dep)) = self.replay_cached_static_entry(list, entry) else {
+            TESTED_DEPTH.set((tested_depth, prev));
+            return None;
+        };
+        let hit = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((tested_depth, prev || hit));
+        let buf_after = list.buf_epoch();
+        let tex_after = list.write_epoch();
+        let ep_side = if is_buf { buf_after } else { tex_after };
+        self.note_srv_readable(entry.words, tested_depth, ep_side, is_buf, is_dep, hit);
+        if hit {
+            *delta_depth_hit = true;
+        }
+        if is_buf {
+            if buf_after == cur_buf_ep {
+                add_buf_ready.set(k);
+            } else {
+                *buf_ep_ok = false;
+            }
+        } else if tex_after == cur_tex_ep {
+            if is_dep {
+                *add_has_depth_tex = true;
+            }
+            add_tex_ready.set(k);
+            if hit {
+                add_tex_depth.set(k);
+            }
+        } else {
+            *tex_ep_ok = false;
+        }
+        Some((is_buf, is_dep, hit))
+    }
+
+    /// 重放 `FreshTable` 缓存的静态 SRV/UAV 条目；任一校验失效返回 `None` 走回退重解析。
+    /// 返回 `Some((uav_action, is_buffer, is_depth))`。
+    fn replay_cached_static_entry(
+        &mut self,
+        list: &HostList,
+        entry: &CachedStaticEntry,
+    ) -> Option<(Option<UavAction>, bool, bool)> {
+        match validate_cached_static_target(entry)? {
+            ValidCachedTarget::Buffer { shadow: sh, address, len } => {
+                let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
+                self.refresh_shadow(list, &sh, address, len);
+                if entry.kind == ResourceType::Uav {
+                    replay_buffer_uav(list, &sh, address, len);
+                    Some((
+                        Some(UavAction::Buffer {
+                            shadow: std::sync::Arc::downgrade(&sh),
+                            address,
+                            len,
+                        }),
+                        true,
+                        false,
+                    ))
+                } else {
+                    Some((None, true, false))
+                }
+            }
+            ValidCachedTarget::Texture { resource, first_mip, unordered, is_depth } => {
+                let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
+                if !unordered && entry.kind == ResourceType::Srv {
+                    readable_texture_srv(list, resource, first_mip);
+                    Some((None, false, is_depth))
+                } else if unordered && entry.kind == ResourceType::Uav {
+                    replay_texture_uav(list, resource);
+                    Some((Some(UavAction::Texture(resource)), false, is_depth))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// 利用 `ListViews` Pass 1 单次升级后的瞬态目标执行读取/写入准备（零二次 `Weak::upgrade()`）。
+    fn readable_resolved_use(
+        &mut self,
+        list: &HostList,
+        kind: ResourceType,
+        target: &crate::descriptor::host::ResolvedUse,
+    ) -> Option<UavAction> {
+        let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
+        match target {
+            crate::descriptor::host::ResolvedUse::Buffer { shadow, address, len } => {
+                self.refresh_shadow(list, shadow, *address, *len);
+                if kind == ResourceType::Uav {
+                    replay_buffer_uav(list, shadow, *address, *len);
+                    return Some(UavAction::Buffer {
+                        shadow: std::sync::Arc::downgrade(shadow),
+                        address: *address,
+                        len: *len,
+                    });
+                }
+                None
+            }
+            crate::descriptor::host::ResolvedUse::Texture { resource, first_mip, unordered } => {
+                if !*unordered && kind == ResourceType::Srv {
+                    readable_texture_srv(list, *resource, *first_mip);
+                    None
+                } else if *unordered && kind == ResourceType::Uav {
+                    replay_texture_uav(list, *resource);
+                    Some(UavAction::Texture(*resource))
+                } else {
+                    None
+                }
+            }
+            crate::descriptor::host::ResolvedUse::None => None,
+        }
+    }
+
+    /// 执行完整 `readable` 准备，返回 `(is_buffer, is_depth)`。
+    fn readable(&mut self, list: &HostList, kind: ResourceType, view: &View) -> (bool, bool) {
+        let out = self.readable_and_cache(list, kind, [0; 3], view);
+        (out.is_buffer, out.is_depth)
+    }
+
+    /// 执行完整 `readable` 准备，并顺带返回可供 `FreshTable` 复用的 [`CachedStaticEntry`] 及 `(is_buffer, is_depth)`。
+    fn readable_and_cache(
+        &mut self,
+        list: &HostList,
+        kind: ResourceType,
+        words: [u32; 3],
+        view: &View,
+    ) -> ReadableOutcome {
+        let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
+        let placed = crate::descriptor::host::placed_texture(view);
+        let view = placed.as_ref().unwrap_or(view);
+        let want_cache = words[0] == crate::descriptor::VIEW_TAG;
+        let buf_epoch_before = if want_cache {
+            crate::descriptor::host::buffer_lookup_addr(view)
+                .map(|addr| (addr, crate::shadow::buffer_epochs(addr)))
+        } else {
+            None
+        };
+        let mut uav_action = None;
+        let mut cached_target = None;
+        let mut is_buffer = false;
+        let mut is_depth = false;
+        if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+            is_buffer = true;
+            self.refresh_shadow(list, &shadow, address, len);
+            if kind == ResourceType::Uav {
+                replay_buffer_uav(list, &shadow, address, len);
+                uav_action = Some(UavAction::Buffer {
+                    shadow: std::sync::Arc::downgrade(&shadow),
+                    address,
+                    len,
+                });
+            }
+            if let Some((lookup_addr, epochs)) = buf_epoch_before {
+                cached_target = Some(CachedStaticTarget::Buffer {
+                    shadow: std::sync::Arc::downgrade(&shadow),
+                    address,
+                    len,
+                    lookup_addr,
+                    epochs,
+                });
+            }
+        }
+        match (view, kind) {
+            (View::Shader(resource, _), ResourceType::Srv) if !is_buffer => {
+                let first = match (&placed, view) {
+                    (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                    _ => 0,
+                };
+                is_depth = crate::resource::is_depth(*resource as This);
+                readable_texture_srv(list, *resource, first);
+                if want_cache && cached_target.is_none() {
+                    let mip_deferred = placed.is_some()
+                        && crate::resource::made_copy(*resource as This).is_some_and(|c| c.base > first);
+                    if !mip_deferred {
+                        cached_target = Some(CachedStaticTarget::Texture {
+                            resource: *resource,
+                            first_mip: first,
+                            unordered: false,
+                            is_depth,
+                            epoch: crate::resource::tex_desc_epoch(*resource),
+                        });
+                    }
+                }
+            }
+            (View::Unordered(resource, _, _), ResourceType::Uav) if !is_buffer => {
+                is_depth = crate::resource::is_depth(*resource as This);
+                replay_texture_uav(list, *resource);
+                if uav_action.is_none() {
+                    uav_action = Some(UavAction::Texture(*resource));
+                }
+                if want_cache && cached_target.is_none() {
+                    cached_target = Some(CachedStaticTarget::Texture {
+                        resource: *resource,
+                        first_mip: 0,
+                        unordered: true,
+                        is_depth,
+                        epoch: crate::resource::tex_desc_epoch(*resource),
+                    });
+                }
+            }
+            _ => {}
+        }
+        let cached = cached_target.map(|target| CachedStaticEntry { kind, words, target });
+        ReadableOutcome {
+            uav: uav_action,
+            cached,
+            is_buffer,
+            is_depth,
+        }
     }
 
     /// The first draws, at debug level: what they bind and read
@@ -7998,6 +9029,27 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+#[derive(Default)]
+struct PopulateAcc {
+    static_depth_hit: bool,
+    has_depth_tex: bool,
+    collected_uavs: Vec<UavAction>,
+    uavs_ok: bool,
+    tex_mask: SlotMask,
+    tex_high: Vec<u32>,
+    buf_srv_ready_mask: SlotMask,
+    tex_srv_ready_mask: SlotMask,
+    tex_srv_depth_mask: SlotMask,
+    selected_uav_ran: bool,
+}
+
+struct ReadableOutcome {
+    uav: Option<UavAction>,
+    cached: Option<CachedStaticEntry>,
+    is_buffer: bool,
+    is_depth: bool,
+}
+
 /// `FreshTable` 中预解析的静态 UAV 重放动作（命中时仅重放 UAV，跳过全部静态 SRV）。
 #[derive(Clone)]
 enum UavAction {
@@ -8009,7 +9061,7 @@ enum UavAction {
     Texture(usize),
 }
 
-/// `FreshTable` 静态回退缓存的预解析目标与零锁失效凭证（`srv_epoch != write_epoch` 回退时直接复用，跳过 `view_words`/`placed_texture`/`buffer_copy`）。
+/// `FreshTable` 静态回退缓存的预解析目标与零锁失效凭证（跨代回退时直接复用，跳过 `view_words`/`placed_texture`/`buffer_copy`）。
 #[derive(Clone)]
 enum CachedStaticTarget {
     Buffer {
@@ -8023,6 +9075,7 @@ enum CachedStaticTarget {
         resource: usize,
         first_mip: u32,
         unordered: bool,
+        is_depth: bool,
         epoch: u64,
     },
 }
@@ -8052,12 +9105,17 @@ fn cached_entry_from_listed(
             crate::descriptor::host::ListViewEpoch::Buffer { address: lookup_addr, epochs },
         ) => CachedStaticTarget::Buffer { shadow, address, len, lookup_addr, epochs },
         (
-            crate::descriptor::host::ResolvedTarget::Texture { resource, first_mip, unordered },
+            crate::descriptor::host::ResolvedTarget::Texture {
+                resource,
+                first_mip,
+                unordered,
+                is_depth,
+            },
             crate::descriptor::host::ListViewEpoch::Texture { resource: ep_res, epoch },
         ) if resource == ep_res
             && ((kind == ResourceType::Srv && !unordered) || (kind == ResourceType::Uav && unordered)) =>
         {
-            CachedStaticTarget::Texture { resource, first_mip, unordered, epoch }
+            CachedStaticTarget::Texture { resource, first_mip, unordered, is_depth, epoch }
         }
         _ => return None,
     };
@@ -8076,6 +9134,7 @@ enum ValidCachedTarget {
         resource: usize,
         first_mip: u32,
         unordered: bool,
+        is_depth: bool,
     },
 }
 
@@ -8102,7 +9161,7 @@ fn validate_cached_static_target(entry: &CachedStaticEntry) -> Option<ValidCache
                 len: *len,
             })
         }
-        CachedStaticTarget::Texture { resource, first_mip, unordered, epoch } => {
+        CachedStaticTarget::Texture { resource, first_mip, unordered, is_depth, epoch } => {
             if crate::resource::tex_desc_epoch(*resource) != *epoch {
                 return None;
             }
@@ -8110,6 +9169,7 @@ fn validate_cached_static_target(entry: &CachedStaticEntry) -> Option<ValidCache
                 resource: *resource,
                 first_mip: *first_mip,
                 unordered: *unordered,
+                is_depth: *is_depth,
             })
         }
     }
@@ -8121,42 +9181,7 @@ fn cached_static_target_valid(entry: &CachedStaticEntry) -> bool {
     validate_cached_static_target(entry).is_some()
 }
 
-/// 重放 `FreshTable` 缓存的静态 SRV/UAV 条目；任一校验失效（视图释放/分片代变更/Shadow 已失效）返回 `None` 走回退重解析。
-/// 缓冲路径仅执行单次 `Weak::upgrade()` 并直接复用得到的 `Arc<Shadow>` 完成 `refresh`/UAV 重放。
-fn replay_cached_static_entry(list: &HostList, entry: &CachedStaticEntry) -> Option<Option<UavAction>> {
-    match validate_cached_static_target(entry)? {
-        ValidCachedTarget::Buffer { shadow: sh, address, len } => {
-            let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
-            sh.refresh(list, address, len);
-            if entry.kind == ResourceType::Uav {
-                replay_buffer_uav(list, &sh, address, len);
-                Some(Some(UavAction::Buffer {
-                    shadow: std::sync::Arc::downgrade(&sh),
-                    address,
-                    len,
-                }))
-            } else {
-                Some(None)
-            }
-        }
-        ValidCachedTarget::Texture { resource, first_mip, unordered } => {
-            let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
-            if !unordered && entry.kind == ResourceType::Srv {
-                readable_texture_srv(list, resource, first_mip);
-                Some(None)
-            } else if unordered && entry.kind == ResourceType::Uav {
-                replay_texture_uav(list, resource);
-                Some(Some(UavAction::Texture(resource)))
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// 判定 `FreshTable` miss 的 Pass 1 是否可直接快跳 Pass 2（零 `ResolvedTarget::clone`、零 `SlotPost` 入队）：
-/// 由于 `FreshTable::static_plans` 改为首次跨 `write_epoch`/多 PSO 命中时惰性构建，
-/// 无 UAV 且无动态索引的表内全部已就绪静态 SRV（及未使用槽）在 `tabled_ok` 成立时均可直接快跳。
+/// 判定 `FreshTable` miss 的 Pass 1 是否可直接快跳 Pass 2（零 `ResolvedUse` 构建、零 `SlotPost` 入队）。
 #[inline]
 fn pass1_can_skip_post(
     cbv_direct: u8,
@@ -8180,9 +9205,8 @@ fn fresh_table_needs_mirror_after(used_tex: bool, quick_tex_ready: bool) -> bool
     used_tex && !quick_tex_ready
 }
 
-/// 判定本表准备前后是否未发生任何 `write_epoch` 推进（含同表静态 UAV 或 `selected` 动态 UAV 改代）：
-/// 仅在 `!selected_uav_ran && ep_after == ep_before` 时允许提交 `srv_ready_mask` 跨 PSO 复用，
-/// 杜绝同表静态 UAV 推进 `write_epoch` 后将旧代 SRV 掩码误标到新代导致后续无 UAV PSO 漏屏障。
+/// 判定本表准备前后是否未发生代数推进（含同表静态 UAV 或 `selected` 动态 UAV 改代）：
+/// 仅在 `!selected_uav_ran && ep_after == ep_before` 时允许提交对应侧 SRV 掩码跨 PSO 复用。
 #[inline]
 fn fresh_table_can_commit_srv_mask(ep_before: u64, ep_after: u64, selected_uav_ran: bool) -> bool {
     !selected_uav_ran && ep_after == ep_before
@@ -8195,7 +9219,7 @@ enum SlotPost {
         slot_idx: u32,
         words: [u32; 3],
         listed: crate::descriptor::host::Listed,
-        resolved: Option<crate::descriptor::host::ResolvedTarget>,
+        resolved: Option<crate::descriptor::host::ResolvedUse>,
         used_kind: Option<ResourceType>,
         is_selected: bool,
     },
@@ -8224,54 +9248,81 @@ thread_local! {
     static LISTED_POST: std::cell::RefCell<Vec<SlotPost>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// `FreshTable` 罕见冷字段（仅当存在 `k >= 256` 高位槽、静态 UAV 或跨代静态缓存时按需装箱分配）。
+#[derive(Default)]
+struct FreshTableCold {
+    tex_high: Vec<u32>,
+    srv_ready_high_buf_ep: u64,
+    srv_ready_high_tex_ep: u64,
+    srv_ready_high: Vec<((usize, u8, usize, usize), bool)>,
+    uav_plan: (usize, u8),
+    uavs: Option<Vec<UavAction>>,
+    static_plans: Vec<((usize, u8), Vec<CachedStaticEntry>)>,
+}
+
+impl FreshTableCold {
+    #[inline]
+    fn has_static_plan(&self, plan_slot: (usize, u8)) -> bool {
+        self.static_plans.iter().any(|(p, _)| *p == plan_slot)
+    }
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
-    /// 最近登记过 `slots_tabled`/`texture_slot_tabled` 的至多 4 个标题表地址（零堆分配，防多表交替重扫）。
+    /// 最近登记过 `slots_tabled`/`texture_slot_tabled` 的至多 4 个标题表地址（零堆分配）。
     last_tables: [u64; 4],
     last_table_next: u8,
-    /// 表内偏移 `k < 64` 的纹理槽位掩码（零堆分配）。
-    tex_mask: u64,
-    /// 罕见 `k >= 64` 纹理槽偏移溢出列表（默认空，零堆分配）。
-    tex_high: Vec<u32>,
-    /// 所有静态 SRV 与缓冲 UAV `refresh` 已就绪时的列表 `write_epoch`。
-    srv_epoch: u64,
-    /// `srv_ready_mask` / `srv_depth_hit_mask` 对应的 `TESTED_DEPTH.0`。
-    srv_ready_depth: usize,
-    /// 在 `(srv_epoch, srv_ready_depth)` 下已完成 SRV 读取准备的 `k < 64` 槽位掩码（跨 PSO 共享）。
-    srv_ready_mask: u64,
-    /// `srv_ready_mask` 中命中 `srv_ready_depth` 的槽位掩码。
-    srv_depth_hit_mask: u64,
-    /// 仅当存在 `k >= 64` 高位 SRV（`group.has_high_srv`）时使用的表级就绪列表（默认空，零堆分配）。
-    srv_ready_high: Vec<((usize, u8, usize, usize), bool)>,
-    /// `uavs` 对应的 `(TablePlan 指针, 根表槽位)`，防止同管线不同根槽复用同表时串槽。
-    uav_plan: (usize, u8),
-    /// 静态 UAV 预解析动作；`Some` 时命中直接重放 UAV 而跳过静态 SRV。
-    uavs: Option<Vec<UavAction>>,
-    /// 最多缓存 4 组 `(TablePlan 指针, 根表槽位)` 对应的静态 SRV/UAV 预解析条目，仅在真正跨 `write_epoch` 时惰性构建。
-    static_plans: Vec<((usize, u8), Vec<CachedStaticEntry>)>,
+    /// 是否已完成 `0..n` 全量物化（`n > 256` 或 `has_high_used` 时为 `true`）。
+    populated_all: bool,
+    /// `tex_srv_ready_mask` 中是否包含深度纹理（`false` 时 `tested_depth` 翻转不失效纹理 SRV 掩码）。
+    has_depth_tex: bool,
+    /// 动态槽中已物化的 `k < 256` 槽位掩码（惰性按需补齐）。
+    populated_mask: SlotMask,
+    /// 表内偏移 `k < 256` 的纹理槽位掩码（零堆分配）。
+    tex_mask: SlotMask,
+    /// 缓冲 SRV 就绪掩码对应的 `list.buf_epoch()`。
+    buf_srv_epoch: u64,
+    /// 在 `buf_srv_epoch` 下已就绪的 `k < 256` 缓冲 SRV 掩码（跨 PSO 共享，不受纹理/深度切换影响）。
+    buf_srv_ready_mask: SlotMask,
+    /// 纹理 SRV 就绪掩码对应的 `list.write_epoch()`。
+    tex_srv_epoch: u64,
+    /// `tex_srv_ready_mask` / `tex_srv_depth_hit_mask` 对应的 `TESTED_DEPTH.0`（仅 `has_depth_tex` 为真时生效）。
+    tex_srv_ready_depth: usize,
+    /// 在 `tex_srv_epoch`（及 `has_depth_tex` 时的 `tex_srv_ready_depth`）下已就绪的 `k < 256` 纹理 SRV 掩码。
+    tex_srv_ready_mask: SlotMask,
+    /// `tex_srv_ready_mask` 中命中 `tex_srv_ready_depth` 的深度纹理掩码。
+    tex_srv_depth_hit_mask: SlotMask,
+    /// 按需装箱的冷字段（无 UAV 且 `n <= 256` 的普通表保持 `None` 零堆分配）。
+    cold: Option<Box<FreshTableCold>>,
 }
 
 impl FreshTable {
     const MAX_STATIC_PLANS: usize = 4;
 
-    /// `FreshTable` miss 构造器：全内联零堆分配（不急切分配 `tex_high`/`srv_ready_high`/`static_plans`）。
+    /// `FreshTable` miss 构造器：全内联零堆分配（`cold == None`）。
     fn new_on_miss(first: u32, last_table: u64) -> Self {
         Self {
             first,
             last_tables: [last_table, 0, 0, 0],
             last_table_next: 1,
-            tex_mask: 0,
-            tex_high: Vec::new(),
-            srv_epoch: 0,
-            srv_ready_depth: 0,
-            srv_ready_mask: 0,
-            srv_depth_hit_mask: 0,
-            srv_ready_high: Vec::new(),
-            uav_plan: (0, 0),
-            uavs: None,
-            static_plans: Vec::new(),
+            populated_all: false,
+            has_depth_tex: false,
+            populated_mask: SlotMask::empty(),
+            tex_mask: SlotMask::empty(),
+            buf_srv_epoch: 0,
+            buf_srv_ready_mask: SlotMask::empty(),
+            tex_srv_epoch: 0,
+            tex_srv_ready_depth: 0,
+            tex_srv_ready_mask: SlotMask::empty(),
+            tex_srv_depth_hit_mask: SlotMask::empty(),
+            cold: None,
         }
+    }
+
+    #[inline]
+    fn cold_mut(&mut self) -> &mut FreshTableCold {
+        self.cold.get_or_insert_with(|| Box::new(FreshTableCold::default()))
     }
 
     #[inline]
@@ -8290,42 +9341,166 @@ impl FreshTable {
     }
 
     #[inline]
-    fn reset_srv_state(&mut self, epoch: u64, depth: usize) {
-        self.srv_epoch = epoch;
-        self.srv_ready_depth = depth;
-        self.srv_ready_mask = 0;
-        self.srv_depth_hit_mask = 0;
-        self.srv_ready_high.clear();
+    fn reset_buf_srv_state(&mut self, buf_epoch: u64) {
+        self.buf_srv_epoch = buf_epoch;
+        self.buf_srv_ready_mask = SlotMask::empty();
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.srv_ready_high.clear();
+            cold.srv_ready_high_buf_ep = buf_epoch;
+        }
     }
 
-    /// 同 `write_epoch` & 同 `tested_depth` 下检查 `want_mask` 全部 `k < 64` 静态 SRV 是否已由任意 PSO 准备就绪。
     #[inline]
-    fn srv_mask_ready(&self, epoch: u64, depth: usize, want_mask: u64, has_high: bool) -> Option<bool> {
-        if !has_high && self.srv_epoch == epoch {
-            if want_mask == 0 {
-                return Some(false);
+    fn reset_tex_srv_state(&mut self, tex_epoch: u64, depth: usize) {
+        self.tex_srv_epoch = tex_epoch;
+        self.tex_srv_ready_depth = depth;
+        self.tex_srv_ready_mask = SlotMask::empty();
+        self.tex_srv_depth_hit_mask = SlotMask::empty();
+        self.has_depth_tex = false;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.srv_ready_high.clear();
+            cold.srv_ready_high_tex_ep = tex_epoch;
+        }
+    }
+
+    #[inline]
+    fn commit_buf_srv(
+        &mut self,
+        buf_ep_before: u64,
+        buf_ep_after: u64,
+        selected_uav_ran: bool,
+        add_buf_mask: SlotMask,
+    ) {
+        if self.buf_srv_epoch != buf_ep_after {
+            self.reset_buf_srv_state(buf_ep_after);
+        }
+        if fresh_table_can_commit_srv_mask(buf_ep_before, buf_ep_after, selected_uav_ran) {
+            self.buf_srv_ready_mask.or_assign(add_buf_mask);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn commit_tex_srv(
+        &mut self,
+        tex_ep_before: u64,
+        tex_ep_after: u64,
+        depth: usize,
+        selected_uav_ran: bool,
+        add_tex_mask: SlotMask,
+        add_depth_mask: SlotMask,
+        add_has_depth_tex: bool,
+    ) {
+        if self.tex_srv_epoch != tex_ep_after || (self.has_depth_tex && self.tex_srv_ready_depth != depth) {
+            self.reset_tex_srv_state(tex_ep_after, depth);
+        }
+        if fresh_table_can_commit_srv_mask(tex_ep_before, tex_ep_after, selected_uav_ran)
+            && !add_tex_mask.is_empty()
+        {
+            if add_has_depth_tex {
+                if !self.has_depth_tex {
+                    self.tex_srv_ready_depth = depth;
+                }
+                self.has_depth_tex = true;
             }
-            if self.srv_ready_depth == depth && (want_mask & !self.srv_ready_mask) == 0 {
-                return Some((want_mask & self.srv_depth_hit_mask) != 0);
+            self.tex_srv_ready_mask.or_assign(add_tex_mask);
+            self.tex_srv_depth_hit_mask.or_assign(add_depth_mask.intersect(add_tex_mask));
+        }
+    }
+
+    /// 计算在 `(buf_ep, tex_ep, depth)` 下当前仍然有效的联合 SRV 就绪位图与深度命中位图。
+    #[inline]
+    fn effective_srv_ready(&self, buf_ep: u64, tex_ep: u64, depth: usize) -> (SlotMask, SlotMask) {
+        let buf_ok = self.buf_srv_epoch == buf_ep;
+        let tex_ok = self.tex_srv_epoch == tex_ep
+            && (!self.has_depth_tex || self.tex_srv_ready_depth == depth);
+        let mut ready = SlotMask::empty();
+        let mut depth_hits = SlotMask::empty();
+        if buf_ok {
+            ready.or_assign(self.buf_srv_ready_mask);
+        }
+        if tex_ok {
+            ready.or_assign(self.tex_srv_ready_mask);
+            if self.has_depth_tex {
+                depth_hits = self.tex_srv_depth_hit_mask;
             }
         }
-        None
+        (ready, depth_hits)
+    }
+
+    /// 检查 `want_mask` 全部 `k < 256` 静态 SRV 在 `(buf_ep, tex_ep, depth)` 下是否已由任意 PSO 就绪。
+    #[inline]
+    fn srv_mask_ready(
+        &self,
+        buf_ep: u64,
+        tex_ep: u64,
+        depth: usize,
+        want_mask: SlotMask,
+        has_high: bool,
+    ) -> Option<bool> {
+        if has_high {
+            return None;
+        }
+        if want_mask.is_empty() {
+            return Some(false);
+        }
+        let (ready, depth_hits) = self.effective_srv_ready(buf_ep, tex_ep, depth);
+        if want_mask.is_subset_of(ready) {
+            Some(want_mask.intersects(depth_hits))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn high_srv_ready(
+        &self,
+        buf_ep: u64,
+        tex_ep: u64,
+        reader: (usize, u8, usize, usize),
+    ) -> Option<bool> {
+        let cold = self.cold.as_deref()?;
+        if cold.srv_ready_high_buf_ep == buf_ep && cold.srv_ready_high_tex_ep == tex_ep {
+            cold.srv_ready_high.iter().find(|(r, _)| *r == reader).map(|&(_, d)| d)
+        } else {
+            None
+        }
+    }
+
+    fn note_high_srv(
+        &mut self,
+        buf_ep: u64,
+        tex_ep: u64,
+        reader: (usize, u8, usize, usize),
+        depth_hit: bool,
+    ) {
+        let cold = self.cold_mut();
+        if cold.srv_ready_high_buf_ep != buf_ep || cold.srv_ready_high_tex_ep != tex_ep {
+            cold.srv_ready_high.clear();
+            cold.srv_ready_high_buf_ep = buf_ep;
+            cold.srv_ready_high_tex_ep = tex_ep;
+        }
+        if cold.srv_ready_high.len() < 16 && !cold.srv_ready_high.iter().any(|(r, _)| *r == reader) {
+            cold.srv_ready_high.push((reader, depth_hit));
+        }
     }
 
     fn take_static_plan(&mut self, plan_slot: (usize, u8)) -> Option<Vec<CachedStaticEntry>> {
-        let pos = self.static_plans.iter().position(|(p, _)| *p == plan_slot)?;
-        Some(self.static_plans.swap_remove(pos).1)
+        let cold = self.cold.as_deref_mut()?;
+        let pos = cold.static_plans.iter().position(|(p, _)| *p == plan_slot)?;
+        Some(cold.static_plans.swap_remove(pos).1)
     }
 
     fn put_static_plan(&mut self, plan_slot: (usize, u8), entries: Vec<CachedStaticEntry>) {
-        if let Some((_, existing)) = self.static_plans.iter_mut().find(|(p, _)| *p == plan_slot) {
+        let cold = self.cold_mut();
+        if let Some((_, existing)) = cold.static_plans.iter_mut().find(|(p, _)| *p == plan_slot) {
             *existing = entries;
             return;
         }
-        if self.static_plans.len() >= Self::MAX_STATIC_PLANS {
-            self.static_plans.remove(0);
+        if cold.static_plans.len() >= Self::MAX_STATIC_PLANS {
+            cold.static_plans.remove(0);
         }
-        self.static_plans.push((plan_slot, entries));
+        cold.static_plans.push((plan_slot, entries));
     }
 }
 
@@ -8336,22 +9511,28 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
-/// 128 位描述符表内容指纹：双路独立 64 位乘法折叠，零堆分配且碰撞概率 < 2^-128。
+/// 128 位描述符表内容指纹：双路独立无依赖 64 位 `u128` 乘法折叠，两路并行发射且碰撞概率 < 2^-128。
 #[derive(Default)]
 struct RecordHash(u64, u64);
 
 impl RecordHash {
     #[inline]
     fn add(&mut self, [a, b, c]: [u32; 3]) {
-        let fold = |x: u64, y: u64| {
+        #[inline(always)]
+        fn fold(x: u64, y: u64) -> u64 {
             let p = u128::from(x) * u128::from(y);
             p as u64 ^ (p >> 64) as u64
-        };
+        }
         let words = u64::from(a) << 32 | u64::from(b);
-        let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
-        self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
-        let second = fold(self.1 ^ u64::from(c) ^ 0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9 ^ words);
-        self.1 = fold(second ^ self.0, 0x94d0_49bb_1331_11eb ^ self.1.rotate_left(29)) ^ second;
+        let c64 = u64::from(c);
+        self.0 = fold(
+            self.0.rotate_left(23) ^ words ^ 0x2d35_8dcc_aa6c_78a5,
+            0x8bb8_4b93_962e_acc9 ^ c64,
+        );
+        self.1 = fold(
+            self.1.rotate_left(29) ^ c64 ^ 0x9e37_79b9_7f4a_7c15,
+            0xbf58_476d_1ce4_e5b9 ^ words,
+        );
     }
 }
 
@@ -8426,127 +9607,6 @@ fn replay_texture_uav(list: &HostList, resource: usize) {
     }
 }
 
-/// 利用 `ListViews` 预解析目标执行读取/写入准备，免去二次 `view_at`、`placed_texture` 与 `buffer_copy`。
-fn readable_resolved(
-    list: &HostList,
-    kind: ResourceType,
-    target: &crate::descriptor::host::ResolvedTarget,
-) -> Option<UavAction> {
-    let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
-    match target {
-        crate::descriptor::host::ResolvedTarget::Buffer { shadow, address, len } => {
-            let sh = shadow.upgrade()?;
-            sh.refresh(list, *address, *len);
-            if kind == ResourceType::Uav {
-                replay_buffer_uav(list, &sh, *address, *len);
-                return Some(UavAction::Buffer {
-                    shadow: shadow.clone(),
-                    address: *address,
-                    len: *len,
-                });
-            }
-            None
-        }
-        crate::descriptor::host::ResolvedTarget::Texture { resource, first_mip, unordered } => {
-            if !*unordered && kind == ResourceType::Srv {
-                readable_texture_srv(list, *resource, *first_mip);
-                None
-            } else if *unordered && kind == ResourceType::Uav {
-                replay_texture_uav(list, *resource);
-                Some(UavAction::Texture(*resource))
-            } else {
-                None
-            }
-        }
-        crate::descriptor::host::ResolvedTarget::None => None,
-    }
-}
-
-/// 执行完整 `readable` 准备（无需静态缓存条目时调用）。
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
-    let _ = readable_and_cache(list, kind, [0; 3], view);
-}
-
-/// 执行完整 `readable` 准备，并顺带返回可供 `FreshTable` 复用的 [`CachedStaticEntry`]。
-fn readable_and_cache(
-    list: &HostList,
-    kind: ResourceType,
-    words: [u32; 3],
-    view: &View,
-) -> (Option<UavAction>, Option<CachedStaticEntry>) {
-    let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
-    let placed = crate::descriptor::host::placed_texture(view);
-    let view = placed.as_ref().unwrap_or(view);
-    let want_cache = words[0] == crate::descriptor::VIEW_TAG;
-    let buf_epoch_before = if want_cache {
-        crate::descriptor::host::buffer_lookup_addr(view)
-            .map(|addr| (addr, crate::shadow::buffer_epochs(addr)))
-    } else {
-        None
-    };
-    let mut uav_action = None;
-    let mut cached_target = None;
-    // Buffer views read title memory: their range is copied at submission;
-    // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
-        shadow.refresh(list, address, len);
-        if kind == ResourceType::Uav {
-            replay_buffer_uav(list, &shadow, address, len);
-            uav_action = Some(UavAction::Buffer {
-                shadow: std::sync::Arc::downgrade(&shadow),
-                address,
-                len,
-            });
-        }
-        if let Some((lookup_addr, epochs)) = buf_epoch_before {
-            cached_target = Some(CachedStaticTarget::Buffer {
-                shadow: std::sync::Arc::downgrade(&shadow),
-                address,
-                len,
-                lookup_addr,
-                epochs,
-            });
-        }
-    }
-    match (view, kind) {
-        (View::Shader(resource, _), ResourceType::Srv) => {
-            let first = match (&placed, view) {
-                (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
-                _ => 0,
-            };
-            readable_texture_srv(list, *resource, first);
-            if want_cache && cached_target.is_none() {
-                let mip_deferred = placed.is_some()
-                    && crate::resource::made_copy(*resource as This).is_some_and(|c| c.base > first);
-                if !mip_deferred {
-                    cached_target = Some(CachedStaticTarget::Texture {
-                        resource: *resource,
-                        first_mip: first,
-                        unordered: false,
-                        epoch: crate::resource::tex_desc_epoch(*resource),
-                    });
-                }
-            }
-        }
-        (View::Unordered(resource, _, _), ResourceType::Uav) => {
-            replay_texture_uav(list, *resource);
-            if uav_action.is_none() {
-                uav_action = Some(UavAction::Texture(*resource));
-            }
-            if want_cache && cached_target.is_none() {
-                cached_target = Some(CachedStaticTarget::Texture {
-                    resource: *resource,
-                    first_mip: 0,
-                    unordered: true,
-                    epoch: crate::resource::tex_desc_epoch(*resource),
-                });
-            }
-        }
-        _ => {}
-    }
-    let cached_entry = cached_target.map(|target| CachedStaticEntry { kind, words, target });
-    (uav_action, cached_entry)
-}
 
 /// The pixel shaders whose draws get their slots listed
 /// ([`State::slots_text`]): `VICTORY_LIST_SLOTS`, hash prefixes separated
@@ -9483,7 +10543,7 @@ mod tests {
             cached_entry_from_listed(
                 ResourceType::Srv,
                 placed_words,
-                ResolvedTarget::Texture { resource: fake_res, first_mip: 0, unordered: false },
+                ResolvedTarget::Texture { resource: fake_res, first_mip: 0, unordered: false, is_depth: false },
                 ListViewEpoch::Texture { resource: fake_res, epoch: ep },
                 true,
             )
@@ -9494,7 +10554,7 @@ mod tests {
         let entry = cached_entry_from_listed(
             ResourceType::Srv,
             placed_words,
-            ResolvedTarget::Texture { resource: fake_res, first_mip: 0, unordered: false },
+            ResolvedTarget::Texture { resource: fake_res, first_mip: 0, unordered: false, is_depth: false },
             ListViewEpoch::Texture { resource: fake_res, epoch: ep },
             false,
         )
@@ -9664,13 +10724,14 @@ mod tests {
                 resource: id as usize,
                 first_mip: 0,
                 unordered: false,
+                is_depth: false,
                 epoch: 1,
             },
         };
         for p in 1..=4usize {
             ft.put_static_plan((p, 0), vec![mk_entry(p as u32)]);
         }
-        assert_eq!(ft.static_plans.len(), 4);
+        assert_eq!(ft.cold.as_ref().unwrap().static_plans.len(), 4);
         // 4 个不同 PSO 交替取出并归还均零抖动命中。
         for p in 1..=4usize {
             let entries = ft.take_static_plan((p, 0)).expect("cached plan must hit");
@@ -9679,7 +10740,7 @@ mod tests {
         }
         // 第 5 个 PSO 淘汰最早条目，总长严守上限 4。
         ft.put_static_plan((5, 0), vec![mk_entry(5)]);
-        assert_eq!(ft.static_plans.len(), FreshTable::MAX_STATIC_PLANS);
+        assert_eq!(ft.cold.as_ref().unwrap().static_plans.len(), FreshTable::MAX_STATIC_PLANS);
         assert!(ft.take_static_plan((5, 0)).is_some());
     }
 
@@ -9736,10 +10797,10 @@ mod tests {
         // 2. 初始 `reset_gen == 1`：零初始化缓存槽（`state_gen == 0`）绝不误命中。
         let mut state = State::default();
         assert_eq!(state.reset_gen, ResetGen(1));
-        assert!(state.srv_readable_hit(live_words, 0x2000, 11).is_none());
+        assert!(state.srv_readable_hit(live_words, 0x2000, 11, 11).is_none());
 
-        state.note_srv_readable(live_words, 0x2000, 11, true);
-        assert_eq!(state.srv_readable_hit(live_words, 0x2000, 11), Some(true));
+        state.note_srv_readable(live_words, 0x2000, 11, false, true, true);
+        assert_eq!(state.srv_readable_hit(live_words, 0x2000, 11, 11), Some((true, false, true)));
         let srv_rd_ptr = state.srv_readable.as_ref().unwrap().as_ptr();
 
         let direct_cache = state
@@ -9751,12 +10812,15 @@ mod tests {
             words: live_words,
             tested_depth: 0x2000,
             epoch: 11,
+            is_buffer: false,
+            is_depth: true,
             depth_hit: true,
         };
         let direct_srv_ptr = state.direct_srv.as_ref().unwrap().as_ptr();
 
         // 填充各类容器与标量状态以验证零重分配复用与全字段清零。
         state.heaps = [0x1111, 0x2222];
+        state.heap_buffers_ready = (9, 0x1111, 0x5000);
         state.graphics.push(Root::Table(0x3333));
         state.compute.push(Root::View(0x4444));
         state.targets.push(0x5555);
@@ -9764,8 +10828,8 @@ mod tests {
         state.ambient_tables.push((1, 32));
         state.cbv_pages.insert((0x7777, 3));
         let mut ft = FreshTable::new_on_miss(8, 0x9999);
-        ft.tex_mask = 1;
-        ft.srv_epoch = 5;
+        ft.tex_mask.set(0);
+        ft.tex_srv_epoch = 5;
         state.fresh_tables.insert((0x8888, 4, 1, 2), ft);
         state.fenced = true;
         state.vb_dirty = true;
@@ -9790,7 +10854,7 @@ mod tests {
         assert_eq!(state.pipeline, 0x1234);
         assert_eq!(state.srv_readable.as_ref().unwrap().as_ptr(), srv_rd_ptr);
         assert_eq!(state.direct_srv.as_ref().unwrap().as_ptr(), direct_srv_ptr);
-        assert!(state.srv_readable_hit(live_words, 0x2000, 11).is_none());
+        assert!(state.srv_readable_hit(live_words, 0x2000, 11, 11).is_none());
         assert_ne!(state.direct_srv.as_ref().unwrap()[5].state_gen, state.reset_gen.0);
 
         assert!(state.fresh_tables.is_empty() && state.fresh_tables.capacity() >= cap_fresh);
@@ -9800,6 +10864,8 @@ mod tests {
         assert!(state.targets.is_empty() && state.targets.capacity() >= cap_tgt);
         assert!(state.target_handles.is_empty() && state.ambient_tables.is_empty());
         assert_eq!(state.heaps, [0; 2]);
+        assert!(state.heaps_cached[0].is_none() && state.heaps_cached[1].is_none());
+        assert_eq!(state.heap_buffers_ready, (0, 0, 0));
         assert!(!state.fenced && !state.vb_dirty && !state.ib_dirty && !state.host_heaps_set && !state.tables_gone);
         assert_eq!(state.host_pipeline, 0);
         assert_eq!(state.host_root_val[0][0], (0, 0));
@@ -9808,11 +10874,11 @@ mod tests {
 
         // 4. `reset_gen` 回绕保护（`u64::MAX -> 1`）必须清零缓存避免陈旧世代重新碰撞。
         state.reset_gen = ResetGen(u64::MAX);
-        state.note_srv_readable(live_words, 0x2000, 11, true);
+        state.note_srv_readable(live_words, 0x2000, 11, false, true, true);
         state.direct_srv.as_mut().unwrap()[5].state_gen = 1;
         state.reset(std::ptr::null());
         assert_eq!(state.reset_gen, ResetGen(1));
-        assert!(state.srv_readable_hit(live_words, 0x2000, 11).is_none());
+        assert!(state.srv_readable_hit(live_words, 0x2000, 11, 11).is_none());
         assert_eq!(state.direct_srv.as_ref().unwrap()[5].state_gen, 0);
     }
 
@@ -9822,12 +10888,12 @@ mod tests {
 
         let live_words = [crate::descriptor::VIEW_TAG, 0x101, (1u32 << 30) | 9];
         let mut state = State::default();
-        state.note_srv_readable(live_words, 0, 7, false);
+        state.note_srv_readable(live_words, 0, 7, true, false, false);
         state
             .direct_srv
             .get_or_insert_with(|| vec![DirectSrvEntry::default(); 1024].into_boxed_slice());
         let mut ft = FreshTable::new_on_miss(0, 0x2000);
-        ft.srv_epoch = 7;
+        ft.tex_srv_epoch = 7;
         state.fresh_tables.insert((0x1000, 2, 3, 4), ft);
         // 未注册测试堆址在 `release_dynamic_batch` 中被安全过滤，不解引用。
         state.dynamic.push((0xDEAD_BEEF, 0, 128));
@@ -9845,7 +10911,7 @@ mod tests {
         assert!(state.fresh_tables.is_empty() && state.fresh_tables.capacity() >= cap_fresh);
         assert_eq!(state.srv_readable.as_ref().unwrap().as_ptr(), srv_rd_ptr);
         assert_eq!(state.direct_srv.as_ref().unwrap().as_ptr(), direct_srv_ptr);
-        assert!(state.srv_readable_hit(live_words, 0, 7).is_none());
+        assert!(state.srv_readable_hit(live_words, 0, 7, 7).is_none());
 
         // `DetachedTables::release()` 释放动态槽但不触碰也不销毁驻留于 `List` 的 `State`。
         detached.release();
@@ -9914,7 +10980,7 @@ mod tests {
 
     #[test]
     fn early_heap_buffers_prekick_claims_once_per_frame_and_skips_inactive_frames() {
-        use super::{claim_heap_buffers_frame, should_prekick_heap_buffers};
+        use super::{admit_heap_pass_frame, should_prekick_heap_buffers};
         use std::sync::atomic::AtomicU64;
 
         // 1. 仅 `aside_on && !already_claimed && 最近 2 帧存在 SLOT_STRIDES` 时允许提前派发。
@@ -9925,12 +10991,19 @@ mod tests {
         assert!(should_prekick_heap_buffers(true, 100, 99, false));
         assert!(should_prekick_heap_buffers(true, 100, 98, false));
 
-        // 2. 原子帧认领槽保证同帧 `early_textures` 与 `heap_buffers` 间至多派发一次，下帧自动放行。
-        let slot = AtomicU64::new(u64::MAX);
-        assert!(claim_heap_buffers_frame(&slot, 100));
-        assert!(!claim_heap_buffers_frame(&slot, 100));
-        assert!(claim_heap_buffers_frame(&slot, 101));
-        assert!(!claim_heap_buffers_frame(&slot, 101));
+        // 2. 单调原子帧认领槽（初值 0）：帧 0 合法认领，多线程乱序到达不回退已推进帧号，`u64::MAX` 饱和不溢出。
+        let slot = AtomicU64::new(0);
+        assert!(admit_heap_pass_frame(&slot, 0));
+        assert!(!admit_heap_pass_frame(&slot, 0));
+        assert!(admit_heap_pass_frame(&slot, 100));
+        assert!(!admit_heap_pass_frame(&slot, 100));
+        // 乱序迟到的旧帧 99 必须被拒绝且不得回退槽值导致帧 100 再次派发。
+        assert!(!admit_heap_pass_frame(&slot, 99));
+        assert!(!admit_heap_pass_frame(&slot, 100));
+        assert!(admit_heap_pass_frame(&slot, 101));
+        assert!(!admit_heap_pass_frame(&slot, 101));
+        assert!(admit_heap_pass_frame(&slot, u64::MAX));
+        assert!(!admit_heap_pass_frame(&slot, u64::MAX));
     }
 
     #[test]
@@ -9941,10 +11014,9 @@ mod tests {
         };
         use victory_shader::native::ResourceType;
 
-        // 1. 表 miss 不急切分配 `static_plans`（零堆容量），且 Pass-1 对已就绪静态 SRV 直接快跳 Pass 2。
+        // 1. 表 miss 不急切分配 `cold`（零堆分配），且 Pass-1 对已就绪静态 SRV 直接快跳 Pass 2。
         let mut ft = FreshTable::new_on_miss(64, 0x1_0000);
-        assert!(ft.static_plans.is_empty());
-        assert_eq!(ft.static_plans.capacity(), 0);
+        assert!(ft.cold.is_none());
         assert!(pass1_can_skip_post(0, true, Some(ResourceType::Srv), Some(ResourceType::Srv), true, true));
         assert!(pass1_can_skip_post(0, true, Some(ResourceType::Srv), None, false, true));
         // 未就绪 SRV、未 `tabled_ok`、含 UAV/selected（`!can_fast_epoch`）或 CBV 仍须进入 Pass 2。
@@ -10050,7 +11122,7 @@ mod tests {
 
     #[test]
     fn fresh_table_cross_pso_srv_mask_hit_and_epoch_depth_invalidation() {
-        use super::{FreshTable, TablePlan, fresh_table_can_commit_srv_mask};
+        use super::{FreshTable, SlotMask, State, TablePlan, fresh_table_can_commit_srv_mask};
         use victory_shader::native::{ResourceType, RootType, UsedResource};
 
         let mk_used = |slot: u8, kind: ResourceType, dword: u32| UsedResource {
@@ -10063,33 +11135,42 @@ mod tests {
             user_data: 0,
             slot,
         };
+        let mask_of = |bits: &[u32]| {
+            let mut m = SlotMask::empty();
+            for &b in bits {
+                m.set(b);
+            }
+            m
+        };
 
-        // 1. `TablePlan::new` 预计算 `srv_mask` 与 `has_high_srv`（含 k=63 边界、k=64 溢出、非 8 对齐与未知资源类型）。
+        // 1. 256 槽 `TablePlan::new` 覆盖 `k = 86`（全局大表 0）与 `k = 255` 边界，`k = 256` 才置 `has_high_srv`。
         let plan_low = TablePlan::new(
             &[
                 mk_used(1, ResourceType::Cbv, 8),
                 mk_used(1, ResourceType::Srv, 0),
                 mk_used(1, ResourceType::Srv, 16),
-                mk_used(1, ResourceType::Srv, 63 * 8),
+                mk_used(1, ResourceType::Srv, 86 * 8),
+                mk_used(1, ResourceType::Srv, 255 * 8),
                 mk_used(1, ResourceType::Uav, 24),
             ],
             &[],
         );
         let g = &plan_low.groups[0];
-        assert!(g.has_cbv && g.has_uav && !g.has_high_srv);
-        assert_eq!(g.srv_mask, (1u64 << 0) | (1u64 << 2) | (1u64 << 63));
+        assert!(g.has_cbv && g.has_uav && !g.has_high_srv && !g.has_high_used);
+        assert_eq!(g.srv_mask, mask_of(&[0, 2, 86, 255]));
+        assert_eq!(g.used_mask, mask_of(&[0, 1, 2, 3, 86, 255]));
 
-        let plan_high = TablePlan::new(&[mk_used(2, ResourceType::Srv, 64 * 8)], &[]);
-        assert!(plan_high.groups[0].has_high_srv);
-        assert_eq!(plan_high.groups[0].srv_mask, 0);
+        let plan_high = TablePlan::new(&[mk_used(2, ResourceType::Srv, 256 * 8)], &[]);
+        assert!(plan_high.groups[0].has_high_srv && plan_high.groups[0].has_high_used);
+        assert!(plan_high.groups[0].srv_mask.is_empty());
 
         let plan_unaligned = TablePlan::new(&[mk_used(2, ResourceType::Srv, 4)], &[]);
-        assert!(plan_unaligned.groups[0].has_high_srv);
-        assert_eq!(plan_unaligned.groups[0].srv_mask, 0);
+        assert!(plan_unaligned.groups[0].has_high_srv && plan_unaligned.groups[0].has_high_used);
+        assert!(plan_unaligned.groups[0].srv_mask.is_empty());
 
         let plan_other = TablePlan::new(&[mk_used(2, ResourceType::Other(7), 0)], &[]);
         assert!(plan_other.groups[0].has_high_srv);
-        assert_eq!(plan_other.groups[0].srv_mask, 0);
+        assert!(plan_other.groups[0].srv_mask.is_empty());
 
         // 2. `last_tables` 4 槽环形表址记录：去重且 4 表交替零淘汰，第 5 表淘汰最早槽。
         let mut ft = FreshTable::new_on_miss(32, 0x1000);
@@ -10108,42 +11189,185 @@ mod tests {
             assert!(ft.seen_table(t));
         }
 
-        // 3. 跨 PSO `srv_mask_ready` 位图 O(1) 命中、深度传播、差集未命中及 `write_epoch`/`depth` 失效。
-        ft.reset_srv_state(10, 0xD000);
-        ft.srv_ready_mask = 0b1011;
-        ft.srv_depth_hit_mask = 0b0010;
-        ft.srv_ready_high.push(((1, 1, 1, 0xD000), true));
+        // 3. 分离 `buf_epoch` / `tex_write_epoch` + `has_depth_tex` 精确过滤 + `k = 86` 跨 PSO O(1) 命中。
+        ft.commit_buf_srv(10, 10, false, mask_of(&[0, 86]));
+        ft.commit_tex_srv(20, 20, 0, false, mask_of(&[2]), SlotMask::empty(), false);
+        assert!(!ft.has_depth_tex);
 
-        assert_eq!(ft.srv_mask_ready(10, 0xD000, 0b1001, false), Some(false));
-        assert_eq!(ft.srv_mask_ready(10, 0xD000, 0b0011, false), Some(true));
-        assert_eq!(ft.srv_mask_ready(10, 0xD000, 0b1111, false), None);
-        assert_eq!(ft.srv_mask_ready(10, 0xE000, 0, false), Some(false));
-        assert_eq!(ft.srv_mask_ready(10, 0xD000, 0b0011, true), None);
-        assert_eq!(ft.srv_mask_ready(11, 0xD000, 0b0001, false), None);
-        assert_eq!(ft.srv_mask_ready(10, 0xE000, 0b0001, false), None);
+        // 非深度纹理 + 缓冲 SRV：切换 `tested_depth`（0 -> 0xD000）全量保持 O(1) 命中！
+        assert_eq!(ft.srv_mask_ready(10, 20, 0xD000, mask_of(&[0, 2, 86]), false), Some(false));
+        // 纹理状态推进 `tex_ep`（20 -> 21）：纯缓冲 SRV `{0, 86}` 仍 O(1) 命中，含纹理 `{0, 2, 86}` 返回 None（delta 仅 `{2}`）。
+        assert_eq!(ft.srv_mask_ready(10, 21, 0xD000, mask_of(&[0, 86]), false), Some(false));
+        assert_eq!(ft.srv_mask_ready(10, 21, 0xD000, mask_of(&[0, 2, 86]), false), None);
+        // 缓冲写推进 `buf_ep`（10 -> 11）：纯纹理 `{2}` 在旧 `tex_ep=20` 下仍可独立存活，缓冲 `{0}` 立即失效。
+        assert_eq!(ft.srv_mask_ready(11, 20, 0xD000, mask_of(&[2]), false), Some(false));
+        assert_eq!(ft.srv_mask_ready(11, 20, 0xD000, mask_of(&[0]), false), None);
 
-        ft.reset_srv_state(11, 0xE000);
-        assert_eq!(ft.srv_epoch, 11);
-        assert_eq!(ft.srv_ready_depth, 0xE000);
-        assert_eq!(ft.srv_ready_mask, 0);
-        assert_eq!(ft.srv_depth_hit_mask, 0);
-        assert!(ft.srv_ready_high.is_empty());
+        // 加入深度纹理 `k = 5`（在 `depth = 0xD000` 命中）后，仅 `depth` 变化失效纹理掩码，缓冲掩码不受影响。
+        ft.commit_tex_srv(20, 20, 0xD000, false, mask_of(&[5]), mask_of(&[5]), true);
+        assert!(ft.has_depth_tex);
+        assert_eq!(ft.tex_srv_ready_depth, 0xD000);
+        assert_eq!(ft.srv_mask_ready(10, 20, 0xD000, mask_of(&[0, 2, 5, 86]), false), Some(true));
+        assert_eq!(ft.srv_mask_ready(10, 20, 0xD000, mask_of(&[0, 2, 86]), false), Some(false));
+        assert_eq!(ft.srv_mask_ready(10, 20, 0xE000, mask_of(&[5]), false), None);
+        assert_eq!(ft.srv_mask_ready(10, 20, 0xE000, mask_of(&[0, 86]), false), Some(false));
+        assert_eq!(ft.srv_mask_ready(10, 20, 0xE000, SlotMask::empty(), false), Some(false));
+        assert_eq!(ft.srv_mask_ready(10, 20, 0xD000, mask_of(&[0, 5]), true), None);
 
-        // 4. 同表静态 UAV 或 `selected` 动态 UAV 推进 `write_epoch`（10 -> 11）时严禁把旧代 SRV 位图提交到新代，
-        //    确保后续无 UAV PSO 不会误命中 `srv_mask_ready` 跳过 `readable(Srv)` / 丢 UAV->SRV 屏障。
+        // 4. `State::srv_readable_hit` 缓冲/非深度纹理/深度纹理三路隔离校验。
+        let mut st = State::default();
+        let w_buf = [crate::descriptor::VIEW_TAG, 10, (1u32 << 30) | 1];
+        let w_tex = [crate::descriptor::VIEW_TAG, 11, (1u32 << 30) | 1];
+        let w_dep = [crate::descriptor::VIEW_TAG, 12, (1u32 << 30) | 1];
+        st.note_srv_readable(w_buf, 0xD000, 10, true, false, false);
+        st.note_srv_readable(w_tex, 0xD000, 20, false, false, false);
+        st.note_srv_readable(w_dep, 0xD000, 20, false, true, true);
+        // 缓冲忽略 `tex_epoch` 变更与 `tested_depth` 切换；非深度纹理忽略 `tested_depth` 切换；深度纹理严检 `tested_depth`。
+        assert_eq!(st.srv_readable_hit(w_buf, 0, 10, 99), Some((false, true, false)));
+        assert_eq!(st.srv_readable_hit(w_buf, 0, 11, 99), None);
+        assert_eq!(st.srv_readable_hit(w_tex, 0, 99, 20), Some((false, false, false)));
+        assert_eq!(st.srv_readable_hit(w_tex, 0, 99, 21), None);
+        assert_eq!(st.srv_readable_hit(w_dep, 0xD000, 99, 20), Some((true, false, true)));
+        assert_eq!(st.srv_readable_hit(w_dep, 0, 99, 20), None);
+
+        // 5. 同表 UAV 推进代数时严禁把旧代 SRV 位图提交到新代，防漏 UAV->SRV 屏障。
         assert!(fresh_table_can_commit_srv_mask(10, 10, false));
         assert!(!fresh_table_can_commit_srv_mask(10, 11, false));
         assert!(!fresh_table_can_commit_srv_mask(10, 10, true));
         assert!(!fresh_table_can_commit_srv_mask(10, 11, true));
 
         let mut uav_tbl = FreshTable::new_on_miss(64, 0x6000);
-        let (ep_before, ep_after) = (20u64, 21u64);
-        uav_tbl.reset_srv_state(ep_after, 0xD000);
-        if fresh_table_can_commit_srv_mask(ep_before, ep_after, false) {
-            uav_tbl.srv_ready_mask |= 0b0011;
+        uav_tbl.commit_tex_srv(20, 21, 0xD000, false, mask_of(&[0, 1]), SlotMask::empty(), false);
+        assert!(uav_tbl.tex_srv_ready_mask.is_empty());
+        assert_eq!(uav_tbl.srv_mask_ready(10, 21, 0xD000, mask_of(&[0]), false), None);
+
+        // 6. 惰性 `populated_mask` 跨 PSO 差集补槽：PSO1 物化 `{0, 1, 86}`，PSO2 仅补 `{5, 19}`。
+        let mut lazy_tbl = FreshTable::new_on_miss(128, 0x7000);
+        let pso1_want = mask_of(&[0, 1, 86]);
+        let pso2_want = mask_of(&[0, 1, 5, 19, 86]);
+        let pso3_want = mask_of(&[1, 5, 86]);
+        lazy_tbl.populated_mask = pso1_want;
+        assert!(!lazy_tbl.populated_all);
+        let delta_for_pso2 = pso2_want.and_not(lazy_tbl.populated_mask);
+        assert_eq!(delta_for_pso2, mask_of(&[5, 19]));
+        lazy_tbl.populated_mask.or_assign(delta_for_pso2);
+        assert!(pso2_want.is_subset_of(lazy_tbl.populated_mask));
+        assert!(pso3_want.is_subset_of(lazy_tbl.populated_mask));
+    }
+
+    #[test]
+    fn table_plan_merge_plans_dedups_compatible_stages_and_guards_conflicts() {
+        use super::{SlotMask, TablePlan};
+        use victory_shader::native::{ResourceType, RootType, UsedResource};
+
+        let mk = |slot: u8, kind: ResourceType, k: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: k * 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+        let mut expected_used = SlotMask::empty();
+        for k in [0, 2, 14, 86] {
+            expected_used.set(k);
         }
-        assert_eq!(uav_tbl.srv_ready_mask, 0);
-        assert_eq!(uav_tbl.srv_mask_ready(ep_after, 0xD000, 0b0001, false), None);
+        let mut expected_srv = SlotMask::empty();
+        for k in [2, 14, 86] {
+            expected_srv.set(k);
+        }
+
+        // 1. 兼容 VS + PS 共享根表 0：合并并去重共享槽 `k = 0, 2`，保留全量 `used_mask`/`srv_mask`。
+        let vs = TablePlan::new(&[mk(0, ResourceType::Cbv, 0), mk(0, ResourceType::Srv, 2)], &[]);
+        let ps = TablePlan::new(
+            &[
+                mk(0, ResourceType::Cbv, 0),
+                mk(0, ResourceType::Srv, 2),
+                mk(0, ResourceType::Srv, 14),
+                mk(0, ResourceType::Srv, 86),
+            ],
+            &[],
+        );
+        let merged = TablePlan::merge_plans(&[&vs, &ps]).expect("compatible VS+PS must merge");
+        assert_eq!(merged.groups.len(), 1);
+        assert_eq!(merged.groups[0].entries.len(), 4);
+        assert_eq!(merged.groups[0].used_mask, expected_used);
+        assert_eq!(merged.groups[0].srv_mask, expected_srv);
+
+        // 2. 直读阶段 `max_dword <= cbv_max_dword` 可安全合并，但 `max_dword > cbv_max_dword` 必须拒绝防膨胀。
+        let small_dir = TablePlan::new(&[mk(0, ResourceType::Srv, 4)], &[]);
+        let big_cbv = TablePlan::new(&[mk(0, ResourceType::Cbv, 0), mk(0, ResourceType::Srv, 10)], &[]);
+        assert!(TablePlan::merge_plans(&[&small_dir, &big_cbv]).is_some());
+
+        let huge_dir = TablePlan::new(&[mk(0, ResourceType::Srv, 80)], &[]);
+        let tiny_cbv = TablePlan::new(&[mk(0, ResourceType::Cbv, 0)], &[]);
+        assert!(
+            TablePlan::merge_plans(&[&huge_dir, &tiny_cbv]).is_none(),
+            "direct stage exceeding CBV table length must not inflate fresh snapshot"
+        );
+
+        // 3. 不同阶段同偏移声明不同 `ResourceType` 必须拒绝合并。
+        let s_srv = TablePlan::new(&[mk(0, ResourceType::Srv, 3)], &[]);
+        let s_uav = TablePlan::new(&[mk(0, ResourceType::Uav, 3)], &[]);
+        assert!(TablePlan::merge_plans(&[&s_srv, &s_uav]).is_none());
+    }
+
+    #[test]
+    fn host_list_vacant_vs_occupied_epoch_isolation_and_first_use_pair() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        // 1. 单锁 `first_use_pair` 仅在 `k1` 首次出现时才插入 `k2`（含短路语义与 `k1 == k2` 边界）。
+        assert_eq!(list.first_use_pair(0x1001, 0x1002), (true, true));
+        assert_eq!(list.first_use_pair(0x1001, 0x1003), (false, false));
+        assert!(!list.used(0x1003), "short-circuit on seen k1 must not insert k2");
+        assert_eq!(list.first_use_pair(0x1003, 0x1002), (true, false));
+        assert_eq!(list.first_use_pair(0x1002, 0x1003), (false, false));
+        assert_eq!(list.first_use_pair(0x2001, 0x2001), (true, false));
+
+        // 2. `Vacant` 首次 RT/UAV 登记只推进 `epoch`，绝不推进 `write_epoch` 或 `buf_epoch`；
+        //    `Occupied` 状态切换（如 RT -> SRV / UAV -> SRV）推进 `write_epoch` 但不推进 `buf_epoch`。
+        let backing = vec![0u8; 4096];
+        // `[dimension=3(2D), pad, align_lo, align_hi, width_lo=16, width_hi, height=16, depth1|mip1, format=28(RGBA8), sample=1, quality=0, layout=0, flags=5(RT|UAV), pad]`
+        let res_words = [3u32, 0, 0, 0, 16, 0, 16, 0x0001_0001, 28, 1, 0, 0, 5, 0];
+        let Some(this) = crate::resource::texture_at(backing.as_ptr() as u64, &res_words) else {
+            return;
+        };
+        let Some(tex) = crate::resource::host_copy(this) else {
+            return;
+        };
+        let (e0, w0, b0) = (list.epoch(), list.write_epoch(), list.buf_epoch());
+        // Vacant RT (0x4): 仅 `epoch` 变化，`write_epoch` 与 `buf_epoch` 严格保持不变。
+        assert!(list.transition_copy(tex.clone(), 0x4).is_none());
+        assert_ne!(list.epoch(), e0);
+        assert_eq!(list.write_epoch(), w0, "Vacant RT first-use must not bump write_epoch");
+        assert_eq!(list.buf_epoch(), b0, "Vacant RT first-use must not bump buf_epoch");
+
+        // Occupied RT (0x4) -> SRV (0xC0): `write_epoch` 必须推进，`buf_epoch` 保持不变！
+        let w1 = list.write_epoch();
+        assert!(list.transition_copy(tex.clone(), 0xC0).is_some());
+        assert_ne!(list.write_epoch(), w1, "Occupied RT->SRV transition must bump write_epoch");
+        assert_eq!(list.buf_epoch(), b0, "Occupied texture transition must not bump buf_epoch");
+
+        // Occupied SRV (0xC0) -> UAV (0x8) -> SRV (0xC0): 每次真实状态迁移都推进 `write_epoch`，保留 UAV->SRV 屏障。
+        let w2 = list.write_epoch();
+        assert!(list.transition_copy(tex.clone(), 0x8).is_some());
+        assert_ne!(list.write_epoch(), w2);
+        let w3 = list.write_epoch();
+        assert!(list.transition_copy(tex, 0xC0).is_some());
+        assert_ne!(list.write_epoch(), w3);
+        assert_eq!(list.buf_epoch(), b0);
+
+        // `defer`（标题内存写入回调）推进 `buf_epoch` 与 `write_epoch`。
+        let (w4, b4) = (list.write_epoch(), list.buf_epoch());
+        list.defer(|| {});
+        assert_ne!(list.write_epoch(), w4);
+        assert_ne!(list.buf_epoch(), b4);
     }
 }
 

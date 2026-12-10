@@ -442,6 +442,8 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// 多阶段共享根表合并计划（可安全合并时单次执行 `State::tables`，免 VS+PS 重复哈希与伪未命中；不改根签名与 PSO 缓存键）。
+    pub(crate) merged_tables: Option<crate::draw::TablePlan>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -765,6 +767,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
+                merged_tables: None,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -813,6 +816,7 @@ impl HostPipeline {
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let is_bake = bound.iter().any(|s| crate::draw::is_bake_shader(&s.shader.hash));
+            let merged_tables = crate::draw::TablePlan::merge_stages(&bound);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -821,6 +825,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
+                merged_tables,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -943,6 +948,7 @@ impl HostPipeline {
             "host graphics state"
         );
         let is_bake = bound.iter().any(|s| crate::draw::is_bake_shader(&s.shader.hash));
+        let merged_tables = crate::draw::TablePlan::merge_stages(&bound);
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -951,6 +957,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
+            merged_tables,
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),

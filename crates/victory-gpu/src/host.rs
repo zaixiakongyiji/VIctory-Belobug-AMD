@@ -2032,10 +2032,12 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
-    /// Like `epoch`, but NOT bumped on `Vacant` read-only (`SHADER_RESOURCE` /
-    /// `DEPTH_READ`) first-use texture transitions: reading a new texture does
-    /// not invalidate already-ready SRV caches in the same pass.
+    /// 仅在已追踪纹理发生状态变更、深度孪生同步、纹理 UAV 写或标题内存写时推进；
+    /// 首次 `Vacant` 纹理登记不推进该代号，避免无关 RT/DSV 首次绑定击穿既有 SRV 缓存。
     write_epoch: std::sync::atomic::AtomicU64,
+    /// 仅在列表写入标题内存（`defer_copy`/`defer`/`place_copy`/`reset`）时推进，
+    /// 与 `Deferred::refreshed` 失效口径严格对齐，隔离纯缓冲 SRV 不受纹理状态切换干扰。
+    buf_epoch: std::sync::atomic::AtomicU64,
     /// Monotonic identifier unique to the current recording of this list
     /// (assigned on creation and bumped on [`HostList::reset`]).
     recording_id: std::sync::atomic::AtomicU64,
@@ -5639,6 +5641,7 @@ impl Host {
             coming: Mutex::default(),
             epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
             write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+            buf_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
             recording_id: std::sync::atomic::AtomicU64::new(next_epoch()),
             list_id,
             resets: std::sync::atomic::AtomicU32::new(0),
@@ -8558,16 +8561,24 @@ impl HostList {
     }
 
     /// Something changed in this list that bringing a draw's textures and
-    /// buffers up to date depends on: a texture's state, a twin, what was
-    /// refreshed.
+    /// buffers up to date depends on: a title-memory write or list reset.
     pub(crate) fn changed_something(&self) {
+        let e = next_epoch();
+        self.epoch.store(e, Ordering::Relaxed);
+        self.write_epoch.store(e, Ordering::Relaxed);
+        self.buf_epoch.store(e, Ordering::Relaxed);
+    }
+
+    /// 仅推进 `epoch` 与 `write_epoch`（不推进 `buf_epoch`），用于纹理状态变更、深度孪生与纹理 UAV 写。
+    #[inline]
+    fn changed_texture_state(&self) {
         let e = next_epoch();
         self.epoch.store(e, Ordering::Relaxed);
         self.write_epoch.store(e, Ordering::Relaxed);
     }
 
-    /// Bumps only `epoch` (not `write_epoch`), for `Vacant` read-only texture
-    /// transitions that cannot invalidate any already-ready SRV in this list.
+    /// Bumps only `epoch` (not `write_epoch` or `buf_epoch`), for `Vacant`
+    /// first-use texture tracking that cannot invalidate any already-ready SRV.
     #[inline]
     fn changed_read_only(&self) {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
@@ -8578,12 +8589,16 @@ impl HostList {
         self.epoch.load(Ordering::Relaxed)
     }
 
-    /// Monotonic epoch bumped only on writes, non-read-only transitions, or
-    /// state changes of already-tracked resources (stable across pure-SRV
-    /// draws in a pass).
+    /// 纹理写与已追踪纹理状态变更代号（首次 `Vacant` 登记不推进）。
     #[inline]
     pub(crate) fn write_epoch(&self) -> u64 {
         self.write_epoch.load(Ordering::Relaxed)
+    }
+
+    /// 标题内存写入代号（仅 `defer_copy`/`defer`/`place_copy`/`reset` 推进）。
+    #[inline]
+    pub(crate) fn buf_epoch(&self) -> u64 {
+        self.buf_epoch.load(Ordering::Relaxed)
     }
 
     /// Returns true once if a mid-list `pass_plane` clobbered command-list
@@ -8613,8 +8628,6 @@ impl HostList {
         copy: std::sync::Arc<crate::resource::HostTexture>,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
-        // DEPTH_READ (0x20) | NON_PIXEL_SHADER_RESOURCE (0x40) | PIXEL_SHADER_RESOURCE (0x80)
-        const READ_ONLY_STATES: u32 = 0x20 | 0x40 | 0x80;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
@@ -8624,17 +8637,14 @@ impl HostList {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.has_states.store(true, Ordering::Release);
-                if wanted != 0 && (wanted & !READ_ONLY_STATES) == 0 {
-                    self.changed_read_only();
-                } else {
-                    self.changed_something();
-                }
+                // 首次登记的资源此前未在本列表进入 `states`，绝无既有 SRV 缓存依赖它，无需推进 `write_epoch`。
+                self.changed_read_only();
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
-                    self.changed_something();
+                    self.changed_texture_state();
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -8649,7 +8659,7 @@ impl HostList {
         wanted: u32,
     ) -> Option<D3D12_RESOURCE_BARRIER> {
         let wanted = legal_for(copy.flags(), wanted);
-        self.changed_something();
+        self.changed_texture_state();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -8675,7 +8685,7 @@ impl HostList {
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
-        self.changed_something();
+        self.changed_texture_state();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -8772,7 +8782,7 @@ impl HostList {
             (false, _) => {}
         }
         if was != (u.needs, u.behind, u.writing) || copy || colour {
-            self.changed_something();
+            self.changed_texture_state();
         }
         // When the depth texture's colour/plane twin was written earlier in
         // this same list and the depth plane is now read or bound, run
@@ -8897,7 +8907,7 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
-        self.changed_something();
+        self.changed_texture_state();
         if !crate::texback::wanted(resource) {
             return;
         }
@@ -8934,7 +8944,7 @@ impl HostList {
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
-            self.changed_something();
+            self.changed_texture_state();
         }
     }
 
@@ -9681,6 +9691,15 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// 单锁检查并登记 `(k1, k2)`，仅当 `k1` 为首次出现时再插入 `k2`（免二次获取 `deferred` 互斥锁）。
+    pub(crate) fn first_use_pair(&self, k1: usize, k2: usize) -> (bool, bool) {
+        let mut deferred = self.deferred();
+        if !deferred.textures.insert(k1) {
+            return (false, false);
+        }
+        (true, deferred.textures.insert(k2))
+    }
+
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
     /// reset.
     pub(crate) fn used(&self, key: usize) -> bool {
@@ -9931,8 +9950,19 @@ impl std::hash::Hasher for AddressHash {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_usize(usize::from(b));
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.write_u64(u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.write_u64(tail ^ ((rem.len() as u64) << 56));
         }
     }
     fn write_usize(&mut self, n: usize) {

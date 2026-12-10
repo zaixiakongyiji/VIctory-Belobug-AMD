@@ -1073,10 +1073,12 @@ pub(crate) fn upload_from_with(
     first: u32,
 ) {
     let first = if crate::resource::held_only() { first } else { 0 };
-    if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+    let (first_mip_use, first_res_use) =
+        list.first_use_pair(1 << 63 | (resource as usize) << 4 | first as usize & 15, resource as usize);
+    if !first_mip_use {
         return;
     }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
+    if !first_res_use && staged_from(resource) <= first {
         return;
     }
     if host_wrote(resource as usize) {

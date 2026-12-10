@@ -3018,7 +3018,7 @@ impl HostHeap {
 
     /// `mirror_after` 的 `ListViews` 快速路径：
     /// 1) 标题槽位已通过 `quick` 原子键匹配当前记录时零锁直接返回；
-    /// 2) 否则复用 `ListViews` 已构造好的 CPU 描述符句柄直拷标题堆，跳过二次 `view()`、`placed_texture()` 与 `make_twinned()`；
+    /// 2) 否则复用 `ListViews` 已构造好的 CPU 描述符句柄直拷标题堆（传入 `slot_idx` 时 O(1) 直索），跳过二次 `view()`、`placed_texture()` 与 `make_twinned()`；
     /// 3) 命中 `show_after` 或 `show_new_later` 时严格沿用原延迟翻页护栏。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mirror_listed_after(
@@ -3028,6 +3028,7 @@ impl HostHeap {
         handle: u64,
         words: [u32; 3],
         views: &ListViews,
+        slot_idx: Option<u32>,
     ) {
         if index >= self.count || self.sampler {
             return;
@@ -3036,7 +3037,10 @@ impl HostHeap {
         if self.is_quick_made(index, words) {
             return;
         }
-        let Some(made) = views.made.get(&words) else {
+        let Some(made) = (match slot_idx {
+            Some(idx) => views.get_at(idx, words),
+            None => views.get(&words),
+        }) else {
             self.mirror_after(list, index, handle);
             return;
         };
@@ -3884,7 +3888,7 @@ impl HostHeap {
     /// ([`ListViews`]). Appends the copy operations to `batch` so an entire
     /// 在已借用的跨帧 [`ListViews`] 会话中构造或复用单个动态描述符槽，
     /// 主槽、raw twin 与 `clear_twin` 空描述符统一入批（整表一次多段 `CopyDescriptors` 刷出）；
-    /// 命中与未命中均严格单次 HashMap 查找并至多克隆一次 `ResolvedTarget`。
+    /// 命中与未命中均严格单次索引查找并至多克隆一次 `ResolvedTarget`，动态槽保活经 `keep_dynamic` 交由列表级去重容器。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_listed_slot(
         &self,
@@ -3898,6 +3902,7 @@ impl HostHeap {
         kind_override: Option<victory_shader::native::ResourceType>,
         is_selected: bool,
         batch: &mut CopyBatch,
+        mut keep_dynamic: impl FnMut(&ID3D12Resource),
     ) -> ListedOutcome {
         if self.sampler {
             return ListedOutcome::Fallback;
@@ -3907,7 +3912,7 @@ impl HostHeap {
         let slot_h = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: heap_start + i as usize * heap_step,
         };
-        let emit_batch_and_keep =
+        let mut emit_batch_and_keep =
             |at: u32, main_null_cbv: bool, twin_ok: bool, kept_ref: Option<&ID3D12Resource>, batch: &mut CopyBatch| {
                 self.clear_null_kind(index);
                 let main_src = if main_null_cbv {
@@ -3929,7 +3934,21 @@ impl HostHeap {
                         self.put(self.raw + index);
                     }
                 }
-                self.keep_ref(index, kept_ref);
+                if index >= self.count {
+                    // 动态槽由列表级 `State` -> `DetachedTables` 去重保活并走完 `bury_lag`，免逐槽互斥锁与 COM 引用弹跳。
+                    if self
+                        .kept_raw
+                        .get(index as usize)
+                        .is_some_and(|r| r.load(std::sync::atomic::Ordering::Relaxed) != 0)
+                    {
+                        self.keep_none_fast(index);
+                    }
+                    if let Some(res) = kept_ref {
+                        keep_dynamic(res);
+                    }
+                } else {
+                    self.keep_ref(index, kept_ref);
+                }
             };
         let calc_need_resolved = |listed: &Listed| -> bool {
             if listed.cbv_direct == 2 {
@@ -3949,8 +3968,8 @@ impl HostHeap {
             }
         };
 
-        // 单次 `get_mut` 查找：命中直接完成校验、刷新 `last_frame`、入批与返回，无二次 HashMap 查找。
-        if let Some(existing) = views.made.get_mut(&words) {
+        // 单次紧凑索引查找：命中直接完成校验、刷新 `last_frame`、入批与返回，并携带 `slot_idx` 供 Pass 2 O(1) 回写。
+        if let Some((slot_idx, existing)) = views.store.get_mut(&words) {
             let mut live = super::is_view_live(words[1], words[2])
                 && match existing.epoch {
                     ListViewEpoch::None => true,
@@ -4021,12 +4040,12 @@ impl HostHeap {
                 }
                 emit_batch_and_keep(existing.at, existing.main_null_cbv, existing.twin, existing.kept.as_ref(), batch);
                 let resolved = calc_need_resolved(&existing.listed).then(|| existing.resolved.clone());
-                return ListedOutcome::Hit { listed: existing.listed, resolved };
+                return ListedOutcome::Hit { slot_idx, listed: existing.listed, resolved };
             }
             drop(upgraded_shadow);
             // 失效条目不原位覆写、不表内强刷 `batch.flush(self)`：
             // 将旧槽号暂存至 `batch.deferred_free`，待表末 `flush_copy_batch`（或满槽刷新）后再统一归还 `free_slots`。
-            if let Some(old) = views.made.remove(&words) {
+            if let Some(old) = views.store.remove(&words) {
                 batch.defer_free(old.at);
             }
         }
@@ -4071,7 +4090,7 @@ impl HostHeap {
             }
             let smode = crate::port_cbv::shadow_mode();
             let buf_epochs = crate::shadow::buffer_epochs(address);
-            let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
+            let Some(shadow) = views.cbv_shadows.lookup_or_find(address, size, buf_epochs) else {
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_FIND_NONE);
                 return ListedOutcome::ConstantCopy { address, size, shadow_absent: true };
             };
@@ -4164,9 +4183,10 @@ impl HostHeap {
             emit_batch_and_keep(at, main_null_cbv, true, kept.as_ref(), batch);
             let out_resolved = calc_need_resolved(&listed).then(|| resolved.clone());
             commit_slot(views);
-            views.made.insert(
+            let slot_idx = views.store.insert(
                 words,
                 ListView {
+                    words,
                     at,
                     twin: true,
                     main_null_cbv,
@@ -4178,7 +4198,7 @@ impl HostHeap {
                     last_frame: cur_frame,
                 },
             );
-            return ListedOutcome::Hit { listed, resolved: out_resolved };
+            return ListedOutcome::Hit { slot_idx, listed, resolved: out_resolved };
         }
 
         // 预解析一次 `placed_texture`，既供 `make_twinned_resolved` 直接使用（免二次解析），又捕获精确失效代数。
@@ -4262,9 +4282,10 @@ impl HostHeap {
         emit_batch_and_keep(at, false, twin, kept.as_ref(), batch);
         let out_resolved = calc_need_resolved(&listed).then(|| resolved.clone());
         commit_slot(views);
-        views.made.insert(
+        let slot_idx = views.store.insert(
             words,
             ListView {
+                words,
                 at,
                 twin,
                 main_null_cbv: false,
@@ -4276,7 +4297,7 @@ impl HostHeap {
                 last_frame: cur_frame,
             },
         );
-        ListedOutcome::Hit { listed, resolved: out_resolved }
+        ListedOutcome::Hit { slot_idx, listed, resolved: out_resolved }
     }
 
     /// Flushes any pending batched descriptor copies for a dynamic table,
@@ -9195,16 +9216,13 @@ mod tests {
 
     #[test]
     fn list_views_prune_reclaims_dead_and_transient_cbvs_preserving_stable_and_same_frame() {
-        type Map = std::collections::HashMap<
-            [u32; 3],
-            ListView,
-            std::hash::BuildHasherDefault<crate::host::AddressHash>,
-        >;
-        let mk_entry = |at: u32,
+        let mk_entry = |words: [u32; 3],
+                        at: u32,
                         kind: Option<victory_shader::native::ResourceType>,
                         cbv_direct: u8,
                         resolved: ResolvedTarget,
                         last_frame: u64| ListView {
+            words,
             at,
             twin: cbv_direct != 0,
             main_null_cbv: false,
@@ -9224,7 +9242,7 @@ mod tests {
         };
 
         let frame = 500u64;
-        let mut made: Map = Default::default();
+        let mut store = ListViewStore::default();
         let mut free_slots = Vec::new();
         let mut next_at = 0u32;
         let mut push_one = |k: [u32; 3],
@@ -9234,7 +9252,7 @@ mod tests {
                             last_frame: u64| {
             let at = next_at;
             next_at += 2;
-            made.insert(k, mk_entry(at, kind, cbv_direct, resolved, last_frame));
+            store.insert(k, mk_entry(k, at, kind, cbv_direct, resolved, last_frame));
             at
         };
 
@@ -9331,15 +9349,15 @@ mod tests {
             frame,
         );
 
-        prune_list_view_map(&mut made, &mut free_slots, frame, |k| k != dead_key);
+        prune_list_view_store(&mut store, &mut free_slots, frame, |k| k != dead_key);
 
-        assert!(!made.contains_key(&dead_key));
-        assert!(!made.contains_key(&dead_buf_key));
-        assert!(!made.contains_key(&inv_buf_key));
-        assert!(!made.contains_key(&old_key));
-        assert!(!made.contains_key(&tight_idle_key));
-        assert!(!made.contains_key(&old_cbv_key));
-        assert!(!made.contains_key(&old_listed_cbv_key));
+        assert!(!store.contains_key(&dead_key));
+        assert!(!store.contains_key(&dead_buf_key));
+        assert!(!store.contains_key(&inv_buf_key));
+        assert!(!store.contains_key(&old_key));
+        assert!(!store.contains_key(&tight_idle_key));
+        assert!(!store.contains_key(&old_cbv_key));
+        assert!(!store.contains_key(&old_listed_cbv_key));
         for at in [
             dead_at,
             dead_buf_at,
@@ -9350,24 +9368,21 @@ mod tests {
             old_listed_cbv_at,
         ] {
             assert!(free_slots.contains(&at), "evicted slot {at} must return to free_slots");
+            assert!(store.slots[(at >> 1) as usize].is_none(), "evicted slot {at} must be cleared");
         }
         // 活跃稳定条目、未失效活缓冲、1 帧前 CBV 与当帧条目全部保留。
         for k in stable_keys {
-            assert!(made.contains_key(&k));
+            assert!(store.contains_key(&k));
         }
-        assert!(made.contains_key(&live_buf_key));
-        assert!(made.contains_key(&recent_cbv_key));
-        assert!(made.contains_key(&same_frame_cbv_key));
+        assert!(store.contains_key(&live_buf_key));
+        assert!(store.contains_key(&recent_cbv_key));
+        assert!(store.contains_key(&same_frame_cbv_key));
     }
 
     #[test]
     fn list_views_recover_when_full_prunes_before_clearing() {
-        type Map = std::collections::HashMap<
-            [u32; 3],
-            ListView,
-            std::hash::BuildHasherDefault<crate::host::AddressHash>,
-        >;
-        let mk_entry = |at: u32, cbv_direct: u8, last_frame: u64| ListView {
+        let mk_entry = |words: [u32; 3], at: u32, cbv_direct: u8, last_frame: u64| ListView {
+            words,
             at,
             twin: cbv_direct != 0,
             main_null_cbv: false,
@@ -9388,17 +9403,17 @@ mod tests {
 
         // 场景 A：槽位耗尽但存在可回收的死视图/瞬态 CBV -> 优先剪枝复用 `free_slots`，不整清稳定缓存。
         let frame = 600u64;
-        let mut made: Map = Default::default();
+        let mut store = ListViewStore::default();
         let mut free_slots = Vec::new();
         let mut next_slot = ListViews::SLOTS;
         let mut last_prune = 590u64;
         let stable_key = [VIEW_TAG, 1, 1];
         let dead_key = [VIEW_TAG, 2, 1];
-        made.insert(stable_key, mk_entry(0, 0, frame - 1));
-        made.insert(dead_key, mk_entry(2, 0, frame - 1));
+        store.insert(stable_key, mk_entry(stable_key, 0, 0, frame - 1));
+        store.insert(dead_key, mk_entry(dead_key, 2, 0, frame - 1));
 
         let reused = recover_list_views_when_full(
-            &mut made,
+            &mut store,
             &mut free_slots,
             &mut next_slot,
             &mut last_prune,
@@ -9407,16 +9422,17 @@ mod tests {
         );
         assert!(reused, "should recover slots via pruning instead of clearing stable cache");
         assert_eq!(free_slots, [2]);
-        assert!(made.contains_key(&stable_key));
+        assert!(store.contains_key(&stable_key));
+        assert!(store.slots[1].is_none());
         assert_eq!(next_slot, ListViews::SLOTS);
         assert_eq!(last_prune, frame);
 
         // 场景 B：全部为当帧活跃有效条目，剪枝无法释放空槽 -> 安全兜底整表清零归位。
         free_slots.clear();
-        made.clear();
-        made.insert(stable_key, mk_entry(0, 0, frame));
+        store.clear();
+        store.insert(stable_key, mk_entry(stable_key, 0, 0, frame));
         let reused_full = recover_list_views_when_full(
-            &mut made,
+            &mut store,
             &mut free_slots,
             &mut next_slot,
             &mut last_prune,
@@ -9424,10 +9440,124 @@ mod tests {
             |_| true,
         );
         assert!(!reused_full);
-        assert!(made.is_empty());
+        assert!(store.is_empty());
+        assert!(store.slots.is_empty());
         assert!(free_slots.is_empty());
         assert_eq!(next_slot, 0);
         assert_eq!(last_prune, frame);
+    }
+
+    #[test]
+    fn list_view_store_bidirectional_consistency_and_o1_update() {
+        let mk = |words: [u32; 3], at: u32, ready_rec: u64| ListView {
+            words,
+            at,
+            twin: false,
+            main_null_cbv: false,
+            kept: None,
+            epoch: ListViewEpoch::None,
+            resolved: ResolvedTarget::None,
+            listed: Listed {
+                kind: Some(victory_shader::native::ResourceType::Srv),
+                texture: true,
+                cbv_direct: 0,
+                cbv_size: 0,
+                ready: (ready_rec, 1, 0, false),
+                tabled: None,
+            },
+            mip_deferred: false,
+            last_frame: 10,
+        };
+        let mut store = ListViewStore::default();
+        let k1 = [VIEW_TAG, 11, 1];
+        let k2 = [VIEW_TAG, 22, 1];
+        let idx1 = store.insert(k1, mk(k1, 4, 1));
+        let idx2 = store.insert(k2, mk(k2, 8, 2));
+        assert_eq!((idx1, idx2), (2, 4));
+        assert_eq!(store.len(), 2);
+
+        // O(1) 直索查询与回写。
+        let mut updated = store.get_at(idx1, k1).expect("k1 hit").listed;
+        updated.ready = (99, 7, 0x2000, true);
+        store.update_listed_at(idx1, k1, updated);
+        assert_eq!(store.get(&k1).unwrap().1.listed.ready, (99, 7, 0x2000, true));
+
+        // 槽位被复用于新键后，旧 `slot_idx` 传给 `get_at` / `update_listed_at` 必须校验 `words` 不串项。
+        let k3 = [VIEW_TAG, 33, 1];
+        let removed = store.remove(&k1).expect("remove k1");
+        assert_eq!(removed.at, 4);
+        assert!(store.slots[idx1 as usize].is_none());
+        let idx3 = store.insert(k3, mk(k3, 4, 3));
+        assert_eq!(idx3, idx1);
+        assert!(store.get_at(idx1, k1).is_none());
+        assert_eq!(store.get_at(idx1, k3).unwrap().listed.ready.0, 3);
+
+        // 同键迁移到新槽位时，旧槽同步清空不残留。
+        let idx2_new = store.insert(k2, mk(k2, 12, 4));
+        assert_eq!(idx2_new, 6);
+        assert!(store.slots[idx2 as usize].is_none());
+        // 用陈旧 `idx2` 更新 `k2` 仍能回退索引命中新槽位。
+        let mut u2 = store.get(&k2).unwrap().1.listed;
+        u2.ready.0 = 44;
+        store.update_listed_at(idx2, k2, u2);
+        assert_eq!(store.get_at(idx2_new, k2).unwrap().listed.ready.0, 44);
+
+        // 非空槽位直接插入另一键时，旧键从索引同步摘除维持严格双射。
+        let k4 = [VIEW_TAG, 44, 1];
+        store.insert(k4, mk(k4, 12, 5));
+        assert!(!store.contains_key(&k2));
+        assert_eq!(store.get_at(idx2_new, k4).unwrap().listed.ready.0, 5);
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn cbv_shadow_cache_validates_chunk_epochs_invalidation_and_eviction() {
+        let mut cache = CbvShadowCache::default();
+        let base = 0x7D00_0000_0000u64;
+        let len = 8u64 << 20; // 跨 2 个 4 MiB 分片
+        let sh = crate::shadow::Shadow::unbacked(base, std::ptr::null_mut(), len, false);
+        let ep_a = (0u64, 10, 20);
+
+        // 1. 同 4 MiB 分片内命中；跨 4 MiB 分片边界（`+4 MiB - 64` 跨 256 B）与不同分片地址均安全未命中。
+        cache.insert_entry(base + 0x100, 256, ep_a, &sh);
+        let hit = cache.lookup_cached(base + 0x2000, 512, ep_a).expect("same chunk hit");
+        assert!(std::sync::Arc::ptr_eq(&hit, &sh));
+        assert!(cache.lookup_cached(base + (4 << 20) - 64, 256, ep_a).is_none());
+        assert!(cache.lookup_cached(base + (4 << 20) + 0x100, 256, ep_a).is_none());
+
+        // 2. 分片 `buffer_epochs` 变化立即失效。
+        assert!(cache.lookup_cached(base + 0x2000, 512, (0, 11, 20)).is_none());
+        assert!(cache.lookup_cached(base + 0x2000, 512, (0, 10, 21)).is_none());
+
+        // 3. `Shadow::invalidate()` 与死 `Weak`（模拟释放）均立即拒绝复用。
+        sh.invalidate();
+        assert!(cache.lookup_cached(base + 0x2000, 512, ep_a).is_none());
+        let sh2_addr = base + (16 << 20);
+        let sh2 = crate::shadow::Shadow::unbacked(sh2_addr, std::ptr::null_mut(), 1 << 20, false);
+        cache.insert_entry(sh2_addr, 256, ep_a, &sh2);
+        assert!(cache.lookup_cached(sh2_addr + 64, 256, ep_a).is_some());
+        // `Shadow::unbacked` 故意 `mem::forget` 一份强引用避免假空句柄触发 `Shadow::drop`，
+        // 直接置空该槽 `Weak` 检验 `Weak::upgrade() == None` 拒绝复用路径。
+        let sh2_entry = cache
+            .entries
+            .iter_mut()
+            .find(|e| e.start == sh2_addr)
+            .expect("sh2 slot must exist");
+        sh2_entry.shadow = std::sync::Weak::new();
+        assert!(cache.lookup_cached(sh2_addr + 64, 256, ep_a).is_none());
+
+        // 4. 超过 8 槽环形覆盖与 `clear()` 完整清零。
+        let mut live = Vec::new();
+        for i in 0..10u64 {
+            let a = base + ((32 + i * 8) << 20);
+            let s = crate::shadow::Shadow::unbacked(a, std::ptr::null_mut(), 1 << 20, false);
+            cache.insert_entry(a, 256, ep_a, &s);
+            live.push((a, s));
+        }
+        assert!(cache.lookup_cached(live[9].0, 256, ep_a).is_some());
+        assert!(cache.lookup_cached(live[0].0, 256, ep_a).is_none());
+        cache.clear();
+        assert!(cache.lookup_cached(live[9].0, 256, ep_a).is_none());
     }
 
     #[test]
@@ -10366,6 +10496,7 @@ pub(crate) enum ResolvedTarget {
 /// [`HostHeap::make_listed_slot`] 返回结果。
 pub(crate) enum ListedOutcome {
     Hit {
+        slot_idx: u32,
         listed: Listed,
         resolved: Option<ResolvedTarget>,
     },
@@ -10395,6 +10526,8 @@ pub(crate) struct Listed {
 }
 
 struct ListView {
+    /// 对应的原始记录字，供 `slot_idx` O(1) 直索回写/查询时核对防槽位复用串项。
+    words: [u32; 3],
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
@@ -10408,6 +10541,234 @@ struct ListView {
     mip_deferred: bool,
     /// 最近命中的帧号，供跨帧惰性剪枝释放闲置 `Kept` COM 引用与 CPU 描述符槽。
     last_frame: u64,
+}
+
+/// `ListViews` 冷热分离存储：紧凑索引 `HashMap<[u32; 3], u32>`（~16 B/桶，驻留 L2）
+/// + 按 `at >> 1` 直索的 `slots: Vec<Option<ListView>>`，严格维持双向一致与 O(1) 回写。
+#[derive(Default)]
+struct ListViewStore {
+    index: std::collections::HashMap<
+        [u32; 3],
+        u32,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    slots: Vec<Option<ListView>>,
+}
+
+impl ListViewStore {
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn contains_key(&self, words: &[u32; 3]) -> bool {
+        self.index.contains_key(words)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.index.clear();
+        self.slots.clear();
+    }
+
+    #[inline]
+    fn insert(&mut self, words: [u32; 3], entry: ListView) -> u32 {
+        let slot_idx = entry.at >> 1;
+        let idx = slot_idx as usize;
+        if idx >= self.slots.len() {
+            self.slots.resize_with(idx + 1, || None);
+        }
+        // 目标槽若残留另一键的旧项，先从索引摘除以维持严格双射。
+        if let Some(evicted) = self.slots[idx].take()
+            && evicted.words != words
+            && self.index.get(&evicted.words).copied() == Some(slot_idx)
+        {
+            self.index.remove(&evicted.words);
+        }
+        // 若同键此前映射在另一槽位，清空旧槽保持双向一致。
+        if let Some(prev_idx) = self.index.insert(words, slot_idx)
+            && prev_idx != slot_idx
+            && let Some(slot) = self.slots.get_mut(prev_idx as usize)
+        {
+            *slot = None;
+        }
+        self.slots[idx] = Some(entry);
+        slot_idx
+    }
+
+    #[inline]
+    fn remove(&mut self, words: &[u32; 3]) -> Option<ListView> {
+        let slot_idx = self.index.remove(words)?;
+        self.slots.get_mut(slot_idx as usize).and_then(Option::take)
+    }
+
+    #[inline]
+    fn get(&self, words: &[u32; 3]) -> Option<(u32, &ListView)> {
+        let &slot_idx = self.index.get(words)?;
+        let entry = self.slots.get(slot_idx as usize)?.as_ref()?;
+        Some((slot_idx, entry))
+    }
+
+    #[inline]
+    fn get_mut(&mut self, words: &[u32; 3]) -> Option<(u32, &mut ListView)> {
+        let &slot_idx = self.index.get(words)?;
+        let entry = self.slots.get_mut(slot_idx as usize)?.as_mut()?;
+        Some((slot_idx, entry))
+    }
+
+    #[inline]
+    fn get_at(&self, slot_idx: u32, words: [u32; 3]) -> Option<&ListView> {
+        if let Some(Some(entry)) = self.slots.get(slot_idx as usize)
+            && entry.words == words
+        {
+            return Some(entry);
+        }
+        self.get(&words).map(|(_, e)| e)
+    }
+
+    #[inline]
+    fn update_listed_at(&mut self, slot_idx: u32, words: [u32; 3], listed: Listed) {
+        if let Some(Some(entry)) = self.slots.get_mut(slot_idx as usize)
+            && entry.words == words
+        {
+            entry.listed = listed;
+            return;
+        }
+        if let Some((_, entry)) = self.get_mut(&words) {
+            entry.listed = listed;
+        }
+    }
+}
+
+/// 与 `shadow::BUFFER_CHUNK_SHIFT`（4 MiB 分片粒度）一致。
+const CBV_SHADOW_CHUNK_SHIFT: u32 = 22;
+
+#[derive(Default)]
+struct CbvShadowEntry {
+    start: u64,
+    end: u64,
+    chunk: u64,
+    epochs: (u64, u64, u64),
+    shadow: std::sync::Weak<crate::shadow::Shadow>,
+}
+
+/// 线程局部 8 槽就地常量缓冲 `Shadow` 缓存（仅驻留 TLS `ListViews`，零 `State`/`List` 内存）：
+/// 仅缓存 `shadow.in_place()` 且单 4 MiB 分片内的常量缓冲区间，命中严格核验
+/// `chunk`、`buffer_epochs(address)`、`Weak::upgrade()` 与 `!is_invalidated()`。
+#[derive(Default)]
+struct CbvShadowCache {
+    entries: [CbvShadowEntry; 8],
+    next: usize,
+}
+
+impl CbvShadowCache {
+    #[inline]
+    fn clear(&mut self) {
+        for e in &mut self.entries {
+            *e = CbvShadowEntry::default();
+        }
+        self.next = 0;
+    }
+
+    #[inline]
+    fn lookup_cached(
+        &self,
+        address: u64,
+        size: u32,
+        cur_epochs: (u64, u64, u64),
+    ) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        let len = u64::from(size).max(1);
+        let req_end = address.checked_add(len)?;
+        let chunk = address >> CBV_SHADOW_CHUNK_SHIFT;
+        if ((req_end - 1) >> CBV_SHADOW_CHUNK_SHIFT) != chunk {
+            return None;
+        }
+        for e in &self.entries {
+            if e.end != 0
+                && e.chunk == chunk
+                && address >= e.start
+                && req_end <= e.end
+                && e.epochs == cur_epochs
+                && let Some(sh) = e.shadow.upgrade()
+                && !sh.is_invalidated()
+            {
+                return Some(sh);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert_entry(
+        &mut self,
+        address: u64,
+        size: u32,
+        cur_epochs: (u64, u64, u64),
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    ) {
+        let (start, span_len) = shadow.span();
+        let Some(end) = start.checked_add(span_len) else {
+            return;
+        };
+        let len = u64::from(size).max(1);
+        let Some(req_end) = address.checked_add(len) else {
+            return;
+        };
+        if address < start || req_end > end {
+            return;
+        }
+        let chunk = address >> CBV_SHADOW_CHUNK_SHIFT;
+        if ((req_end - 1) >> CBV_SHADOW_CHUNK_SHIFT) != chunk {
+            return;
+        }
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.end == end && e.start == start && e.chunk == chunk)
+        {
+            existing.epochs = cur_epochs;
+            existing.shadow = std::sync::Arc::downgrade(shadow);
+            return;
+        }
+        let slot = self.next & (self.entries.len() - 1);
+        self.next = self.next.wrapping_add(1);
+        self.entries[slot] = CbvShadowEntry {
+            start,
+            end,
+            chunk,
+            epochs: cur_epochs,
+            shadow: std::sync::Arc::downgrade(shadow),
+        };
+    }
+
+    fn lookup_or_find(
+        &mut self,
+        address: u64,
+        size: u32,
+        cur_epochs: (u64, u64, u64),
+    ) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        if let Some(sh) = self.lookup_cached(address, size, cur_epochs) {
+            return Some(sh);
+        }
+        let sh = crate::shadow::find(address, u64::from(size))?;
+        if sh.in_place() {
+            // `shadow::find` 新建 `in_place` 副本可能推进分片代数，重采当前代数免首拍二次 miss；
+            // 若采样前副本已并发拆除，放弃入缓存。
+            let fresh_epochs = crate::shadow::buffer_epochs(address);
+            if !sh.is_invalidated() {
+                self.insert_entry(address, size, fresh_epochs, &sh);
+            }
+        }
+        Some(sh)
+    }
 }
 
 #[inline]
@@ -10435,16 +10796,20 @@ fn is_transient_cbv(words: [u32; 3], v: &ListView) -> bool {
         || (words[2] >> super::KIND_SHIFT) == super::CONSTANT
 }
 
-/// 跨帧惰性剪枝核心实现：
+/// 跨帧惰性剪枝核心实现（严格维护 `index` 与 `slots` 双向一致）：
 /// - 第一遍：无锁淘汰失活记录（`!is_view_live`）、已回收或已置失效的缓冲（`upgrade().is_none_or(is_invalidated)`）与超 `PRUNE_IDLE_FRAMES`（120 帧）条目；
 /// - 第二遍（仅当清理后仍超 `PRUNE_SOFT_LIMIT`）：保护当帧条目（`last_frame == frame`），优先回收 2 帧未命中的瞬态 CBV 与超 `PRUNE_TIGHT_IDLE_FRAMES`（16 帧）闲置条目。
-fn prune_list_view_map(
-    made: &mut std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+fn prune_list_view_store(
+    store: &mut ListViewStore,
     free_slots: &mut Vec<u32>,
     frame: u64,
     is_live: impl Fn([u32; 3]) -> bool,
 ) {
-    made.retain(|&words, v| {
+    let slots = &mut store.slots;
+    store.index.retain(|&words, &mut slot_idx| {
+        let Some(v) = slots.get(slot_idx as usize).and_then(Option::as_ref) else {
+            return false;
+        };
         let buf_dead = matches!(
             &v.resolved,
             ResolvedTarget::Buffer { shadow, .. }
@@ -10454,14 +10819,20 @@ fn prune_list_view_map(
         let expired = v.last_frame != frame
             && list_view_expired(frame, v.last_frame, ListViews::PRUNE_IDLE_FRAMES);
         if dead || expired {
-            free_slots.push(v.at);
+            if let Some(old) = slots.get_mut(slot_idx as usize).and_then(Option::take) {
+                free_slots.push(old.at);
+            }
             false
         } else {
             true
         }
     });
-    if made.len() > ListViews::PRUNE_SOFT_LIMIT {
-        made.retain(|&words, v| {
+    if store.index.len() > ListViews::PRUNE_SOFT_LIMIT {
+        let slots = &mut store.slots;
+        store.index.retain(|&words, &mut slot_idx| {
+            let Some(v) = slots.get(slot_idx as usize).and_then(Option::as_ref) else {
+                return false;
+            };
             if v.last_frame == frame {
                 return true;
             }
@@ -10469,7 +10840,9 @@ fn prune_list_view_map(
                 && frame.saturating_sub(v.last_frame) >= ListViews::PRUNE_TRANSIENT_CBV_IDLE_FRAMES;
             let tight_expired = list_view_expired(frame, v.last_frame, ListViews::PRUNE_TIGHT_IDLE_FRAMES);
             if transient || tight_expired {
-                free_slots.push(v.at);
+                if let Some(old) = slots.get_mut(slot_idx as usize).and_then(Option::take) {
+                    free_slots.push(old.at);
+                }
                 false
             } else {
                 true
@@ -10481,19 +10854,19 @@ fn prune_list_view_map(
 /// 槽位耗尽（`next_slot + 2 > SLOTS`）时的恢复策略：先剪枝尝试回收 `free_slots` 保留稳定缓存；
 /// 仅当剪枝后 `free_slots` 仍空时兜底整表清零归位。返回 `true` 表示已产出可复用 `free_slots`。
 fn recover_list_views_when_full(
-    made: &mut std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    store: &mut ListViewStore,
     free_slots: &mut Vec<u32>,
     next_slot: &mut u32,
     last_prune_frame: &mut u64,
     frame: u64,
     is_live: impl Fn([u32; 3]) -> bool,
 ) -> bool {
-    prune_list_view_map(made, free_slots, frame, is_live);
+    prune_list_view_store(store, free_slots, frame, is_live);
     *last_prune_frame = frame;
     if !free_slots.is_empty() {
         true
     } else {
-        made.clear();
+        store.clear();
         free_slots.clear();
         *next_slot = 0;
         false
@@ -10511,7 +10884,8 @@ pub(crate) struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    store: ListViewStore,
+    cbv_shadows: CbvShadowCache,
 }
 
 impl ListViews {
@@ -10547,7 +10921,8 @@ impl ListViews {
                 heap,
                 step,
                 start,
-                made: Default::default(),
+                store: ListViewStore::default(),
+                cbv_shadows: CbvShadowCache::default(),
             })
         }
     }
@@ -10559,15 +10934,24 @@ impl ListViews {
     }
 
     #[inline]
-    pub(crate) fn update_listed(&mut self, words: [u32; 3], listed: Listed) {
-        if let Some(made) = self.made.get_mut(&words) {
-            made.listed = listed;
-        }
+    fn get(&self, words: &[u32; 3]) -> Option<&ListView> {
+        self.store.get(words).map(|(_, e)| e)
+    }
+
+    #[inline]
+    fn get_at(&self, slot_idx: u32, words: [u32; 3]) -> Option<&ListView> {
+        self.store.get_at(slot_idx, words)
+    }
+
+    /// Pass 2 O(1) 槽位直索回写 `Listed` 元数据（校验 `words` 一致，失配自动回退索引查表）。
+    #[inline]
+    pub(crate) fn update_listed_at(&mut self, slot_idx: u32, words: [u32; 3], listed: Listed) {
+        self.store.update_listed_at(slot_idx, words, listed);
     }
 
     /// 跨帧惰性剪枝：回收死视图、失活缓冲、超期条目及软上限压力下的瞬态 CBV。
     fn prune_stale(&mut self, frame: u64) {
-        prune_list_view_map(&mut self.made, &mut self.free_slots, frame, |k| {
+        prune_list_view_store(&mut self.store, &mut self.free_slots, frame, |k| {
             super::is_view_live(k[1], k[2])
         });
         self.last_prune_frame = frame;
@@ -10576,7 +10960,7 @@ impl ListViews {
     /// 槽位将满时优先剪枝复用 `free_slots`，仅当剪枝后仍无空槽时整表清零。
     fn recover_when_full(&mut self) -> bool {
         recover_list_views_when_full(
-            &mut self.made,
+            &mut self.store,
             &mut self.free_slots,
             &mut self.next_slot,
             &mut self.last_prune_frame,
@@ -10592,7 +10976,7 @@ pub(crate) fn peek_list_view_resolved(words: [u32; 3]) -> Option<(ResolvedTarget
         .try_with(|cell| {
             let guard = cell.try_borrow().ok()?;
             let views = guard.as_ref()?;
-            let made = views.made.get(&words)?;
+            let made = views.get(&words)?;
             Some((made.resolved.clone(), made.epoch, made.mip_deferred))
         })
         .ok()
@@ -10777,7 +11161,8 @@ pub(crate) fn with_list_views<R>(enabled: bool, f: impl FnOnce(Option<&mut ListV
                 views.frame = frame;
                 views.last_prune_frame = frame;
                 views.reclaim_gen = reclaim;
-                views.made.clear();
+                views.store.clear();
+                views.cbv_shadows.clear();
                 views.free_slots.clear();
                 views.next_slot = 0;
                 if LIST_VIEWS_SPILL_NONEMPTY.with(std::cell::Cell::get) {
@@ -10796,7 +11181,7 @@ pub(crate) fn with_list_views<R>(enabled: bool, f: impl FnOnce(Option<&mut ListV
                     });
                     LIST_VIEWS_SPILL_NONEMPTY.with(|f| f.set(false));
                 }
-                if should_prune_list_views(frame, views.last_prune_frame, views.made.len()) {
+                if should_prune_list_views(frame, views.last_prune_frame, views.store.len()) {
                     views.prune_stale(frame);
                 }
             }

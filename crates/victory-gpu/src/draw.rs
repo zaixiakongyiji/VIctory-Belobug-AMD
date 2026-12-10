@@ -37,6 +37,8 @@ struct TableGroup {
     slot: u8,
     has_cbv: bool,
     has_uav: bool,
+    has_high_srv: bool,
+    srv_mask: u64,
     max_dword: u32,
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
@@ -59,6 +61,8 @@ impl TablePlan {
                 slot,
                 has_cbv: false,
                 has_uav: false,
+                has_high_srv: false,
+                srv_mask: 0,
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
@@ -71,8 +75,21 @@ impl TablePlan {
                 .binary_search(&u.slot)
                 .expect("table slot collected from these declarations");
             let group = &mut groups[i];
-            group.has_cbv |= u.kind == ResourceType::Cbv;
-            group.has_uav |= u.kind == ResourceType::Uav;
+            match u.kind {
+                ResourceType::Cbv => group.has_cbv = true,
+                ResourceType::Uav => group.has_uav = true,
+                ResourceType::Srv => {
+                    let k = u.table_offset_dwords / 8;
+                    if k < 64 && u.table_offset_dwords.is_multiple_of(8) {
+                        group.srv_mask |= 1u64 << k;
+                    } else {
+                        group.has_high_srv = true;
+                    }
+                }
+                _ => {
+                    group.has_high_srv = true;
+                }
+            }
             group.max_dword = group.max_dword.max(u.table_offset_dwords);
             direct.push((i, group.entries.len()));
             group
@@ -481,13 +498,17 @@ struct SrvReadableEntry {
 
 /// 提交后由 `list::Detached` 持有的动态描述符槽位批句柄（与 `State` 解耦，
 /// 令 `State` 及其缓存与容器永久驻留 `List` 复用容量，不再整坨移入 `retire`）。
+/// `kept` 保活本列表动态槽绑定的去重 COM 资源：`release()` 仅归还动态槽位号，
+/// `kept` 留待 `list::Detached` 走完 `bury_lag` 后随 `Drop` 由异步 reaper 释放，严防 GPU UAF。
 #[derive(Default)]
 pub(crate) struct DetachedTables {
     dynamic: Vec<(usize, u32, u32)>,
+    #[allow(dead_code)]
+    kept: Vec<ID3D12Resource>,
 }
 
 impl DetachedTables {
-    /// 列表在 GPU 落地后立即归还动态描述符槽位（无需等待 `bury_lag` 延迟）。
+    /// 列表在 GPU 落地后立即归还动态描述符槽位（不提前清空 `kept`，保持完整 `bury_lag` 护栏）。
     pub(crate) fn release(&mut self) {
         if !self.dynamic.is_empty() {
             crate::descriptor::release_dynamic_batch(&self.dynamic);
@@ -584,6 +605,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// 本列表动态描述符槽绑定的去重 COM 资源保活，随 `take_dynamic()` 原地移入 `DetachedTables`。
+    dynamic_kept: Vec<ID3D12Resource>,
+    /// `dynamic_kept` 懒分配去重过滤表（`512 × 16 B = 8 KiB`），以 `reset_gen` O(1) 复位。
+    dynamic_kept_seen: Option<Box<[(u64, usize)]>>,
     /// Per-list bump slab of dynamic descriptor slots `(heap_ptr, next_slot, remaining)`
     /// carved from `HostHeap::dynamic` in 128-slot chunks to avoid taking the
     /// global `HostHeap::next` mutex on every table (~9.5k/frame -> ~500/frame).
@@ -606,11 +631,40 @@ impl Drop for State {
         if !self.dynamic.is_empty() {
             crate::descriptor::release_dynamic_batch(&self.dynamic);
         }
+        if !self.dynamic_kept.is_empty() {
+            for res in self.dynamic_kept.drain(..) {
+                crate::host::retire_resource(res);
+            }
+            crate::host::flush_retired_tls();
+        }
     }
 }
 
 impl State {
     const DYNAMIC_SLAB: u32 = 128;
+    const DYNAMIC_KEPT_SEEN_SLOTS: usize = 512;
+
+    /// 列表级动态槽 COM 资源去重保活：每列表首次出现的底层 COM 指针克隆一次存入 `dynamic_kept`，
+    /// 其余重复引用零锁、零 `AddRef` 跳过。
+    #[inline]
+    fn keep_dynamic_resource(&mut self, resource: &ID3D12Resource) {
+        let raw = resource.as_raw() as usize;
+        if raw == 0 {
+            return;
+        }
+        let state_gen = self.reset_gen.0;
+        let seen = self
+            .dynamic_kept_seen
+            .get_or_insert_with(|| vec![(0u64, 0usize); Self::DYNAMIC_KEPT_SEEN_SLOTS].into_boxed_slice());
+        let h = (raw as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let slot = ((h >> 55) as usize) & (Self::DYNAMIC_KEPT_SEEN_SLOTS - 1);
+        let entry = &mut seen[slot];
+        if entry.0 == state_gen && entry.1 == raw {
+            return;
+        }
+        *entry = (state_gen, raw);
+        self.dynamic_kept.push(resource.clone());
+    }
 
     fn alloc_dynamic(
         &mut self,
@@ -647,7 +701,7 @@ impl State {
         Some(first)
     }
 
-    /// 推进单调复位世代号使 `direct_srv`/`srv_readable` O(1) 逻辑失效；极罕见回绕至 0 时清零数组兜底。
+    /// 推进单调复位世代号使 `direct_srv`/`srv_readable`/`dynamic_kept_seen` O(1) 逻辑失效；极罕见回绕至 0 时清零数组兜底。
     #[inline]
     fn advance_reset_gen(&mut self) {
         let next = self.reset_gen.0.wrapping_add(1);
@@ -659,16 +713,20 @@ impl State {
             if let Some(cache) = &mut self.srv_readable {
                 cache.fill(SrvReadableEntry::default());
             }
+            if let Some(seen) = &mut self.dynamic_kept_seen {
+                seen.fill((0, 0));
+            }
         } else {
             self.reset_gen = ResetGen(next);
         }
     }
 
-    /// 仅摘取动态描述符槽位交给 `list::Detached` 保活至 GPU 落地，
+    /// 仅摘取动态描述符槽位与去重保活资源交给 `list::Detached` 保活至 GPU 落地与 `bury_lag`，
     /// 原位清空本轮录制的临时引用并保留 `State` 全部堆缓存与容器容量。
     pub(crate) fn take_dynamic(&mut self) -> DetachedTables {
         self.dynamic_slab = None;
         let dynamic = std::mem::take(&mut self.dynamic);
+        let kept = std::mem::take(&mut self.dynamic_kept);
         self.fresh_tables.clear();
         self.cbv_pages.clear();
         self.cbv_refresh_epoch = (0, 0);
@@ -679,7 +737,7 @@ impl State {
         self.batch = None;
         self.advance_reset_gen();
         self.tables_gone = true;
-        DetachedTables { dynamic }
+        DetachedTables { dynamic, kept }
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -690,7 +748,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.dynamic_kept.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -701,6 +759,12 @@ impl State {
         if !self.dynamic.is_empty() {
             crate::descriptor::release_dynamic_batch(&self.dynamic);
             self.dynamic.clear();
+        }
+        if !self.dynamic_kept.is_empty() {
+            for res in self.dynamic_kept.drain(..) {
+                crate::host::retire_resource(res);
+            }
+            crate::host::flush_retired_tls();
         }
         self.fresh_tables.clear();
         self.cbv_pages.clear();
@@ -2693,6 +2757,8 @@ impl State {
             cbv_refresh_epoch,
             cbv_pages,
             dynamic,
+            dynamic_kept,
+            dynamic_kept_seen: _,
             dynamic_slab,
             root_srv_slots,
             root_uav_slots,
@@ -2742,6 +2808,12 @@ impl State {
         if !dynamic.is_empty() {
             crate::descriptor::release_dynamic_batch(dynamic);
             dynamic.clear();
+        }
+        if !dynamic_kept.is_empty() {
+            for res in dynamic_kept.drain(..) {
+                crate::host::retire_resource(res);
+            }
+            crate::host::flush_retired_tls();
         }
         root_srv_slots.clear();
         root_uav_slots.clear();
@@ -5888,17 +5960,28 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let _p2_tbl = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_TABLES_TOTAL);
         let mut fresh = [0u64; 4];
+        let mut resolved_groups: [Option<(
+            u64,
+            &'static crate::descriptor::Heap,
+            &'static crate::descriptor::host::HostHeap,
+        )>; 16] = [None; 16];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
-        for group in &plan.groups {
+        for (gi, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    }),
-                    _ => false,
-                };
+            let needs_snapshot = if group.has_cbv {
+                true
+            } else if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot))
+                && let Some(heap) = self.heap_of(table)
+                && let Some(host) = heap.host()
+            {
+                let needs = group.needs_snapshot(heap, host.count(), table);
+                if needs && gi < resolved_groups.len() {
+                    resolved_groups[gi] = Some((table, heap, host));
+                }
+                needs
+            } else {
+                false
+            };
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -5913,24 +5996,32 @@ impl State {
             }
         }
         let mut made = Few::default();
-        for group in &plan.groups {
+        for (gi, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
                 continue;
             }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-                continue;
+            let (table, heap, host) = if let Some(cached) = resolved_groups.get(gi).copied().flatten() {
+                if cached.1.samplers() || !(cached.0 - cached.1.start).is_multiple_of(32) {
+                    continue;
+                }
+                cached
+            } else {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                    continue;
+                };
+                let Some(heap) = self.heap_of(table) else {
+                    continue;
+                };
+                if heap.samplers() || !(table - heap.start).is_multiple_of(32) {
+                    continue;
+                }
+                let Some(host) = heap.host() else {
+                    continue;
+                };
+                (table, heap, host)
             };
             let entries = &group.entries;
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
-            if heap.samplers() || (table - heap.start) % 32 != 0 {
-                continue;
-            }
-            let Some(host) = heap.host() else {
-                continue;
-            };
             let mut selected: Few<u32, 16> = Few::default();
             for index in &group.indexed {
                 let constant = self.user_value(
@@ -5990,8 +6081,9 @@ impl State {
                 let _p2_fhit = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FRESH_HIT);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_HIT);
                 let first = known.first;
-                // 内容命中新标题表址时，同步标记新标题槽位为 tabled 并按当前 `group`/`selected` 补齐纹理槽镜像。
-                if known.last_table != table {
+                // 内容命中新标题表址时，同步标记新标题槽位为 tabled 并按当前 `group`/`selected` 补齐纹理槽镜像；
+                // `last_tables` 内联记录 4 个表址防多表交替重扫，镜像走 `mirror_listed_after` 免二次 `view()`。
+                if !known.seen_table(table) {
                     if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
                         let frame = crate::frame::current();
                         if n <= 64 {
@@ -6001,28 +6093,73 @@ impl State {
                                 host.slots_tabled(title + k, 1, frame);
                             }
                         }
-                        for &k in &known.texture_slots {
+                        let mut need_mirror: Few<(u32, [u32; 3]), 16> = Few::default();
+                        let mut mask = known.tex_mask;
+                        while mask != 0 {
+                            let k = mask.trailing_zeros();
+                            mask &= mask - 1;
                             let used_tex = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
                             host.texture_slot_tabled(title + k, used_tex);
-                            if fresh_table_needs_mirror_after(
-                                used_tex,
-                                used_tex
-                                    && host.is_quick_texture_ready(title + k, read_cached(k, u64::from(k) * 32)),
-                            ) {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            if used_tex {
+                                let w = read_cached(k, u64::from(k) * 32);
+                                if fresh_table_needs_mirror_after(
+                                    true,
+                                    host.is_quick_texture_ready(title + k, w),
+                                ) {
+                                    need_mirror.push((k, w));
+                                }
                             }
                         }
+                        for &k in &known.tex_high {
+                            let used_tex = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
+                            host.texture_slot_tabled(title + k, used_tex);
+                            if used_tex {
+                                let w = read_cached(k, u64::from(k) * 32);
+                                if fresh_table_needs_mirror_after(
+                                    true,
+                                    host.is_quick_texture_ready(title + k, w),
+                                ) {
+                                    need_mirror.push((k, w));
+                                }
+                            }
+                        }
+                        if !need_mirror.is_empty() {
+                            let list_views = crate::descriptor::host::list_views();
+                            crate::descriptor::host::with_list_views(list_views, |views| {
+                                for &(k, w) in need_mirror.iter() {
+                                    let h = table + u64::from(k) * 32;
+                                    if let Some(v) = views.as_deref()
+                                        && w[0] == crate::descriptor::VIEW_TAG
+                                    {
+                                        host.mirror_listed_after(list, title + k, h, w, v, None);
+                                    } else {
+                                        host.mirror_after(list, title + k, h);
+                                    }
+                                }
+                            });
+                        }
                     }
-                    known.last_table = table;
+                    known.note_table(table);
                 }
-                // 静态 SRV 与 UAV 分离快速路径：只要列表 `write_epoch` 未变，跳过全部静态 SRV，
-                // 仅重放预解析的 `uavs` 动作（及可选的 `selected` 动态索引槽）。
+                let cur_epoch = list.write_epoch();
+                let depth_before = TESTED_DEPTH.get();
+                // 静态 SRV 与 UAV 分离快速路径：
+                // 1) 同 `write_epoch` & 同 `tested_depth` 且所需 `k < 64` 静态 SRV 掩码已全被任一 PSO 就绪 -> O(1) 跨 PSO 直过；
+                // 2) 同 `write_epoch` & 同 `tested_depth` 且无 UAV/高位 SRV -> 仅增量准备差集 SRV 槽，不触发 `built_static`。
                 let fast_uav_ok = !group.has_uav || (known.uav_plan == plan_slot && known.uavs.is_some());
+                let static_srv_fast = if !group.has_high_srv {
+                    known.srv_mask_ready(cur_epoch, depth_before.0, group.srv_mask, false)
+                } else if known.srv_epoch == cur_epoch {
+                    known.srv_ready_high.iter().find(|(r, _)| *r == reader).map(|&(_, d)| d)
+                } else {
+                    None
+                };
                 let mut static_fast_done = false;
+                let mut fast_srv_ready_mask = 0u64;
+                let mut fast_srv_depth_mask = 0u64;
                 if ready_once()
                     && fast_uav_ok
-                    && known.srv_epoch == list.write_epoch()
-                    && let Some(&(_, depth)) = known.srv_ready.iter().find(|(r, _)| *r == reader)
+                    && let Some(depth) = static_srv_fast
                 {
                     let mut uav_ok = true;
                     if group.has_uav
@@ -6046,16 +6183,52 @@ impl State {
                     }
                     if uav_ok {
                         if depth {
-                            TESTED_DEPTH.set((reader.3, true));
+                            TESTED_DEPTH.set((depth_before.0, true));
+                        }
+                        if !group.has_uav
+                            && known.srv_epoch == cur_epoch
+                            && known.srv_ready_depth == depth_before.0
+                        {
+                            fast_srv_ready_mask = known.srv_ready_mask;
+                            fast_srv_depth_mask = known.srv_depth_hit_mask;
                         }
                         static_fast_done = true;
                     }
                 }
+                let delta_srv = if !static_fast_done
+                    && ready_once()
+                    && !group.has_uav
+                    && !group.has_high_srv
+                    && known.srv_epoch == cur_epoch
+                    && known.srv_ready_depth == depth_before.0
+                {
+                    let delta = group.srv_mask & !known.srv_ready_mask;
+                    let prev_depth_hit =
+                        (group.srv_mask & known.srv_ready_mask & known.srv_depth_hit_mask) != 0;
+                    Some((delta, prev_depth_hit, known.srv_ready_mask, known.srv_depth_hit_mask))
+                } else {
+                    None
+                };
+                let was_epoch = known.srv_epoch;
+                let mut cached_static = if !static_fast_done && delta_srv.is_none() {
+                    known.take_static_plan(plan_slot)
+                } else {
+                    None
+                };
                 if static_fast_done {
                     if !selected.is_empty() {
-                        let depth_before = TESTED_DEPTH.get();
                         for &k in selected.iter() {
                             if group.entry(k).is_some() {
+                                continue;
+                            }
+                            if !group.has_uav
+                                && k < 64
+                                && (fast_srv_ready_mask & (1u64 << k)) != 0
+                                && list.write_epoch() == cur_epoch
+                            {
+                                if (fast_srv_depth_mask & (1u64 << k)) != 0 {
+                                    TESTED_DEPTH.set((depth_before.0, true));
+                                }
                                 continue;
                             }
                             let w = read_cached(k, u64::from(k) * 32);
@@ -6086,20 +6259,139 @@ impl State {
                     made.push((slot, first * 32));
                     continue;
                 }
-                let depth_before = TESTED_DEPTH.get();
+                if let Some((delta_mask, prev_depth_hit, mut ready_mask, mut depth_mask)) = delta_srv {
+                    let mut delta_depth_hit = prev_depth_hit;
+                    let mut add_ready = 0u64;
+                    let mut add_depth = 0u64;
+                    let mut epoch_ok = true;
+                    let mut m = delta_mask;
+                    while m != 0 {
+                        let k = m.trailing_zeros();
+                        m &= m - 1;
+                        let w = read_cached(k, u64::from(k) * 32);
+                        let ep_now = list.write_epoch();
+                        if w[0] == crate::descriptor::VIEW_TAG
+                            && let Some(hit) = self.srv_readable_hit(w, depth_before.0, ep_now)
+                        {
+                            if hit {
+                                delta_depth_hit = true;
+                                add_depth |= 1u64 << k;
+                            }
+                            if ep_now == cur_epoch {
+                                add_ready |= 1u64 << k;
+                            } else {
+                                epoch_ok = false;
+                            }
+                            continue;
+                        }
+                        if let Some(view) = crate::descriptor::view_words(w) {
+                            let prev = TESTED_DEPTH.get().1;
+                            TESTED_DEPTH.set((depth_before.0, false));
+                            readable(list, ResourceType::Srv, &view);
+                            let hit = TESTED_DEPTH.get().1;
+                            TESTED_DEPTH.set((depth_before.0, prev || hit));
+                            let ep_after = list.write_epoch();
+                            if w[0] == crate::descriptor::VIEW_TAG {
+                                self.note_srv_readable(w, depth_before.0, ep_after, hit);
+                            }
+                            if hit {
+                                delta_depth_hit = true;
+                                add_depth |= 1u64 << k;
+                            }
+                            if ep_after == cur_epoch {
+                                add_ready |= 1u64 << k;
+                            } else {
+                                epoch_ok = false;
+                            }
+                        } else if ep_now == cur_epoch {
+                            add_ready |= 1u64 << k;
+                        } else {
+                            epoch_ok = false;
+                        }
+                    }
+                    if delta_depth_hit {
+                        TESTED_DEPTH.set((depth_before.0, true));
+                    }
+                    if epoch_ok && list.write_epoch() == cur_epoch {
+                        ready_mask |= add_ready;
+                        depth_mask |= add_depth & add_ready;
+                        if let Some(known) = self.fresh_tables.get_mut(&key) {
+                            known.srv_ready_mask |= add_ready;
+                            known.srv_depth_hit_mask |= add_depth & add_ready;
+                        }
+                    } else if let Some(known) = self.fresh_tables.get_mut(&key) {
+                        known.reset_srv_state(list.write_epoch(), depth_before.0);
+                        ready_mask = 0;
+                        depth_mask = 0;
+                    }
+                    if !selected.is_empty() {
+                        for &k in selected.iter() {
+                            if group.entry(k).is_some() {
+                                continue;
+                            }
+                            if k < 64
+                                && (ready_mask & (1u64 << k)) != 0
+                                && list.write_epoch() == cur_epoch
+                            {
+                                if (depth_mask & (1u64 << k)) != 0 {
+                                    TESTED_DEPTH.set((depth_before.0, true));
+                                }
+                                continue;
+                            }
+                            let w = read_cached(k, u64::from(k) * 32);
+                            if w[0] == crate::descriptor::VIEW_TAG
+                                && let Some(hit) = self.srv_readable_hit(w, depth_before.0, list.write_epoch())
+                            {
+                                if hit {
+                                    TESTED_DEPTH.set((depth_before.0, true));
+                                }
+                                continue;
+                            }
+                            if let Some(view) = crate::descriptor::view_words(w)
+                                && let Some(kind) = view_kind(&view)
+                            {
+                                if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
+                                    let prev = TESTED_DEPTH.get().1;
+                                    TESTED_DEPTH.set((depth_before.0, false));
+                                    readable(list, kind, &view);
+                                    let hit = TESTED_DEPTH.get().1;
+                                    TESTED_DEPTH.set((depth_before.0, prev || hit));
+                                    self.note_srv_readable(w, depth_before.0, list.write_epoch(), hit);
+                                } else {
+                                    readable(list, kind, &view);
+                                }
+                            }
+                        }
+                    }
+                    made.push((slot, first * 32));
+                    continue;
+                }
                 TESTED_DEPTH.set((depth_before.0, false));
                 let mut collected_uavs: Vec<UavAction> = Vec::new();
                 let mut uavs_ok = true;
-                let mut cached_static = known.take_static_plan(plan_slot);
                 let mut static_cache_valid = cached_static.is_some();
                 let mut built_static: Vec<CachedStaticEntry> = Vec::new();
-                let mut built_static_ok = cached_static.is_none();
+                let mut built_static_ok =
+                    cached_static.is_none() && (was_epoch != cur_epoch || group.has_uav || group.has_high_srv);
+                let mut slow_srv_ready_mask = 0u64;
+                let mut slow_srv_depth_mask = 0u64;
                 if let Some(cached) = cached_static.as_mut() {
-                    for entry in cached.iter_mut() {
+                    for (entry, u) in cached
+                        .iter_mut()
+                        .zip(entries.iter().filter(|u| u.kind != ResourceType::Cbv))
+                    {
                         if entry.kind == ResourceType::Srv {
+                            let k = u.table_offset_dwords / 8;
+                            let track_bit = k < 64 && u.table_offset_dwords.is_multiple_of(8);
                             if let Some(hit) = self.srv_readable_hit(entry.words, depth_before.0, list.write_epoch()) {
                                 if hit {
                                     TESTED_DEPTH.set((depth_before.0, true));
+                                }
+                                if track_bit {
+                                    slow_srv_ready_mask |= 1u64 << k;
+                                    if hit {
+                                        slow_srv_depth_mask |= 1u64 << k;
+                                    }
                                 }
                                 continue;
                             }
@@ -6120,6 +6412,12 @@ impl State {
                             let hit = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
                             self.note_srv_readable(entry.words, depth_before.0, list.write_epoch(), hit);
+                            if track_bit {
+                                slow_srv_ready_mask |= 1u64 << k;
+                                if hit {
+                                    slow_srv_depth_mask |= 1u64 << k;
+                                }
+                            }
                         } else {
                             let act = match replay_cached_static_entry(list, entry) {
                                 Some(act) => act,
@@ -6148,11 +6446,19 @@ impl State {
                 } else {
                     for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                         let k = u.table_offset_dwords / 8;
+                        let track_bit =
+                            u.kind == ResourceType::Srv && k < 64 && u.table_offset_dwords.is_multiple_of(8);
                         let w = read_cached(k, u64::from(u.table_offset_dwords) * 4);
                         if u.kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                             if let Some(hit) = self.srv_readable_hit(w, depth_before.0, list.write_epoch()) {
                                 if hit {
                                     TESTED_DEPTH.set((depth_before.0, true));
+                                }
+                                if track_bit {
+                                    slow_srv_ready_mask |= 1u64 << k;
+                                    if hit {
+                                        slow_srv_depth_mask |= 1u64 << k;
+                                    }
                                 }
                                 // 命中 `SrvReadableCache` 时直接从线程局部 `ListViews` 复用预解析目标构建多 PSO 静态缓存，
                                 // 不再误置 `built_static_ok = false` 导致跨 PSO 反复失效。
@@ -6175,6 +6481,12 @@ impl State {
                                 let hit = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((depth_before.0, prev || hit));
                                 self.note_srv_readable(w, depth_before.0, list.write_epoch(), hit);
+                                if track_bit {
+                                    slow_srv_ready_mask |= 1u64 << k;
+                                    if hit {
+                                        slow_srv_depth_mask |= 1u64 << k;
+                                    }
+                                }
                                 if built_static_ok {
                                     if let Some(ce) = cached_entry {
                                         built_static.push(ce);
@@ -6183,12 +6495,30 @@ impl State {
                                     }
                                 }
                             } else {
+                                if track_bit {
+                                    slow_srv_ready_mask |= 1u64 << k;
+                                }
                                 built_static_ok = false;
                             }
                             continue;
                         }
                         if let Some(view) = crate::descriptor::view_words(w) {
+                            let prev = if track_bit {
+                                let p = TESTED_DEPTH.get().1;
+                                TESTED_DEPTH.set((depth_before.0, false));
+                                p
+                            } else {
+                                false
+                            };
                             let (act, cached_entry) = readable_and_cache(list, u.kind, w, &view);
+                            if track_bit {
+                                let hit = TESTED_DEPTH.get().1;
+                                TESTED_DEPTH.set((depth_before.0, prev || hit));
+                                slow_srv_ready_mask |= 1u64 << k;
+                                if hit {
+                                    slow_srv_depth_mask |= 1u64 << k;
+                                }
+                            }
                             if let Some(act) = act {
                                 collected_uavs.push(act);
                             } else if u.kind == ResourceType::Uav {
@@ -6202,6 +6532,9 @@ impl State {
                                 }
                             }
                         } else {
+                            if track_bit {
+                                slow_srv_ready_mask |= 1u64 << k;
+                            }
                             if u.kind == ResourceType::Uav {
                                 uavs_ok = false;
                             }
@@ -6242,12 +6575,18 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
                 if ready_once() && let Some(known) = self.fresh_tables.get_mut(&key) {
                     let epoch = list.write_epoch();
-                    if known.srv_epoch != epoch {
-                        known.srv_epoch = epoch;
-                        known.srv_ready.clear();
+                    if known.srv_epoch != epoch || known.srv_ready_depth != depth_before.0 {
+                        known.reset_srv_state(epoch, depth_before.0);
                     }
-                    if known.srv_ready.len() < 16 && !known.srv_ready.iter().any(|(r, _)| *r == reader) {
-                        known.srv_ready.push((reader, static_depth));
+                    if fresh_table_can_commit_srv_mask(cur_epoch, epoch, false) {
+                        known.srv_ready_mask |= slow_srv_ready_mask;
+                        known.srv_depth_hit_mask |= slow_srv_depth_mask;
+                        if group.has_high_srv
+                            && known.srv_ready_high.len() < 16
+                            && !known.srv_ready_high.iter().any(|(r, _)| *r == reader)
+                        {
+                            known.srv_ready_high.push((reader, static_depth));
+                        }
                     }
                     if uavs_ok {
                         known.uav_plan = plan_slot;
@@ -6274,9 +6613,9 @@ impl State {
                     made.push((slot, u32::MAX));
                     continue;
                 };
-                self.fresh_tables.insert(key, FreshTable::new_on_miss(first, table));
                 first
             };
+            let mut fresh_entry = FreshTable::new_on_miss(first, table);
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -6298,22 +6637,36 @@ impl State {
             let mut copy_batch = crate::descriptor::host::CopyBatch::new();
             let port_cbv_on = crate::port_cbv::on();
             let recording_id = list.recording_id();
+            let ep_before = list.write_epoch();
             let depth_before = TESTED_DEPTH.get();
             TESTED_DEPTH.set((depth_before.0, false));
-            let mut static_depth_hit = false;
-            let mut collected_uavs: Vec<UavAction> = Vec::new();
-            let mut uavs_ok = true;
-            let mut collected_tex_slots: Vec<u32> = Vec::new();
+            struct MissAcc {
+                static_depth_hit: bool,
+                collected_uavs: Vec<UavAction>,
+                uavs_ok: bool,
+                tex_mask: u64,
+                tex_high: Vec<u32>,
+                srv_ready_mask: u64,
+                srv_depth_mask: u64,
+                selected_uav_ran: bool,
+            }
+            let mut acc = MissAcc {
+                static_depth_hit: false,
+                collected_uavs: Vec::new(),
+                uavs_ok: true,
+                tex_mask: 0,
+                tex_high: Vec::new(),
+                srv_ready_mask: 0,
+                srv_depth_mask: 0,
+                selected_uav_ran: false,
+            };
             let run_fallback = |this: &mut Self,
-                                    k: u32,
-                                    index: u32,
-                                    words: [u32; 3],
-                                    used_kind: Option<ResourceType>,
-                                    is_selected: bool,
-                                    static_depth_hit: &mut bool,
-                                    collected_uavs: &mut Vec<UavAction>,
-                                    uavs_ok: &mut bool,
-                                    collected_tex_slots: &mut Vec<u32>| {
+                                k: u32,
+                                index: u32,
+                                words: [u32; 3],
+                                used_kind: Option<ResourceType>,
+                                is_selected: bool,
+                                acc: &mut MissAcc| {
                 match crate::descriptor::view_from_words(words) {
                     Some(View::Constant(address, size)) => {
                         crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
@@ -6390,19 +6743,36 @@ impl State {
                             let hit = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
                             if hit && used_kind.is_some() {
-                                *static_depth_hit = true;
+                                acc.static_depth_hit = true;
                             }
-                            if used_kind.is_some() && kind == ResourceType::Uav {
-                                if let Some(a) = act {
-                                    collected_uavs.push(a);
-                                } else {
-                                    *uavs_ok = false;
+                            if used_kind == Some(ResourceType::Srv)
+                                && k < 64
+                                && (group.srv_mask & (1u64 << k)) != 0
+                            {
+                                acc.srv_ready_mask |= 1u64 << k;
+                                if hit {
+                                    acc.srv_depth_mask |= 1u64 << k;
+                                }
+                            }
+                            if kind == ResourceType::Uav {
+                                if used_kind.is_some() {
+                                    if let Some(a) = act {
+                                        acc.collected_uavs.push(a);
+                                    } else {
+                                        acc.uavs_ok = false;
+                                    }
+                                } else if is_selected {
+                                    acc.selected_uav_ran = true;
                                 }
                             }
                         }
                         let is_tex = crate::descriptor::host::is_texture_view(&view);
                         if is_tex {
-                            collected_tex_slots.push(k);
+                            if k < 64 {
+                                acc.tex_mask |= 1u64 << k;
+                            } else {
+                                acc.tex_high.push(k);
+                            }
                         }
                         if let Some(title) = title_first
                             && is_tex
@@ -6421,7 +6791,12 @@ impl State {
                         if let Some(uk) = used_kind {
                             once!(slot, "a table entry without a view");
                             if uk == ResourceType::Uav {
-                                *uavs_ok = false;
+                                acc.uavs_ok = false;
+                            } else if uk == ResourceType::Srv
+                                && k < 64
+                                && (group.srv_mask & (1u64 << k)) != 0
+                            {
+                                acc.srv_ready_mask |= 1u64 << k;
                             }
                         }
                     }
@@ -6435,7 +6810,7 @@ impl State {
                     let can_fast_epoch = !group.has_uav && selected.is_empty();
                     // `!can_fast_epoch` 时传入哨兵 `u64::MAX`（永不等于真实 `write_epoch`），
                     // 确保 `make_listed_slot` 对 SRV 与 `cbv_direct == 2` 均返回 `resolved` 供 Pass 2 使用。
-                    let pass1_epoch = if can_fast_epoch { list.write_epoch() } else { u64::MAX };
+                    let pass1_epoch = if can_fast_epoch { ep_before } else { u64::MAX };
                     let wgen = GPU_WRITE_GEN.get() as usize;
                     LISTED_POST.with_borrow_mut(|post| {
                         post.clear();
@@ -6466,8 +6841,10 @@ impl State {
                                         used_kind,
                                         is_selected,
                                         &mut copy_batch,
+                                        |res| self.keep_dynamic_resource(res),
                                     ) {
                                         crate::descriptor::host::ListedOutcome::Hit {
+                                            slot_idx,
                                             listed,
                                             resolved,
                                         } => {
@@ -6478,7 +6855,11 @@ impl State {
                                                 continue;
                                             }
                                             if listed.texture {
-                                                collected_tex_slots.push(k);
+                                                if k < 64 {
+                                                    acc.tex_mask |= 1u64 << k;
+                                                } else {
+                                                    acc.tex_high.push(k);
+                                                }
                                             }
                                             if listed.cbv_direct == 0
                                                 && can_fast_epoch
@@ -6505,10 +6886,21 @@ impl State {
                                                     srv_ready_hit,
                                                     tabled_ok,
                                                 ) {
-                                                    if srv_ready_hit && listed.ready.3 {
-                                                        TESTED_DEPTH.set((depth_before.0, true));
-                                                        if used_kind.is_some() {
-                                                            static_depth_hit = true;
+                                                    if srv_ready_hit {
+                                                        if listed.ready.3 {
+                                                            TESTED_DEPTH.set((depth_before.0, true));
+                                                            if used_kind.is_some() {
+                                                                acc.static_depth_hit = true;
+                                                            }
+                                                        }
+                                                        if used_kind == Some(ResourceType::Srv)
+                                                            && k < 64
+                                                            && (group.srv_mask & (1u64 << k)) != 0
+                                                        {
+                                                            acc.srv_ready_mask |= 1u64 << k;
+                                                            if listed.ready.3 {
+                                                                acc.srv_depth_mask |= 1u64 << k;
+                                                            }
                                                         }
                                                     }
                                                     continue;
@@ -6516,6 +6908,7 @@ impl State {
                                             }
                                             post.push(SlotPost::ListedHit {
                                                 k,
+                                                slot_idx,
                                                 words,
                                                 listed,
                                                 resolved,
@@ -6561,6 +6954,7 @@ impl State {
                             match item {
                                 SlotPost::ListedHit {
                                     k,
+                                    slot_idx,
                                     words,
                                     mut listed,
                                     resolved,
@@ -6590,7 +6984,7 @@ impl State {
                                                 self.refresh_cbv_pages(list, &sh, address, len as u32);
                                             }
                                             listed.ready = (recording_id, epoch, wgen_now, false);
-                                            v.update_listed(words, listed);
+                                            v.update_listed_at(slot_idx, words, listed);
                                         }
                                         crate::port_cbv::shadow_direct(listed.cbv_size);
                                         continue;
@@ -6604,26 +6998,28 @@ impl State {
                                     if let Some(kind) = kind {
                                         if kind == ResourceType::Srv {
                                             let cur_ep = list.write_epoch();
-                                            if listed.ready.0 == recording_id
+                                            let srv_hit = if listed.ready.0 == recording_id
                                                 && listed.ready.1 == cur_ep
                                                 && listed.ready.2 == depth_before.0
                                             {
                                                 if listed.ready.3 {
                                                     TESTED_DEPTH.set((depth_before.0, true));
                                                     if used_kind.is_some() {
-                                                        static_depth_hit = true;
+                                                        acc.static_depth_hit = true;
                                                     }
                                                 }
+                                                Some(listed.ready.3)
                                             } else if let Some(hit) =
                                                 self.srv_readable_hit(words, depth_before.0, cur_ep)
                                             {
                                                 if hit {
                                                     TESTED_DEPTH.set((depth_before.0, true));
                                                     if used_kind.is_some() {
-                                                        static_depth_hit = true;
+                                                        acc.static_depth_hit = true;
                                                     }
                                                 }
                                                 listed.ready = (recording_id, cur_ep, depth_before.0, hit);
+                                                Some(hit)
                                             } else if let Some(target) = resolved.as_ref() {
                                                 let prev = TESTED_DEPTH.get().1;
                                                 TESTED_DEPTH.set((depth_before.0, false));
@@ -6631,22 +7027,59 @@ impl State {
                                                 let hit = TESTED_DEPTH.get().1;
                                                 TESTED_DEPTH.set((depth_before.0, prev || hit));
                                                 if hit && used_kind.is_some() {
-                                                    static_depth_hit = true;
+                                                    acc.static_depth_hit = true;
                                                 }
                                                 let ep = list.write_epoch();
                                                 listed.ready = (recording_id, ep, depth_before.0, hit);
                                                 self.note_srv_readable(words, depth_before.0, ep, hit);
+                                                Some(hit)
+                                            } else if can_fast_epoch
+                                                && listed.ready.0 == recording_id
+                                                && listed.ready.1 == pass1_epoch
+                                                && listed.ready.2 == depth_before.0
+                                            {
+                                                if listed.ready.3 {
+                                                    TESTED_DEPTH.set((depth_before.0, true));
+                                                    if used_kind.is_some() {
+                                                        acc.static_depth_hit = true;
+                                                    }
+                                                }
+                                                Some(listed.ready.3)
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(hit) = srv_hit
+                                                && used_kind == Some(ResourceType::Srv)
+                                                && k < 64
+                                                && (group.srv_mask & (1u64 << k)) != 0
+                                            {
+                                                acc.srv_ready_mask |= 1u64 << k;
+                                                if hit {
+                                                    acc.srv_depth_mask |= 1u64 << k;
+                                                }
                                             }
                                         } else if let Some(target) = resolved.as_ref() {
                                             if let Some(act) = readable_resolved(list, kind, target) {
-                                                if used_kind.is_some() && kind == ResourceType::Uav {
-                                                    collected_uavs.push(act);
+                                                if kind == ResourceType::Uav {
+                                                    if used_kind.is_some() {
+                                                        acc.collected_uavs.push(act);
+                                                    } else if is_selected {
+                                                        acc.selected_uav_ran = true;
+                                                    }
                                                 }
-                                            } else if used_kind.is_some() && kind == ResourceType::Uav {
-                                                uavs_ok = false;
+                                            } else if kind == ResourceType::Uav {
+                                                if used_kind.is_some() {
+                                                    acc.uavs_ok = false;
+                                                } else if is_selected {
+                                                    acc.selected_uav_ran = true;
+                                                }
                                             }
-                                        } else if used_kind.is_some() && kind == ResourceType::Uav {
-                                            uavs_ok = false;
+                                        } else if kind == ResourceType::Uav {
+                                            if used_kind.is_some() {
+                                                acc.uavs_ok = false;
+                                            } else if is_selected {
+                                                acc.selected_uav_ran = true;
+                                            }
                                         }
                                     }
                                     if let Some(title) = title_first
@@ -6666,12 +7099,13 @@ impl State {
                                                     table + u64::from(k) * 32,
                                                     words,
                                                     v,
+                                                    Some(slot_idx),
                                                 );
                                             }
                                         }
                                     }
                                     if was != (listed.ready, listed.tabled) {
-                                        v.update_listed(words, listed);
+                                        v.update_listed_at(slot_idx, words, listed);
                                     }
                                 }
                                 SlotPost::InlineConstant { index, address, size } => {
@@ -6687,18 +7121,7 @@ impl State {
                                     self.defer_scratch_cbv(list, heap_ptr, host, index, address, size);
                                 }
                                 SlotPost::Fallback { k, index, words, used_kind, is_selected } => {
-                                    run_fallback(
-                                        self,
-                                        k,
-                                        index,
-                                        words,
-                                        used_kind,
-                                        is_selected,
-                                        &mut static_depth_hit,
-                                        &mut collected_uavs,
-                                        &mut uavs_ok,
-                                        &mut collected_tex_slots,
-                                    );
+                                    run_fallback(self, k, index, words, used_kind, is_selected, &mut acc);
                                 }
                             }
                         }
@@ -6717,18 +7140,7 @@ impl State {
                         }
                         let used_kind = group.entry(k).map(|u| u.kind);
                         let is_selected = used_kind.is_none() && selected.binary_search(&k).is_ok();
-                        run_fallback(
-                            self,
-                            k,
-                            index,
-                            words,
-                            used_kind,
-                            is_selected,
-                            &mut static_depth_hit,
-                            &mut collected_uavs,
-                            &mut uavs_ok,
-                            &mut collected_tex_slots,
-                        );
+                        run_fallback(self, k, index, words, used_kind, is_selected, &mut acc);
                     }
                 }
             });
@@ -6738,18 +7150,27 @@ impl State {
             }
             let table_depth = TESTED_DEPTH.get().1;
             TESTED_DEPTH.set((depth_before.0, depth_before.1 || table_depth));
-            // 首次 miss 结束时填充 `FreshTable` 的 `srv_epoch`/`srv_ready`/`uavs`（`static_plans` 保持空，
-            // 延迟到真正发生首次跨 `write_epoch` 或多 PSO 命中时再按需构建）。
-            if ready_once() && let Some(known) = self.fresh_tables.get_mut(&key) {
-                known.srv_epoch = list.write_epoch();
-                known.srv_ready.clear();
-                known.srv_ready.push((reader, static_depth_hit));
-                known.texture_slots = collected_tex_slots;
-                if uavs_ok {
-                    known.uav_plan = plan_slot;
-                    known.uavs = Some(collected_uavs);
+            // 首次 miss 结束时填充 `FreshTable` 并单次插入 `self.fresh_tables`（免二次哈希查找；
+            // `static_plans` 保持空，延迟到真正发生跨 `write_epoch`/UAV/高位 SRV 命中时按需构建）。
+            fresh_entry.tex_mask = acc.tex_mask;
+            fresh_entry.tex_high = acc.tex_high;
+            if ready_once() {
+                let ep_after = list.write_epoch();
+                fresh_entry.srv_epoch = ep_after;
+                fresh_entry.srv_ready_depth = depth_before.0;
+                if fresh_table_can_commit_srv_mask(ep_before, ep_after, acc.selected_uav_ran) {
+                    fresh_entry.srv_ready_mask = acc.srv_ready_mask;
+                    fresh_entry.srv_depth_hit_mask = acc.srv_depth_mask;
+                    if group.has_high_srv {
+                        fresh_entry.srv_ready_high.push((reader, acc.static_depth_hit));
+                    }
+                }
+                if acc.uavs_ok {
+                    fresh_entry.uav_plan = plan_slot;
+                    fresh_entry.uavs = Some(acc.collected_uavs);
                 }
             }
+            self.fresh_tables.insert(key, fresh_entry);
             made.push((slot, first * 32));
         }
         crate::host::flush_retired_tls();
@@ -7759,10 +8180,19 @@ fn fresh_table_needs_mirror_after(used_tex: bool, quick_tex_ready: bool) -> bool
     used_tex && !quick_tex_ready
 }
 
+/// 判定本表准备前后是否未发生任何 `write_epoch` 推进（含同表静态 UAV 或 `selected` 动态 UAV 改代）：
+/// 仅在 `!selected_uav_ran && ep_after == ep_before` 时允许提交 `srv_ready_mask` 跨 PSO 复用，
+/// 杜绝同表静态 UAV 推进 `write_epoch` 后将旧代 SRV 掩码误标到新代导致后续无 UAV PSO 漏屏障。
+#[inline]
+fn fresh_table_can_commit_srv_mask(ep_before: u64, ep_after: u64, selected_uav_ran: bool) -> bool {
+    !selected_uav_ran && ep_after == ep_before
+}
+
 /// `tables()` Pass 1（集中描述符入批）向 Pass 2（`readable`/`mirror_after`/回退）传递的槽级后置任务。
 enum SlotPost {
     ListedHit {
         k: u32,
+        slot_idx: u32,
         words: [u32; 3],
         listed: crate::descriptor::host::Listed,
         resolved: Option<crate::descriptor::host::ResolvedTarget>,
@@ -7797,37 +8227,89 @@ thread_local! {
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
-    /// 最近为之登记过 `slots_tabled` 的标题表地址（内容去重命中新表址时补记）。
-    last_table: u64,
-    /// 表内全部纹理槽偏移 `k`，供内容去重命中新表址时按当前 `group`/`selected` 补记 `texture_slot_tabled` 与 `mirror_after`。
-    texture_slots: Vec<u32>,
+    /// 最近登记过 `slots_tabled`/`texture_slot_tabled` 的至多 4 个标题表地址（零堆分配，防多表交替重扫）。
+    last_tables: [u64; 4],
+    last_table_next: u8,
+    /// 表内偏移 `k < 64` 的纹理槽位掩码（零堆分配）。
+    tex_mask: u64,
+    /// 罕见 `k >= 64` 纹理槽偏移溢出列表（默认空，零堆分配）。
+    tex_high: Vec<u32>,
     /// 所有静态 SRV 与缓冲 UAV `refresh` 已就绪时的列表 `write_epoch`。
     srv_epoch: u64,
-    /// 已在该 `srv_epoch` 下就绪的 `(plan_ptr, root_slot, direct_len, tested_depth)` 及是否命中 tested depth。
-    srv_ready: Vec<((usize, u8, usize, usize), bool)>,
+    /// `srv_ready_mask` / `srv_depth_hit_mask` 对应的 `TESTED_DEPTH.0`。
+    srv_ready_depth: usize,
+    /// 在 `(srv_epoch, srv_ready_depth)` 下已完成 SRV 读取准备的 `k < 64` 槽位掩码（跨 PSO 共享）。
+    srv_ready_mask: u64,
+    /// `srv_ready_mask` 中命中 `srv_ready_depth` 的槽位掩码。
+    srv_depth_hit_mask: u64,
+    /// 仅当存在 `k >= 64` 高位 SRV（`group.has_high_srv`）时使用的表级就绪列表（默认空，零堆分配）。
+    srv_ready_high: Vec<((usize, u8, usize, usize), bool)>,
     /// `uavs` 对应的 `(TablePlan 指针, 根表槽位)`，防止同管线不同根槽复用同表时串槽。
     uav_plan: (usize, u8),
     /// 静态 UAV 预解析动作；`Some` 时命中直接重放 UAV 而跳过静态 SRV。
     uavs: Option<Vec<UavAction>>,
-    /// 最多缓存 4 组 `(TablePlan 指针, 根表槽位)` 对应的静态 SRV/UAV 预解析条目，消除多 PSO 复用同表时的反复失效。
+    /// 最多缓存 4 组 `(TablePlan 指针, 根表槽位)` 对应的静态 SRV/UAV 预解析条目，仅在真正跨 `write_epoch` 时惰性构建。
     static_plans: Vec<((usize, u8), Vec<CachedStaticEntry>)>,
 }
 
 impl FreshTable {
     const MAX_STATIC_PLANS: usize = 4;
 
-    /// `FreshTable` miss 构造器：不急切分配 `static_plans`（零堆分配），仅在首次跨 `write_epoch` 或多 PSO 命中时惰性填充。
+    /// `FreshTable` miss 构造器：全内联零堆分配（不急切分配 `tex_high`/`srv_ready_high`/`static_plans`）。
     fn new_on_miss(first: u32, last_table: u64) -> Self {
         Self {
             first,
-            last_table,
-            texture_slots: Vec::new(),
+            last_tables: [last_table, 0, 0, 0],
+            last_table_next: 1,
+            tex_mask: 0,
+            tex_high: Vec::new(),
             srv_epoch: 0,
-            srv_ready: Vec::new(),
+            srv_ready_depth: 0,
+            srv_ready_mask: 0,
+            srv_depth_hit_mask: 0,
+            srv_ready_high: Vec::new(),
             uav_plan: (0, 0),
             uavs: None,
             static_plans: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn seen_table(&self, table: u64) -> bool {
+        table != 0 && self.last_tables.contains(&table)
+    }
+
+    #[inline]
+    fn note_table(&mut self, table: u64) {
+        if table == 0 || self.last_tables.contains(&table) {
+            return;
+        }
+        let idx = usize::from(self.last_table_next & 3);
+        self.last_tables[idx] = table;
+        self.last_table_next = self.last_table_next.wrapping_add(1);
+    }
+
+    #[inline]
+    fn reset_srv_state(&mut self, epoch: u64, depth: usize) {
+        self.srv_epoch = epoch;
+        self.srv_ready_depth = depth;
+        self.srv_ready_mask = 0;
+        self.srv_depth_hit_mask = 0;
+        self.srv_ready_high.clear();
+    }
+
+    /// 同 `write_epoch` & 同 `tested_depth` 下检查 `want_mask` 全部 `k < 64` 静态 SRV 是否已由任意 PSO 准备就绪。
+    #[inline]
+    fn srv_mask_ready(&self, epoch: u64, depth: usize, want_mask: u64, has_high: bool) -> Option<bool> {
+        if !has_high && self.srv_epoch == epoch {
+            if want_mask == 0 {
+                return Some(false);
+            }
+            if self.srv_ready_depth == depth && (want_mask & !self.srv_ready_mask) == 0 {
+                return Some((want_mask & self.srv_depth_hit_mask) != 0);
+            }
+        }
+        None
     }
 
     fn take_static_plan(&mut self, plan_slot: (usize, u8)) -> Option<Vec<CachedStaticEntry>> {
@@ -9174,16 +9656,7 @@ mod tests {
     fn fresh_table_caches_up_to_four_static_plans_without_thrashing() {
         use super::{CachedStaticEntry, CachedStaticTarget, FreshTable};
         use victory_shader::native::ResourceType;
-        let mut ft = FreshTable {
-            first: 0,
-            last_table: 0,
-            texture_slots: Vec::new(),
-            srv_epoch: 0,
-            srv_ready: Vec::new(),
-            uav_plan: (0, 0),
-            uavs: None,
-            static_plans: Vec::new(),
-        };
+        let mut ft = FreshTable::new_on_miss(0, 0);
         let mk_entry = |id: u32| CachedStaticEntry {
             kind: ResourceType::Srv,
             words: [crate::descriptor::VIEW_TAG, id, 1],
@@ -9290,19 +9763,10 @@ mod tests {
         state.target_handles.push(0x6666);
         state.ambient_tables.push((1, 32));
         state.cbv_pages.insert((0x7777, 3));
-        state.fresh_tables.insert(
-            (0x8888, 4, 1, 2),
-            FreshTable {
-                first: 8,
-                last_table: 0x9999,
-                texture_slots: vec![0],
-                srv_epoch: 5,
-                srv_ready: Vec::new(),
-                uav_plan: (0, 0),
-                uavs: None,
-                static_plans: Vec::new(),
-            },
-        );
+        let mut ft = FreshTable::new_on_miss(8, 0x9999);
+        ft.tex_mask = 1;
+        ft.srv_epoch = 5;
+        state.fresh_tables.insert((0x8888, 4, 1, 2), ft);
         state.fenced = true;
         state.vb_dirty = true;
         state.ib_dirty = true;
@@ -9362,19 +9826,9 @@ mod tests {
         state
             .direct_srv
             .get_or_insert_with(|| vec![DirectSrvEntry::default(); 1024].into_boxed_slice());
-        state.fresh_tables.insert(
-            (0x1000, 2, 3, 4),
-            FreshTable {
-                first: 0,
-                last_table: 0x2000,
-                texture_slots: Vec::new(),
-                srv_epoch: 7,
-                srv_ready: Vec::new(),
-                uav_plan: (0, 0),
-                uavs: None,
-                static_plans: Vec::new(),
-            },
-        );
+        let mut ft = FreshTable::new_on_miss(0, 0x2000);
+        ft.srv_epoch = 7;
+        state.fresh_tables.insert((0x1000, 2, 3, 4), ft);
         // 未注册测试堆址在 `release_dynamic_batch` 中被安全过滤，不解引用。
         state.dynamic.push((0xDEAD_BEEF, 0, 128));
         state.dynamic_slab = Some((0xDEAD_BEEF, 16, 112));
@@ -9536,6 +9990,160 @@ mod tests {
         drop(sh);
         let after_drop = ft.take_static_plan(plan_slot).expect("entry still stored until replay");
         assert!(validate_cached_static_target(&after_drop[0]).is_none());
+    }
+
+    #[test]
+    fn detached_tables_keeps_deduped_resources_past_release_and_reset_gen_wraps() {
+        use super::{ResetGen, State};
+
+        // 1. 去重过滤表总内存严格 <= 16 KiB（当前 512 × 16 B = 8 KiB），且惰性分配。
+        assert_eq!(State::DYNAMIC_KEPT_SEEN_SLOTS * std::mem::size_of::<(u64, usize)>(), 8192);
+        assert!(State::DYNAMIC_KEPT_SEEN_SLOTS * std::mem::size_of::<(u64, usize)>() <= 16 * 1024);
+
+        let mut state = State::default();
+        assert!(state.dynamic_kept_seen.is_none());
+        assert!(state.dynamic_kept.is_empty());
+
+        // 2. 验证 `reset_gen` 回绕（`u64::MAX -> 1`）必定清零 `dynamic_kept_seen` 避免陈旧世代碰撞。
+        state.dynamic_kept_seen = Some(vec![(1u64, 0x1234usize); State::DYNAMIC_KEPT_SEEN_SLOTS].into_boxed_slice());
+        let seen_ptr = state.dynamic_kept_seen.as_ref().unwrap().as_ptr();
+        state.reset_gen = ResetGen(u64::MAX);
+        state.reset(std::ptr::null());
+        assert_eq!(state.reset_gen, ResetGen(1));
+        assert_eq!(state.dynamic_kept_seen.as_ref().unwrap().as_ptr(), seen_ptr);
+        assert!(state.dynamic_kept_seen.as_ref().unwrap().iter().all(|&e| e == (0, 0)));
+
+        // 3. 若本机 D3D12 设备可用，使用真实 `ID3D12Resource` 端到端检验去重、`take_dynamic` 与 `release()` 保活。
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some((res_a, _)) = host.shared_buffer(4096) else {
+            return;
+        };
+        let Some((res_b, _)) = host.shared_buffer(4096) else {
+            return;
+        };
+        state.keep_dynamic_resource(&res_a);
+        state.keep_dynamic_resource(&res_a);
+        state.keep_dynamic_resource(&res_b);
+        state.keep_dynamic_resource(&res_a);
+        state.keep_dynamic_resource(&res_b);
+        assert_eq!(state.dynamic_kept.len(), 2, "duplicate COM pointers in one list must deduplicate");
+
+        state.dynamic.push((0xDEAD_BEEF, 0, 64));
+        let mut detached = state.take_dynamic();
+        assert!(state.dynamic.is_empty());
+        assert!(state.dynamic_kept.is_empty());
+        assert_eq!(detached.dynamic.len(), 1);
+        assert_eq!(detached.kept.len(), 2);
+
+        // `DetachedTables::release()` 只归还动态槽位号，严禁提前清空 `kept`（须等 `bury_lag` 后 `Drop`）。
+        detached.release();
+        assert!(detached.dynamic.is_empty());
+        assert_eq!(detached.kept.len(), 2, "kept COM resources must survive release() until Drop");
+
+        // `take_dynamic` 推进 `reset_gen` 后，下轮录制对同一资源可重新登记而不被旧表项误挡。
+        state.keep_dynamic_resource(&res_a);
+        assert_eq!(state.dynamic_kept.len(), 1);
+        drop(detached);
+    }
+
+    #[test]
+    fn fresh_table_cross_pso_srv_mask_hit_and_epoch_depth_invalidation() {
+        use super::{FreshTable, TablePlan, fresh_table_can_commit_srv_mask};
+        use victory_shader::native::{ResourceType, RootType, UsedResource};
+
+        let mk_used = |slot: u8, kind: ResourceType, dword: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: dword,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+
+        // 1. `TablePlan::new` 预计算 `srv_mask` 与 `has_high_srv`（含 k=63 边界、k=64 溢出、非 8 对齐与未知资源类型）。
+        let plan_low = TablePlan::new(
+            &[
+                mk_used(1, ResourceType::Cbv, 8),
+                mk_used(1, ResourceType::Srv, 0),
+                mk_used(1, ResourceType::Srv, 16),
+                mk_used(1, ResourceType::Srv, 63 * 8),
+                mk_used(1, ResourceType::Uav, 24),
+            ],
+            &[],
+        );
+        let g = &plan_low.groups[0];
+        assert!(g.has_cbv && g.has_uav && !g.has_high_srv);
+        assert_eq!(g.srv_mask, (1u64 << 0) | (1u64 << 2) | (1u64 << 63));
+
+        let plan_high = TablePlan::new(&[mk_used(2, ResourceType::Srv, 64 * 8)], &[]);
+        assert!(plan_high.groups[0].has_high_srv);
+        assert_eq!(plan_high.groups[0].srv_mask, 0);
+
+        let plan_unaligned = TablePlan::new(&[mk_used(2, ResourceType::Srv, 4)], &[]);
+        assert!(plan_unaligned.groups[0].has_high_srv);
+        assert_eq!(plan_unaligned.groups[0].srv_mask, 0);
+
+        let plan_other = TablePlan::new(&[mk_used(2, ResourceType::Other(7), 0)], &[]);
+        assert!(plan_other.groups[0].has_high_srv);
+        assert_eq!(plan_other.groups[0].srv_mask, 0);
+
+        // 2. `last_tables` 4 槽环形表址记录：去重且 4 表交替零淘汰，第 5 表淘汰最早槽。
+        let mut ft = FreshTable::new_on_miss(32, 0x1000);
+        assert!(ft.seen_table(0x1000));
+        assert!(!ft.seen_table(0));
+        ft.note_table(0x1000);
+        ft.note_table(0x2000);
+        ft.note_table(0x3000);
+        ft.note_table(0x4000);
+        for t in [0x1000, 0x2000, 0x3000, 0x4000] {
+            assert!(ft.seen_table(t));
+        }
+        ft.note_table(0x5000);
+        assert!(!ft.seen_table(0x1000));
+        for t in [0x2000, 0x3000, 0x4000, 0x5000] {
+            assert!(ft.seen_table(t));
+        }
+
+        // 3. 跨 PSO `srv_mask_ready` 位图 O(1) 命中、深度传播、差集未命中及 `write_epoch`/`depth` 失效。
+        ft.reset_srv_state(10, 0xD000);
+        ft.srv_ready_mask = 0b1011;
+        ft.srv_depth_hit_mask = 0b0010;
+        ft.srv_ready_high.push(((1, 1, 1, 0xD000), true));
+
+        assert_eq!(ft.srv_mask_ready(10, 0xD000, 0b1001, false), Some(false));
+        assert_eq!(ft.srv_mask_ready(10, 0xD000, 0b0011, false), Some(true));
+        assert_eq!(ft.srv_mask_ready(10, 0xD000, 0b1111, false), None);
+        assert_eq!(ft.srv_mask_ready(10, 0xE000, 0, false), Some(false));
+        assert_eq!(ft.srv_mask_ready(10, 0xD000, 0b0011, true), None);
+        assert_eq!(ft.srv_mask_ready(11, 0xD000, 0b0001, false), None);
+        assert_eq!(ft.srv_mask_ready(10, 0xE000, 0b0001, false), None);
+
+        ft.reset_srv_state(11, 0xE000);
+        assert_eq!(ft.srv_epoch, 11);
+        assert_eq!(ft.srv_ready_depth, 0xE000);
+        assert_eq!(ft.srv_ready_mask, 0);
+        assert_eq!(ft.srv_depth_hit_mask, 0);
+        assert!(ft.srv_ready_high.is_empty());
+
+        // 4. 同表静态 UAV 或 `selected` 动态 UAV 推进 `write_epoch`（10 -> 11）时严禁把旧代 SRV 位图提交到新代，
+        //    确保后续无 UAV PSO 不会误命中 `srv_mask_ready` 跳过 `readable(Srv)` / 丢 UAV->SRV 屏障。
+        assert!(fresh_table_can_commit_srv_mask(10, 10, false));
+        assert!(!fresh_table_can_commit_srv_mask(10, 11, false));
+        assert!(!fresh_table_can_commit_srv_mask(10, 10, true));
+        assert!(!fresh_table_can_commit_srv_mask(10, 11, true));
+
+        let mut uav_tbl = FreshTable::new_on_miss(64, 0x6000);
+        let (ep_before, ep_after) = (20u64, 21u64);
+        uav_tbl.reset_srv_state(ep_after, 0xD000);
+        if fresh_table_can_commit_srv_mask(ep_before, ep_after, false) {
+            uav_tbl.srv_ready_mask |= 0b0011;
+        }
+        assert_eq!(uav_tbl.srv_ready_mask, 0);
+        assert_eq!(uav_tbl.srv_mask_ready(ep_after, 0xD000, 0b0001, false), None);
     }
 }
 

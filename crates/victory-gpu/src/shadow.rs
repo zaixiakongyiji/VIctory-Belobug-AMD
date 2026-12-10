@@ -96,11 +96,24 @@ impl RangedCache {
     }
 }
 
-/// 将每页拷贝序号与 16 槽非整页 `RangedCache` 合并至同一互斥锁，
-/// 使 `Shadow::nothing_new` / `Shadow::copy_stale` 省去内层第二把 `ranged` 锁。
+/// 单个 64 KiB 页内最多跟踪 16 个 4 KiB 子页的最近完整取样世代（稀疏分配，全整页缓冲零占用）。
+const MAX_SUB_PAGE_ENTRIES: usize = 1024;
+
+#[derive(Clone, Copy, Default)]
+struct SubPageEntry {
+    /// 已完整取样过的 4 KiB 子页位图（bit k 对应第 k 个 4 KiB 子页在缓冲内的全部字节）。
+    covered_mask: u16,
+    /// 各 4 KiB 子页最近一次完整取样的 asking 世代（0 表示从未完整取样）。
+    sub_at: [u64; 16],
+}
+
+/// 将每页拷贝序号、16 槽非整页 `RangedCache` 与稀疏 4 KiB 子页世代表合并至同一互斥锁，
+/// 使 `Shadow::nothing_new` / `plan_refresh_if_changed` / `plan_stale_runs` 均在单锁内完成。
 struct CopiedState {
     pages: Vec<u64>,
     ranged: RangedCache,
+    /// 稀疏 4 KiB 子页世代表（按 `page - base` 索引，仅当发生非整 64 KiB 刷新时懒分配）。
+    sub_pages: Option<crate::host::ByCopy<SubPageEntry>>,
 }
 
 impl CopiedState {
@@ -108,6 +121,126 @@ impl CopiedState {
         Self {
             pages: vec![0; pages],
             ranged: RangedCache::default(),
+            sub_pages: None,
+        }
+    }
+
+    /// 计算 64 KiB 页 `page` 与缓冲 `[start, end)` 相交的有效 4 KiB 子页掩码。
+    #[inline]
+    fn valid_sub_mask(page: usize, start: usize, end: usize) -> u16 {
+        let page_start = page * PAGE;
+        let lo = start.max(page_start);
+        let hi = end.min(page_start.saturating_add(PAGE));
+        if lo >= hi {
+            return 0;
+        }
+        let k_first = (lo - page_start) / KERNEL_PAGE;
+        let k_last = (hi - page_start).div_ceil(KERNEL_PAGE);
+        let count = k_last - k_first;
+        if count >= 16 {
+            u16::MAX
+        } else {
+            (((1u32 << count) - 1) << k_first) as u16
+        }
+    }
+
+    /// 计算 `[from, to)` 覆盖的全部 4 KiB 子页中已知的最早取样世代（任一子页未完整取样则返 0），
+    /// 供 `nothing_new` 与融合规划在超过 16 槽 `RangedCache` 后仍能精准短路干净子页区间。
+    fn sub_range_taken(&self, base: usize, from: usize, to: usize) -> u64 {
+        let Some(subs) = self.sub_pages.as_ref() else {
+            return 0;
+        };
+        if subs.is_empty() || from >= to {
+            return 0;
+        }
+        let first = from / PAGE;
+        let last = (to - 1) / PAGE;
+        let mut min_taken = u64::MAX;
+        for page in first..=last {
+            let Some(idx) = page.checked_sub(base) else {
+                return 0;
+            };
+            let Some(&page_at) = self.pages.get(idx) else {
+                return 0;
+            };
+            let Some(entry) = subs.get(&idx) else {
+                if page_at == 0 {
+                    return 0;
+                }
+                min_taken = min_taken.min(page_at);
+                continue;
+            };
+            let p_lo = (page * PAGE).max(from);
+            let p_hi = ((page + 1) * PAGE).min(to);
+            let k_first = (p_lo - page * PAGE) / KERNEL_PAGE;
+            let k_last = (p_hi - page * PAGE).div_ceil(KERNEL_PAGE);
+            for k in k_first..k_last {
+                let sub_at = if (entry.covered_mask >> k) & 1 != 0 {
+                    entry.sub_at[k].max(page_at)
+                } else {
+                    page_at
+                };
+                if sub_at == 0 {
+                    return 0;
+                }
+                min_taken = min_taken.min(sub_at);
+            }
+        }
+        if min_taken == u64::MAX { 0 } else { min_taken }
+    }
+
+    /// 记录 64 KiB 页内已完整覆盖的 4 KiB 子页世代；若该页全部有效子页均已覆盖则自动晋升至整页 `pages`。
+    fn record_sub_pages(
+        &mut self,
+        idx: usize,
+        page: usize,
+        start: usize,
+        end: usize,
+        mask: u16,
+        now: u64,
+    ) {
+        if mask == 0 || now == 0 {
+            return;
+        }
+        let subs = self.sub_pages.get_or_insert_with(Default::default);
+        if !subs.contains_key(&idx) && subs.len() >= MAX_SUB_PAGE_ENTRIES {
+            return;
+        }
+        let page_at = self.pages[idx];
+        let entry = subs.entry(idx).or_default();
+        let mut bits = mask;
+        while bits != 0 {
+            let k = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            entry.covered_mask |= 1 << k;
+            entry.sub_at[k] = entry.sub_at[k].max(now);
+        }
+        let valid = Self::valid_sub_mask(page, start, end);
+        if valid != 0 && (entry.covered_mask & valid) == valid {
+            let mut min_at = u64::MAX;
+            let mut max_at = 0u64;
+            let mut v = valid;
+            while v != 0 {
+                let k = v.trailing_zeros() as usize;
+                v &= v - 1;
+                let t = entry.sub_at[k].max(page_at);
+                min_at = min_at.min(t);
+                max_at = max_at.max(t);
+            }
+            if min_at != u64::MAX && min_at > page_at {
+                self.pages[idx] = min_at;
+            }
+            if max_at <= self.pages[idx] {
+                subs.remove(&idx);
+            }
+        }
+    }
+
+    /// 整页世代更新至 `now` 后清理已被整页覆盖的稀疏子页条目。
+    #[inline]
+    fn clear_sub_page(&mut self, idx: usize) {
+        if let Some(subs) = self.sub_pages.as_mut() {
+            subs.remove(&idx);
         }
     }
 }
@@ -257,6 +390,10 @@ struct Card {
     size: u64,
     /// 若 `cpu` 为经 `take_shared_buffer` 池化分配的 `CardCpu::Gpu`，记录精确分桶字节数（否则为 0）。
     cpu_shared_alloc: u64,
+    /// 若 `Shadow::buffer`（卡侧缓冲）来自 `SPARE_UAV` 池则记录其精确分桶大小（0 表示不归还 UAV 池）。
+    uav_alloc: u64,
+    /// 若 `Shadow::buffer` 回退至 `take_shared_buffer` 池化分配，记录 `(mapped_data, alloc_size)` 供析构回池。
+    card_shared_alloc: (usize, u64),
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -655,23 +792,40 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// 卡侧缓冲分配结果：携带可选的 `SPARE_UAV` 或 `shared_pool` 归还元信息。
+struct CardBacking {
+    buffer: ID3D12Resource,
+    uav_alloc: u64,
+    card_shared_alloc: (usize, u64),
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
-    if there.is_some() || !card_all() || size >= 1 << 30 {
-        return there;
+fn card_for(size: u64) -> Option<CardBacking> {
+    if let Some((buffer, uav_alloc)) = card_room_for(size) {
+        return Some(CardBacking {
+            buffer,
+            uav_alloc,
+            card_shared_alloc: (0, 0),
+        });
+    }
+    if !card_all() || size >= 1 << 30 {
+        return None;
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
     }
-    let (buffer, _) = host.shared_buffer(size)?;
+    let (buffer, data, shared_alloc) = host.take_shared_buffer(size)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some(CardBacking {
+        buffer,
+        uav_alloc: 0,
+        card_shared_alloc: (data as usize, shared_alloc),
+    })
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -688,8 +842,8 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
-/// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+/// [`card_for`] in the card's own memory (`<= 16 MiB` 经 `SPARE_UAV` 复用池分配，`> 16 MiB` 直通 `uav_buffer`).
+fn card_room_for(size: u64) -> Option<(ID3D12Resource, u64)> {
     if !cards() {
         return None;
     }
@@ -708,8 +862,9 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     } else {
         80
     };
+    let check_size = crate::host::Host::card_uav_pool_bucket_size(size).unwrap_or(size);
     if let Some([budget, used, ..]) = memory
-        && used + size > budget / 100 * hundredths
+        && used + check_size > budget / 100 * hundredths
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
@@ -737,11 +892,11 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
+    let got = host.take_card_uav_buffer(size);
+    if got.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
-    buffer
+    got
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -784,19 +939,29 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = window_room_for(size);
-    if there.is_some() || !windows_own() || !cards() {
-        return there;
+fn window_card_for(size: u64) -> Option<CardBacking> {
+    if let Some((buffer, uav_alloc)) = window_room_for(size) {
+        return Some(CardBacking {
+            buffer,
+            uav_alloc,
+            card_shared_alloc: (0, 0),
+        });
+    }
+    if !windows_own() || !cards() {
+        return None;
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
     if !host.card_ready() {
         return None;
     }
-    let (buffer, _) = host.shared_buffer(size)?;
+    let (buffer, data, shared_alloc) = host.take_shared_buffer(size)?;
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some(CardBacking {
+        buffer,
+        uav_alloc: 0,
+        card_shared_alloc: (data as usize, shared_alloc),
+    })
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -874,8 +1039,8 @@ fn windows_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
 }
 
-/// [`window_card_for`] in the card's own memory.
-fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+/// [`window_card_for`] in the card's own memory (`<= 16 MiB` 经 `SPARE_UAV` 池分配).
+fn window_room_for(size: u64) -> Option<(ID3D12Resource, u64)> {
     let most = window_card_most();
     if most == 0 || !cards() {
         return None;
@@ -884,8 +1049,9 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    let check_size = crate::host::Host::card_uav_pool_bucket_size(size).unwrap_or(size);
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * window_card_line(window_card_percent())
+        && used + check_size > budget / 100 * window_card_line(window_card_percent())
     {
         return None;
     }
@@ -893,11 +1059,11 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
+    let got = host.take_card_uav_buffer(size);
+    if got.is_none() {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
-    buffer
+    got
 }
 
 /// What went up, by send: its number, and the offsets, in order and joined
@@ -3820,12 +3986,29 @@ impl Drop for Shadow {
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
-            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
-                CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+            // 若该 `Shadow` 已随 `let_go_idle -> host::retire` 完成 `bury_lag`，独占时直接走 `return_*_ready`。
+            let gpu_retired = self.retired_for_gpu.load(Ordering::Acquire);
+            if let Some(before) = card.before.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+                let hash_bytes = card_hash_bytes(card.size);
+                CARD_BYTES[1].fetch_sub(hash_bytes, Ordering::Relaxed);
+                // 兼容 `card_before` 经 `shared_pool::take_uav`（含 256 B Placed 预算槽）分配的哈希缓冲：
+                // 校验实际缓冲宽度等于池分桶大小后按所有权移交归还（零 `.clone()`，确保 `references == 1` 精准回收 Placed 槽）。
+                // SAFETY: `before` 为有效的 `ID3D12Resource`。
+                if let Some(alloc) = crate::host::Host::uav_pool_bucket_size(hash_bytes)
+                    && unsafe { before.GetDesc().Width } == alloc
+                {
+                    if crate::host::references(&before) == 1 {
+                        if gpu_retired {
+                            crate::host::Host::return_uav_buffer_ready(before, alloc);
+                        } else {
+                            crate::host::Host::return_uav_buffer(before, alloc);
+                        }
+                    } else {
+                        crate::host::Host::defer_return_uav_buffer(before, alloc);
+                    }
+                }
             }
             // 若卡侧副本持有池化分配的 CPU 共享暂存缓冲，析构时独占则立即归还，仍有外部引用则延迟尝试回池。
-            // 若该 `Shadow` 已随 `let_go_idle -> host::retire` 完成 `bury_lag`，独占时直接走 `return_shared_buffer_ready`。
-            let gpu_retired = self.retired_for_gpu.load(Ordering::Acquire);
             if card.cpu_shared_alloc > 0
                 && !self.data.is_null()
                 && let CardCpu::Gpu(ref cpu_buf) = card.cpu
@@ -3838,6 +4021,32 @@ impl Drop for Shadow {
                     }
                 } else {
                     crate::host::defer_return_shared_buffer(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
+                }
+            }
+            // 卡侧设备 UAV 缓冲按 `references == 1` 与 `BURY_LAG` 安全归还 `SPARE_UAV`（COM 释放在池锁外）。
+            if card.uav_alloc > 0 {
+                if crate::host::references(&self.buffer) == 1 {
+                    if gpu_retired {
+                        crate::host::Host::return_uav_buffer_ready(self.buffer.clone(), card.uav_alloc);
+                    } else {
+                        crate::host::Host::return_uav_buffer(self.buffer.clone(), card.uav_alloc);
+                    }
+                } else {
+                    crate::host::Host::defer_return_uav_buffer(self.buffer.clone(), card.uav_alloc);
+                }
+            }
+            // 卡侧回退至写回共享缓冲时同样按 `references == 1` 与 `BURY_LAG` 归还 `shared_pool`。
+            if card.card_shared_alloc.1 > 0 && card.card_shared_alloc.0 != 0 {
+                let ptr = card.card_shared_alloc.0 as *mut u8;
+                let alloc = card.card_shared_alloc.1;
+                if crate::host::references(&self.buffer) == 1 {
+                    if gpu_retired {
+                        crate::host::return_shared_buffer_ready(self.buffer.clone(), ptr, alloc);
+                    } else {
+                        crate::host::return_shared_buffer(self.buffer.clone(), ptr, alloc);
+                    }
+                } else {
+                    crate::host::defer_return_shared_buffer(self.buffer.clone(), ptr, alloc);
                 }
             }
         }
@@ -3972,6 +4181,7 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
+#[cfg(test)]
 fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
     const PART: usize = PAGE / 16;
     if parts.iter().all(|&p| p == u16::MAX) {
@@ -4562,6 +4772,8 @@ pub(crate) struct PlannedRefresh {
     pub(crate) per_span: Vec<(usize, usize, usize)>,
     /// 仅当 `VICTORY_REFRESH_CHECK=1` 时记录需在批末复核的 `(g_from, g_to)`。
     pub(crate) check_ranges: Vec<(usize, usize)>,
+    /// 单遍融合规划中被 `nothing_new` 快筛直接跳过的干净区间数量。
+    pub(crate) skipped_spans: usize,
 }
 
 /// 是否开启 `VICTORY_REFRESH_CHECK=1` 刷新后抽样校验。
@@ -5653,61 +5865,233 @@ impl Shadow {
         bytes
     }
 
+    /// 将 `[from, to)` 避开 `pending` 与非写监视 `card_owned` 后的可刷新空隙写入 `out_gaps`（复用调用方缓冲）。
+    fn collect_free_gaps(
+        &self,
+        from: usize,
+        to: usize,
+        watched_state: u8,
+        busy: &mut Vec<(usize, usize)>,
+        out_gaps: &mut Vec<(usize, usize)>,
+    ) {
+        out_gaps.clear();
+        busy.clear();
+        if self.pending_count.load(Ordering::Acquire) != 0 {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            for &(a, e) in pending.iter() {
+                if a < to && e > from {
+                    busy.push((a, e));
+                }
+            }
+        }
+        if !matches!(watched_state, 1 | GUARDED) && self.card_owned_any.load(Ordering::Acquire) {
+            let owned = self.card_owned.lock().unwrap_or_else(|e| e.into_inner());
+            if !owned.is_empty() {
+                let before = busy.len();
+                busy.extend(owned.overlapping(from, to));
+                let left: usize = busy[before..]
+                    .iter()
+                    .map(|&(a, e)| e.min(to) - a.max(from))
+                    .sum();
+                if left != 0 {
+                    crate::wc::unwatched(left as u64);
+                }
+            }
+        }
+        if busy.is_empty() {
+            out_gaps.push((from, to));
+            return;
+        }
+        if busy.len() > 1 {
+            busy.sort_unstable();
+        }
+        let mut at = from;
+        for &(a, e) in busy.iter() {
+            if a > at {
+                out_gaps.push((at, a));
+            }
+            at = at.max(e);
+            if at >= to {
+                break;
+            }
+        }
+        if at < to {
+            out_gaps.push((at, to));
+        }
+    }
+
     /// 为外层单次扁平 `wide_each` 批量规划本副本的脏执行切片：
     /// 仅在规划阶段完成 `pending`/`card_owned` 拆隙、`watch::writes` 查询与 `copied` 页表更新，
     /// 并将 `>= 512 KiB` 大脏段拆分为 `64 KiB` 对齐的互斥 `256 KiB` 切片，严格不跨越 `pending` 写区。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_refresh_spans(&self, spans: &[(usize, usize)]) -> PlannedRefresh {
+        self.plan_refresh_inner(spans, false)
+    }
+
+    /// 单遍融合快筛 + 切片规划：在单次 `self.copied.lock()` 内完成 `nothing_new` 判定、
+    /// `watch::asked` 零系统调用查表与 `plan_stale_runs_locked` 规划，消除两遍加锁与双轮 `wide_each`。
+    pub(crate) fn plan_refresh_if_changed(&self, spans: &[(usize, usize)]) -> PlannedRefresh {
+        self.plan_refresh_inner(spans, true)
+    }
+
+    fn plan_refresh_inner(&self, spans: &[(usize, usize)], allow_skip_clean: bool) -> PlannedRefresh {
         let mut out = PlannedRefresh {
             chunks: Vec::new(),
             per_span: Vec::with_capacity(spans.len()),
             check_ranges: Vec::new(),
+            skipped_spans: 0,
         };
         if self.place.is_some() {
-            for &(from, to) in spans {
-                out.per_span.push((from, to, 0));
+            if allow_skip_clean {
+                out.skipped_spans = spans.len();
+            } else {
+                for &(from, to) in spans {
+                    out.per_span.push((from, to, 0));
+                }
             }
             return out;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let base = start / PAGE;
         let do_check = refresh_check_on();
-        let mut card_whole_if_unknown: Option<bool> = None;
+        let mut watched_state = self.watched.load(Ordering::Relaxed);
+        let mut busy: Vec<(usize, usize)> = Vec::new();
+        let mut gaps: Vec<(usize, usize)> = Vec::new();
         let mut split_buf: Vec<(usize, usize, bool)> = Vec::new();
+        let mut any_unknown_take = false;
+        // 严守锁顺序：在获取 `self.copied` 之前一次性快照 `self.pending`，避免与 `copied` 形成锁嵌套。
+        let pending_snap: Vec<(usize, usize)> = if self.pending_count.load(Ordering::Acquire) != 0 {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            Vec::new()
+        };
+
+        // 对已知写监视/守卫副本，仅持单次 `copied.lock()` 完成快筛与 `watch::asked` 就地规划；
+        // 仅当个别空隙未命中 `asked` 需要内核/守卫 `watch::writes` 时才临时放锁。
+        let mut copied_guard = if matches!(watched_state, 1 | GUARDED) {
+            Some(self.copied.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            None
+        };
+
         for &(address, span_end) in spans {
             let (from, to) = (address.max(start), span_end.min(end));
             if from >= to {
-                out.per_span.push((address, span_end, 0));
+                if allow_skip_clean {
+                    out.skipped_spans += 1;
+                } else {
+                    out.per_span.push((address, span_end, 0));
+                }
                 continue;
             }
+            if !matches!(watched_state, 1 | GUARDED) && self.card_owned_any.load(Ordering::Acquire) {
+                copied_guard.take();
+                self.collect_free_gaps(from, to, watched_state, &mut busy, &mut gaps);
+            } else {
+                gaps.clear();
+                if pending_snap.is_empty() {
+                    gaps.push((from, to));
+                } else {
+                    busy.clear();
+                    for &(a, e) in &pending_snap {
+                        if a < to && e > from {
+                            busy.push((a, e));
+                        }
+                    }
+                    if busy.is_empty() {
+                        gaps.push((from, to));
+                    } else {
+                        if busy.len() > 1 {
+                            busy.sort_unstable();
+                        }
+                        let mut at = from;
+                        for &(a, e) in &busy {
+                            if a > at {
+                                gaps.push((at, a));
+                            }
+                            at = at.max(e);
+                            if at >= to {
+                                break;
+                            }
+                        }
+                        if at < to {
+                            gaps.push((at, to));
+                        }
+                    }
+                }
+            }
+            if gaps.is_empty() {
+                if allow_skip_clean {
+                    out.skipped_spans += 1;
+                } else {
+                    out.per_span.push((address, span_end, 0));
+                }
+                continue;
+            }
+            if allow_skip_clean && matches!(watched_state, 1 | GUARDED) {
+                let copied = copied_guard
+                    .get_or_insert_with(|| self.copied.lock().unwrap_or_else(|e| e.into_inner()));
+                let all_clean = gaps.iter().all(|&(g_from, g_to)| {
+                    let ranged = copied
+                        .ranged
+                        .get(g_from, g_to)
+                        .max(copied.sub_range_taken(base, g_from, g_to));
+                    crate::watch::nothing_new(g_from, g_to, base, &copied.pages, ranged)
+                });
+                if all_clean {
+                    out.skipped_spans += 1;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::copystat::{C, add};
+                        let checked: usize = gaps.iter().map(|&(a, b)| b - a).sum();
+                        add(C::Checked, checked as u64);
+                        add(C::Unchanged, checked as u64);
+                    }
+                    continue;
+                }
+            }
+
             let mut span_copied = 0usize;
-            self.for_each_free_gap(from, to, |g_from, g_to| {
-                if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-                    if let Some((now, written)) = crate::watch::writes(g_from, g_to, true) {
-                        let guarded =
-                            crate::watch::guarded(g_from, g_to) || self.watched.load(Ordering::Relaxed) == GUARDED;
-                        self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                        let runs = self.plan_stale_runs(g_from, g_to, now, &written);
-                        let copied: usize = runs.iter().map(|r| r.1 - r.0).sum();
+            for &(g_from, g_to) in &gaps {
+                if watched_state != NOT_WATCHED {
+                    // 优先在当前 `copied` 锁内命中 `watch::asked`（零系统调用、免二次加锁）。
+                    let fast_asked = if matches!(watched_state, 1 | GUARDED) {
+                        crate::watch::asked(g_from, g_to)
+                    } else {
+                        None
+                    };
+                    let writes_res = if let Some(hit) = fast_asked {
+                        Some(hit)
+                    } else {
+                        // 放锁后执行可能涉及内核/守卫的 `watch::writes`，绝不持 `copied` 锁做系统调用。
+                        copied_guard.take();
+                        let res = crate::watch::writes(g_from, g_to, true);
+                        if res.is_some() {
+                            let guarded = crate::watch::guarded(g_from, g_to) || watched_state == GUARDED;
+                            watched_state = if guarded { GUARDED } else { 1 };
+                            self.watched.store(watched_state, Ordering::Relaxed);
+                        }
+                        res
+                    };
+                    if let Some((now, written)) = writes_res {
+                        let copied = copied_guard.get_or_insert_with(|| {
+                            self.copied.lock().unwrap_or_else(|e| e.into_inner())
+                        });
+                        let runs = self.plan_stale_runs_locked(copied, g_from, g_to, now, &written);
+                        let copied_bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
                         #[cfg(feature = "diagnostics")]
                         {
                             use crate::copystat::{C, add};
                             add(C::Checked, (g_to - g_from) as u64);
-                            add(C::Unchanged, (g_to - g_from).saturating_sub(copied) as u64);
+                            add(C::Unchanged, (g_to - g_from).saturating_sub(copied_bytes) as u64);
                         }
                         if do_check {
                             out.check_ranges.push((g_from, g_to));
                         }
                         for (r_from, r_to, known) in runs {
-                            let whole = if known {
-                                false
-                            } else {
-                                *card_whole_if_unknown.get_or_insert_with(|| {
-                                    self.card.as_ref().is_some_and(|card| {
-                                        !self.data.is_null()
-                                            && (self.changes_only.load(Ordering::Relaxed) || send_changed())
-                                            && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none()
-                                    })
-                                })
-                            };
+                            if !known {
+                                any_unknown_take = true;
+                            }
                             split_buf.clear();
                             split_dirty_run(r_from, r_to, known, &mut split_buf);
                             for &(c_from, c_to, c_known) in &split_buf {
@@ -5716,14 +6100,15 @@ impl Shadow {
                                     to: c_to,
                                     kind: RefreshChunkKind::Take {
                                         known: c_known,
-                                        whole,
+                                        whole: false,
                                     },
                                 });
                             }
                         }
-                        span_copied += copied;
-                        return;
+                        span_copied += copied_bytes;
+                        continue;
                     }
+                    watched_state = NOT_WATCHED;
                     self.watched.store(NOT_WATCHED, Ordering::Relaxed);
                 }
                 let len = g_to - g_from;
@@ -5739,8 +6124,25 @@ impl Shadow {
                     });
                 }
                 span_copied += len;
-            });
+            }
             out.per_span.push((address, span_end, span_copied));
+        }
+
+        // 先释放 `self.copied` 锁再按需检查 `card.before`，保持严格锁序且避免干净缓冲加锁。
+        drop(copied_guard);
+        if any_unknown_take {
+            let whole = self.card.as_ref().is_some_and(|card| {
+                !self.data.is_null()
+                    && (self.changes_only.load(Ordering::Relaxed) || send_changed())
+                    && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+            });
+            if whole {
+                for chunk in &mut out.chunks {
+                    if let RefreshChunkKind::Take { known: false, whole: w } = &mut chunk.kind {
+                        *w = true;
+                    }
+                }
+            }
         }
         out
     }
@@ -5868,7 +6270,10 @@ impl Shadow {
         let base = start / PAGE;
         let same = (0..gap_count).all(|i| {
             let (g_from, g_to) = gaps[i];
-            let ranged = copied.ranged.get(g_from, g_to);
+            let ranged = copied
+                .ranged
+                .get(g_from, g_to)
+                .max(copied.sub_range_taken(base, g_from, g_to));
             crate::watch::nothing_new(g_from, g_to, base, &copied.pages, ranged)
         });
         #[cfg(feature = "diagnostics")]
@@ -5968,22 +6373,42 @@ impl Shadow {
     }
 
     /// 在 `self.copied` 锁内规划 `[from, to)` 中需要拷贝的脏区段 `(from, to, known)`，
-    /// 更新页表与非整页 `ranged` 缓存后即刻释锁，供 `copy_stale` 与扁平 `refresh_spans` 共用。
+    /// 结合 4 KiB `parts_written` 与 16-bit 子页取样世代细化扫描区间，避免同 64 KiB 页内邻近 4 KiB 改写拖累整页。
     fn plan_stale_runs(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> Vec<(usize, usize, bool)> {
-        let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        self.plan_stale_runs_locked(&mut copied, from, to, now, written)
+    }
+
+    fn plan_stale_runs_locked(
+        &self,
+        copied: &mut CopiedState,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+    ) -> Vec<(usize, usize, bool)> {
+        if from >= to {
+            return Vec::new();
+        }
+        enum RunAction {
+            Direct { lo: usize, hi: usize, known: bool },
+            WholeAgain { page: usize, lo: usize, hi: usize, q_idx: usize },
+            SubCheck { lo: usize, hi: usize, k: u8, q_idx: usize },
+        }
+
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let base = start / PAGE;
+        let light = crate::watch::light();
+        let ranged = if light { copied.ranged.get(from, to) } else { 0 };
         let mut writes = written.iter().peekable();
-        // Pages the range holds in part are never noted in `copied`, and
-        // were copied again at every refresh of the range, written or not:
-        // of the heap's buffer views alone two ends for each of 4,400
-        // copies, every frame. A range that was taken whole, and not written
-        // since, is as it was.
-        let ranged = if crate::watch::light() { copied.ranged.get(from, to) } else { 0 };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let mut actions: Vec<RunAction> = Vec::new();
+        let mut parts_queries: Vec<(usize, u64)> = Vec::new();
         let last = (to - 1) / PAGE;
+
         for page in from / PAGE..=last {
+            while writes.peek().is_some_and(|&&(p, _)| p < page) {
+                writes.next();
+            }
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
                     writes.next();
@@ -5991,37 +6416,139 @@ impl Shadow {
                 }
                 _ => 0,
             };
-            let at = &mut copied.pages[page - base];
-            let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+            let idx = page - base;
+            let page_lo = (page * PAGE).max(from);
+            let page_hi = ((page + 1) * PAGE).min(to);
+            let whole_page = (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
+            let sub_entry_copy = copied
+                .sub_pages
+                .as_ref()
+                .and_then(|m| m.get(&idx).copied());
+
+            // 整 64 KiB 页且无稀疏子页条目时走零分支快速路径。
+            if whole_page && sub_entry_copy.is_none() {
+                let at = &mut copied.pages[idx];
+                let taken = (*at).max(ranged);
+                if taken == 0 {
                     *at = now;
+                    actions.push(RunAction::Direct {
+                        lo: page_lo,
+                        hi: page_hi,
+                        known: false,
+                    });
+                } else if write > taken {
+                    *at = now;
+                    let q_idx = parts_queries.len();
+                    parts_queries.push((page, taken));
+                    actions.push(RunAction::WholeAgain {
+                        page,
+                        lo: page_lo,
+                        hi: page_hi,
+                        q_idx,
+                    });
                 }
-                // Cut where pages taken before meet pages never taken.
-                let again = taken != 0;
-                if again {
-                    again_at.push((page, taken));
+                continue;
+            }
+
+            // 非整 64 KiB 页或已含 4 KiB 子页世代状态：按 4 KiB 子页粒度精确切分。
+            let page_taken = copied.pages[idx].max(ranged);
+            let k_first = (page_lo - page * PAGE) / KERNEL_PAGE;
+            let k_last = (page_hi - page * PAGE).div_ceil(KERNEL_PAGE);
+            let mut touched_whole_subs = 0u16;
+            for k in k_first..k_last {
+                let sub_lo = (page * PAGE + k * KERNEL_PAGE).max(start);
+                let sub_hi = (page * PAGE + (k + 1) * KERNEL_PAGE).min(end);
+                let req_lo = sub_lo.max(from);
+                let req_hi = sub_hi.min(to);
+                if req_lo >= req_hi {
+                    continue;
                 }
-                if let Some((first, known)) = run
-                    && known != again
-                {
-                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-                    run = None;
+                let is_whole_sub = req_lo == sub_lo && req_hi == sub_hi;
+                let sub_taken = page_taken.max(
+                    sub_entry_copy
+                        .filter(|e| (e.covered_mask >> k) & 1 != 0)
+                        .map_or(0, |e| e.sub_at[k]),
+                );
+                if sub_taken == 0 {
+                    actions.push(RunAction::Direct {
+                        lo: req_lo,
+                        hi: req_hi,
+                        known: false,
+                    });
+                    if is_whole_sub {
+                        touched_whole_subs |= 1u16 << k;
+                    }
+                } else if write > sub_taken {
+                    let q_idx = if parts_queries.last() == Some(&(page, sub_taken)) {
+                        parts_queries.len() - 1
+                    } else {
+                        let q = parts_queries.len();
+                        parts_queries.push((page, sub_taken));
+                        q
+                    };
+                    actions.push(RunAction::SubCheck {
+                        lo: req_lo,
+                        hi: req_hi,
+                        k: k as u8,
+                        q_idx,
+                    });
+                    if is_whole_sub {
+                        touched_whole_subs |= 1u16 << k;
+                    }
                 }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+            }
+            if whole_page {
+                copied.pages[idx] = now;
+                copied.clear_sub_page(idx);
+            } else if light && touched_whole_subs != 0 {
+                copied.record_sub_pages(idx, page, start, end, touched_whole_subs, now);
             }
         }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+
+        let parts = if parts_queries.is_empty() {
+            Vec::new()
+        } else {
+            crate::watch::parts_written(&parts_queries)
+        };
+
+        let mut runs: Vec<(usize, usize, bool)> = Vec::with_capacity(actions.len());
+        let push_run = |runs: &mut Vec<(usize, usize, bool)>, a: usize, b: usize, known: bool| {
+            if a >= b {
+                return;
+            }
+            match runs.last_mut() {
+                Some((_, end, k)) if *end == a && *k == known => *end = b,
+                _ => runs.push((a, b, known)),
+            }
+        };
+
+        for action in actions {
+            match action {
+                RunAction::Direct { lo, hi, known } => push_run(&mut runs, lo, hi, known),
+                RunAction::WholeAgain { page, lo, hi, q_idx } => {
+                    let mask = parts[q_idx];
+                    if mask == u16::MAX {
+                        push_run(&mut runs, lo, hi, true);
+                    } else {
+                        let mut bits = mask;
+                        while bits != 0 {
+                            let k = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let a = (page * PAGE + k * KERNEL_PAGE).max(lo);
+                            let b = (page * PAGE + (k + 1) * KERNEL_PAGE).min(hi);
+                            push_run(&mut runs, a, b, true);
+                        }
+                    }
+                }
+                RunAction::SubCheck { lo, hi, k, q_idx } => {
+                    if (parts[q_idx] >> k) & 1 != 0 {
+                        push_run(&mut runs, lo, hi, true);
+                    }
+                }
+            }
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        if crate::watch::light() && (!from.is_multiple_of(PAGE) || !to.is_multiple_of(PAGE)) {
+
+        if light && (!from.is_multiple_of(PAGE) || !to.is_multiple_of(PAGE)) {
             // 仅对存在非整页边界的区间记入 `ranged`；整页区间已完整记录到 `copied.pages`，不挤占槽位。
             copied.ranged.record(from, to, now);
         }
@@ -6709,6 +7236,8 @@ impl Shadow {
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
                 cpu_shared_alloc: 0,
+                uav_alloc: 0,
+                card_shared_alloc: (0, 0),
             });
         }
         let shadow = Arc::new(shadow);
@@ -6863,7 +7392,16 @@ impl Shadow {
         };
         let held = *at != 0 && *at >= before && crate::watch::block_published(block);
         if held {
-            *at = (*at).max(now);
+            let next = (*at).max(now);
+            *at = next;
+            if copied
+                .sub_pages
+                .as_ref()
+                .and_then(|m| m.get(&page))
+                .is_some_and(|e| e.sub_at.iter().all(|&t| t <= next))
+            {
+                copied.clear_sub_page(page);
+            }
         }
         held
     }
@@ -6878,7 +7416,7 @@ mod land_tests {
     /// A copy in the card's memory of title memory at `title` (its card side
     /// is never looked at here), all bytes 0 on the CPU's side.
     fn copy_of(title: usize, len: usize) -> Option<Shadow> {
-        let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
+        let (buffer, data, alloc_size) = crate::host::host()?.take_shared_buffer(len as u64)?;
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
@@ -6889,7 +7427,9 @@ mod land_tests {
             sent: Mutex::default(),
             touched: Default::default(),
             size: len as u64,
-            cpu_shared_alloc: 0,
+            cpu_shared_alloc: alloc_size,
+            uav_alloc: 0,
+            card_shared_alloc: (0, 0),
         });
         Some(shadow)
     }
@@ -8188,7 +8728,7 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let (buffer, data, card, shared_alloc) = if card_cpu_heap_ok()
         && let Some(on_card) = card_for(size)
     {
-        crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
+        crate::host::name(&on_card.buffer, || format!("title buffer {start:#x}+{len:#x} on the card"));
         tracing::info!(
             start = format_args!("{start:#x}"),
             len,
@@ -8205,8 +8745,10 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
             touched: Default::default(),
             size,
             cpu_shared_alloc: 0,
+            uav_alloc: on_card.uav_alloc,
+            card_shared_alloc: on_card.card_shared_alloc,
         };
-        (on_card, data, Some(card), 0)
+        (on_card.buffer, data, Some(card), 0)
     } else {
         let (buffer, data, alloc_size) = host()?.take_shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
@@ -8214,7 +8756,7 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
         // memory, and the one just made is the CPU's side.
         match card_for(size) {
             Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
+                crate::host::name(&on_card.buffer, || format!("title buffer {start:#x}+{len:#x} on the card"));
                 tracing::info!(
                     start = format_args!("{start:#x}"),
                     len,
@@ -8228,8 +8770,10 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
                     touched: Default::default(),
                     size,
                     cpu_shared_alloc: alloc_size,
+                    uav_alloc: on_card.uav_alloc,
+                    card_shared_alloc: on_card.card_shared_alloc,
                 };
-                (on_card, data, Some(card), 0)
+                (on_card.buffer, data, Some(card), 0)
             }
             None => (buffer, data, None, alloc_size),
         }
@@ -8625,9 +9169,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (buffer, data, cpu) = if card_cpu_heap_ok() {
+    let (buffer, data, cpu, cpu_shared_alloc, uav_alloc, card_shared_alloc) = if card_cpu_heap_ok() {
         let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-            host.uav_buffer(len).or_else(|| {
+            host.take_card_uav_buffer(len).or_else(|| {
                 USED.fetch_sub(len, Ordering::Relaxed);
                 None
             })
@@ -8637,21 +9181,24 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             }
             None
         };
-        let buffer = match on_card {
-            Some(buffer) => {
+        let (buffer, uav_alloc, card_shared_alloc) = match on_card {
+            Some((buffer, uav_alloc)) => {
                 BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-                buffer
+                (buffer, uav_alloc, (0, 0))
             }
-            None => host.shared_buffer(len)?.0,
+            None => {
+                let (b, d, alloc) = host.take_shared_buffer(len)?;
+                (b, 0, (d as usize, alloc))
+            }
         };
         let alloc_len = (len as usize).max(64).next_multiple_of(64);
         let mut heap = vec![0u8; alloc_len].into_boxed_slice();
         let data = heap.as_mut_ptr();
-        (buffer, data, CardCpu::Cpu(heap))
+        (buffer, data, CardCpu::Cpu(heap), 0, uav_alloc, card_shared_alloc)
     } else {
-        let (staging, data) = host.shared_buffer(len)?;
+        let (staging, data, staging_alloc) = host.take_shared_buffer(len)?;
         let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-            host.uav_buffer(len).or_else(|| {
+            host.take_card_uav_buffer(len).or_else(|| {
                 USED.fetch_sub(len, Ordering::Relaxed);
                 None
             })
@@ -8661,15 +9208,18 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             }
             None
         };
-        let buffer = match on_card {
-            Some(buffer) => {
+        let (buffer, uav_alloc, card_shared_alloc) = match on_card {
+            Some((buffer, uav_alloc)) => {
                 BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-                buffer
+                (buffer, uav_alloc, (0, 0))
             }
-            None => host.shared_buffer(len)?.0,
+            None => {
+                let (b, d, alloc) = host.take_shared_buffer(len)?;
+                (b, 0, (d as usize, alloc))
+            }
         };
         crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
-        (buffer, data, CardCpu::Gpu(staging))
+        (buffer, data, CardCpu::Gpu(staging), staging_alloc, uav_alloc, card_shared_alloc)
     };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down with the windows' on the card when it goes.)
@@ -8686,7 +9236,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         size: len,
-        cpu_shared_alloc: 0,
+        cpu_shared_alloc,
+        uav_alloc,
+        card_shared_alloc,
     });
     let shadow = Arc::new(shadow);
     register_carded(&shadow);
@@ -8876,7 +9428,7 @@ fn loose(
     // (`start < 4 GiB`, typically written every frame) out of direct staging.
     if window_direct_ok()
         && start >= (1u64 << 32)
-        && let Some(on_card) = window_room_for(len)
+        && let Some((on_card, uav_alloc)) = window_room_for(len)
     {
         crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} direct on the card"));
         // SAFETY: a live buffer.
@@ -8891,6 +9443,8 @@ fn loose(
             touched: Default::default(),
             size: len,
             cpu_shared_alloc: 0,
+            uav_alloc,
+            card_shared_alloc: (0, 0),
         });
         let shadow = Arc::new(shadow);
         register_carded(&shadow);
@@ -8902,7 +9456,7 @@ fn loose(
     // buffer there, and the one just made is the CPU's side.
     let (buffer, card, shared_alloc) = match window_card_for(len) {
         Some(on_card) => {
-            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+            crate::host::name(&on_card.buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
                 cpu: CardCpu::Gpu(buffer),
                 before: Mutex::default(),
@@ -8911,8 +9465,10 @@ fn loose(
                 touched: Default::default(),
                 size: len,
                 cpu_shared_alloc: alloc_size,
+                uav_alloc: on_card.uav_alloc,
+                card_shared_alloc: on_card.card_shared_alloc,
             };
-            (on_card, Some(card), 0)
+            (on_card.buffer, Some(card), 0)
         }
         None => (buffer, None, alloc_size),
     };
@@ -11130,6 +11686,95 @@ mod sharded_buffer_tests {
         assert!(sh_loose.is_invalidated());
         unregister(new_res, new_start);
         unregister(buf_res, buf_start);
+    }
+
+    /// 验证 `plan_stale_runs` 4 KiB 子页世代跳过与单遍融合 `plan_refresh_if_changed`：
+    /// 同一 64 KiB 页内邻近 4 KiB 改写不得拖累干净子页重复扫描，且全页补齐后自动晋升并清理稀疏条目。
+    #[test]
+    fn plan_stale_runs_4k_subpage_skips_clean_neighbors_and_fused_plan_skips_clean() {
+        use super::{KERNEL_PAGE, PAGE, Shadow};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const LEN: usize = 2 * PAGE;
+        // SAFETY: 测试用写监视客体内存。
+        let region = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(region != 0 && region.is_multiple_of(PAGE));
+        // SAFETY: 已提交测试内存，预填充不同字节。
+        unsafe { std::ptr::write_bytes(region as *mut u8, 0x11, LEN) };
+        let mut backing = vec![0u8; LEN];
+        let shadow = Shadow::unbacked(region as u64, backing.as_mut_ptr(), LEN as u64, true);
+
+        // 1. 先仅刷新第 0 页的 4 KiB 子页 0 与子页 2（模拟超过 16 个非整页子区间后被挤出 RangedCache）。
+        let sub0 = region;
+        let sub1 = region + KERNEL_PAGE;
+        let sub2 = region + 2 * KERNEL_PAGE;
+        assert_eq!(shadow.update(sub0, KERNEL_PAGE), KERNEL_PAGE);
+        assert_eq!(shadow.update(sub2, KERNEL_PAGE), KERNEL_PAGE);
+        // 写入 20 个不同第二页微小非整页区间，将 sub0/sub2 挤出 16 槽 RangedCache。
+        for i in 0..20usize {
+            let a = region + PAGE + i * 256 + 16;
+            assert_eq!(shadow.update(a, 64), 64);
+        }
+        // 只改写邻近子页 sub1（同属第 0 个 64 KiB 页）！
+        // SAFETY: 已提交测试内存。
+        unsafe { (sub1 as *mut u8).write_volatile(0x99) };
+        crate::watch::ask_once(&[(region, region + LEN)]);
+
+        // 单遍融合规划：sub0 与 sub2 经 4 KiB 子页世代 + parts_written 应直接被快筛跳过！
+        let p_clean = shadow.plan_refresh_if_changed(&[(sub0, sub0 + KERNEL_PAGE), (sub2, sub2 + KERNEL_PAGE)]);
+        assert_eq!(p_clean.skipped_spans, 2);
+        assert!(p_clean.chunks.is_empty());
+        assert!(p_clean.per_span.is_empty());
+
+        // 改写 sub0 后再融合规划：仅 sub0 产出 4 KiB 脏切片，sub2 仍跳过。
+        // SAFETY: 已提交测试内存。
+        unsafe { (sub0 as *mut u8).write_volatile(0x77) };
+        crate::watch::ask_once(&[(region, region + LEN)]);
+        let p_mixed = shadow.plan_refresh_if_changed(&[(sub0, sub0 + KERNEL_PAGE), (sub2, sub2 + KERNEL_PAGE)]);
+        assert_eq!(p_mixed.skipped_spans, 1);
+        assert_eq!(p_mixed.per_span, vec![(sub0, sub0 + KERNEL_PAGE, KERNEL_PAGE)]);
+        assert_eq!(p_mixed.chunks.len(), 1);
+        assert_eq!((p_mixed.chunks[0].from, p_mixed.chunks[0].to), (sub0, sub0 + KERNEL_PAGE));
+        let _ = shadow.execute_refresh_chunk(&p_mixed.chunks[0]);
+        assert_eq!(backing[0], 0x77);
+
+        // 整页刷新第 0 页剩余未取样区域：应跳过已干净的 sub0 与 sub2，并自动晋升清空稀疏条目。
+        let p_whole = shadow.plan_refresh_if_changed(&[(region, region + PAGE)]);
+        assert_eq!(p_whole.skipped_spans, 0);
+        let planned_bytes: usize = p_whole.chunks.iter().map(|c| c.len()).sum();
+        assert_eq!(
+            planned_bytes,
+            PAGE - 2 * KERNEL_PAGE,
+            "整页补刷应精确跳过已干净的 sub0 与 sub2（省去 8 KiB 无效扫描）"
+        );
+        for c in &p_whole.chunks {
+            let _ = shadow.execute_refresh_chunk(c);
+        }
+        assert_eq!(backing[KERNEL_PAGE], 0x99);
+        assert!(
+            shadow
+                .copied
+                .lock()
+                .unwrap()
+                .sub_pages
+                .as_ref()
+                .is_none_or(|m| !m.contains_key(&0)),
+            "整页刷新后第 0 页稀疏子页条目应自动回收"
+        );
+
+        crate::watch::ask_once_end();
+        crate::watch::title_memory_freed(region, 0);
+        // SAFETY: 释放测试分配。
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
     }
 }
 

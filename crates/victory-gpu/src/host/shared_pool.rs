@@ -5,11 +5,17 @@
 //! 引发的 `d3d[alloc]` 尖刺，同时严格遵守 GPU fence 退役保护与 16 GB RAM / `VICTORY_SEGMENT_TIGHT`
 //! 内存压力主动排空不变量。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 use super::{
     CACHED_SHARED_PCT, FINISHED, Host, STARTED, bury_lag, emergency_pressure, is_shared_tight,
@@ -48,28 +54,65 @@ const HUGE_CAP_ABUNDANT: u64 = 256 << 20;
 const TRIM_EVERY_MS: u64 = 10_000;
 /// 充裕内存主机周期性空闲水位淘汰间隔（毫秒，180 s 跨越常见过场/菜单避免回归大世界时误清零温热缓冲池）。
 const TRIM_EVERY_MS_ABUNDANT: u64 = 180_000;
-/// 充裕内存无压力态允许维持 `4/8 MiB` 热点分桶温热下限的最低池预算门槛（256 MiB）。
+/// 充裕内存无压力态允许维持热点分桶温热下限的最低池预算门槛（256 MiB）。
 const WARM_FLOOR_BUDGET_MIN: u64 = 256 << 20;
-/// 充裕内存无压力态 `4 MiB` 分桶跨越空闲水位清扫时保活的最大温热数量（64 MiB）。
+/// 充裕内存无压力态 `64 KiB` 分桶温热下限（64 块 = 4 MiB）。
+const WARM_FLOOR_64K_SIZE: u64 = 64 << 10;
+const WARM_FLOOR_64K_KEEP: usize = 64;
+/// 充裕内存无压力态 `4 MiB` 分桶温热下限（24 块 = 96 MiB）。
 const WARM_FLOOR_4M_SIZE: u64 = 4 << 20;
-const WARM_FLOOR_4M_KEEP: usize = 16;
-/// 充裕内存无压力态 `8 MiB` 分桶跨越空闲水位清扫时保活的最大温热数量（32 MiB）。
+const WARM_FLOOR_4M_KEEP: usize = 24;
+/// 充裕内存无压力态 `8 MiB` 分桶温热下限（8 块 = 64 MiB）。
 const WARM_FLOOR_8M_SIZE: u64 = 8 << 20;
-const WARM_FLOOR_8M_KEEP: usize = 4;
+const WARM_FLOOR_8M_KEEP: usize = 8;
+/// 充裕内存后台 `tick()` 单次最多锁外补温块数（1–2 块平滑摊平冷分配）。
+const PREWARM_PER_TICK: usize = 2;
 
-/// 返回指定分桶在周期空闲水位清扫中允许保活的最小就绪数量：
-/// - 16 GB RAM 受限主机（`limited_host_ram == true`）或压力预算 `< 256 MiB` 时恒为 `0`（完全保持原有全量清扫）；
-/// - 充裕内存无压力态保留 `4 MiB <= 16`（64 MiB）与 `8 MiB <= 4`（32 MiB），防止菜单/暂停回归后突发重建。
+/// 返回指定分桶在周期空闲水位清扫与后台补温中的温热下限：
+/// - 16 GB RAM 受限主机（`limited_host_ram == true`）或压力预算 `< 256 MiB` 时恒为 `0`（严守零扩张红线）；
+/// - 充裕内存无压力态保留 `64 KiB <= 64`、`4 MiB <= 24`（96 MiB）与 `8 MiB <= 8`（64 MiB）。
 #[inline]
 const fn warm_floor_for_bucket(bucket: usize, limited_host_ram: bool, budget: u64) -> usize {
     if limited_host_ram || budget < WARM_FLOOR_BUDGET_MIN {
         return 0;
     }
     match MIN_BUCKET << bucket {
+        WARM_FLOOR_64K_SIZE => WARM_FLOOR_64K_KEEP,
         WARM_FLOOR_4M_SIZE => WARM_FLOOR_4M_KEEP,
         WARM_FLOOR_8M_SIZE => WARM_FLOOR_8M_KEEP,
         _ => 0,
     }
+}
+
+/// 纯函数判定是否允许在 `tick()` 锁外异步补温（16 GB RAM 或任意压力态严格禁止）。
+#[inline]
+const fn can_prewarm(
+    limited_host_ram: bool,
+    pressured: bool,
+    critical_commit: bool,
+    emergency: bool,
+    shared_tight: bool,
+    shared_pct: u32,
+    budget: u64,
+) -> bool {
+    !limited_host_ram
+        && !pressured
+        && !critical_commit
+        && !emergency
+        && !shared_tight
+        && shared_pct < 70
+        && budget >= WARM_FLOOR_BUDGET_MIN
+}
+
+fn can_prewarm_now() -> bool {
+    let limited = crate::residency::limited_host_ram();
+    let pressured = crate::residency::pressured();
+    let critical = crate::residency::critical_commit();
+    let emergency = emergency_pressure();
+    let shared_tight = is_shared_tight();
+    let shared_pct = CACHED_SHARED_PCT.load(Ordering::Relaxed);
+    let budget = budget_for(critical, emergency, shared_tight, pressured, shared_pct, limited);
+    can_prewarm(limited, pressured, critical, emergency, shared_tight, shared_pct, budget)
 }
 
 /// 按主机内存规模返回允许入池的最大分桶字节数（16 GB RAM 基线维持 16 MiB，充裕内存扩至 32 MiB）。
@@ -642,6 +685,52 @@ impl<T> PoolCore<T> {
             self.low[b] = self.ready[b].len();
         }
     }
+
+    /// 规划本次 `tick()` 可在锁外异步补温的最多 `max_blocks` 个热点分桶字节数（受限主机或压力态恒为空）。
+    fn plan_prewarm_buckets(
+        &self,
+        limited_host_ram: bool,
+        budget: u64,
+        small_max: usize,
+        max_blocks: usize,
+    ) -> Vec<u64> {
+        if limited_host_ram || budget < WARM_FLOOR_BUDGET_MIN || max_blocks == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(max_blocks);
+        let mut sim_total = self.total_bytes();
+        let mut sim_large = self.large_bytes();
+        let large_cap = Self::large_cap(budget);
+        for sz in [WARM_FLOOR_64K_SIZE, WARM_FLOOR_4M_SIZE, WARM_FLOOR_8M_SIZE] {
+            let Some(bucket) = bucket_idx_for(sz, MAX_BUCKET_ABUNDANT) else {
+                continue;
+            };
+            let floor = warm_floor_for_bucket(bucket, false, budget);
+            let mut have = self.ready[bucket].len() + self.resting_count[bucket];
+            let small = is_small(bucket);
+            while have < floor && out.len() < max_blocks {
+                if small && have >= small_max {
+                    break;
+                }
+                if sim_total.saturating_add(sz) > budget {
+                    break;
+                }
+                if !small && sim_large.saturating_add(sz) > large_cap {
+                    break;
+                }
+                out.push(sz);
+                have += 1;
+                sim_total = sim_total.saturating_add(sz);
+                if !small {
+                    sim_large = sim_large.saturating_add(sz);
+                }
+            }
+            if out.len() >= max_blocks {
+                break;
+            }
+        }
+        out
+    }
 }
 
 static POOL: Mutex<PoolCore<SharedBuf>> = Mutex::new(PoolCore::new());
@@ -800,21 +889,45 @@ pub(super) fn trim(budget: u64) {
     }
 }
 
-/// 周期清扫入口（由 1s `host::sweep` 调用）。
+/// 周期清扫入口（由 1s `host::sweep` 调用；充裕内存无压力态顺带在锁外异步补温 1–2 块）。
 pub(super) fn tick() {
     let now = now_ms();
     let finished = FINISHED.load(Ordering::Acquire);
     let limited = crate::residency::limited_host_ram();
-    let budget = shared_pool_budget();
+    let pressured = crate::residency::pressured();
+    let critical = crate::residency::critical_commit();
+    let emergency = emergency_pressure();
+    let shared_tight = is_shared_tight();
+    let shared_pct = CACHED_SHARED_PCT.load(Ordering::Relaxed);
+    let budget = budget_for(critical, emergency, shared_tight, pressured, shared_pct, limited);
     let small_max = small_bucket_max_for(limited);
     let interval = trim_every_ms_for(limited);
+    let allow_warm = can_prewarm(limited, pressured, critical, emergency, shared_tight, shared_pct, budget);
     let mut dropped = Vec::new();
-    {
+    let to_warm = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.tick_with_warm(now, finished, budget, small_max, interval, limited, &mut dropped);
-    }
+        if allow_warm {
+            pool.plan_prewarm_buckets(limited, budget, small_max, PREWARM_PER_TICK)
+        } else {
+            Vec::new()
+        }
+    };
     drop(dropped);
     tick_uav(now, finished);
+    if !to_warm.is_empty()
+        && let Some(host) = super::host()
+    {
+        for alloc_size in to_warm {
+            if !can_prewarm_now() {
+                break;
+            }
+            let Some((buffer, data)) = host.shared_buffer(alloc_size) else {
+                break;
+            };
+            give_ready(buffer, data, alloc_size);
+        }
+    }
 }
 
 /// 紧急态下在 `bury_raw` 推进后同步晋升并丢弃已过 fence 的退役缓冲。
@@ -838,19 +951,29 @@ pub(super) fn promote_after_bury(finished: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// GPU fence 门控的列表 UAV 复用池（`HostList::card_budget` 256 B + `indirect_args` 64 KiB..4 MiB）
+// GPU fence 门控的设备侧 UAV 复用池（`card_budget` 256 B Placed Heap + `indirect_args`/`card_shadow` 64 KiB..=16 MiB）
 // ---------------------------------------------------------------------------
 
 /// `card_budget` UAV 专用分桶大小（256 B；D3D12 实际按 64 KiB 对齐提交，容量按物理页预算）。
 pub(super) const UAV_BUDGET_SIZE: u64 = 256;
-/// `indirect_args` 最小池化分桶：64 KiB。
+/// `indirect_args` / `card_shadow` 最小池化分桶：64 KiB。
 const UAV_INDIRECT_MIN: u64 = 64 << 10;
-/// `indirect_args` 最大池化分桶：4 MiB（2 的幂共 7 级：64K..=4M）。
-const UAV_INDIRECT_MAX: u64 = 4 << 20;
-/// 总桶数：桶 0 专供 `card_budget`（256 B），桶 `1..=7` 供 `indirect_args`（64 KiB..=4 MiB）。
-const UAV_BUCKETS: usize = 8;
+/// `indirect_args` / `card_shadow` 最大池化分桶：16 MiB（2 的幂共 9 级：64K..=16M）。
+const UAV_INDIRECT_MAX: u64 = 16 << 20;
+/// 总桶数：桶 0 专供 `card_budget`（256 B），桶 `1..=9` 供 `indirect_args` / `card_shadow`（64 KiB..=16 MiB）。
+const UAV_BUCKETS: usize = 10;
+/// `SPARE_UAV` 显存占用保护红线：原始显存 `>= 88%` 时立即将池上限压至 0 避免挤占纹理池。
+const UAV_VRAM_GUARD_PCT: u32 = 88;
+/// `card_budget` Placed Heap 单槽对齐大小（64 KiB）。
+const BUDGET_SLOT_BYTES: u64 = 64 << 10;
+/// 16 GB RAM 受限主机 `card_budget` Placed Heap 配置：最多 1 堆 × 32 槽 = 2 MiB（按需懒建，零预分配）。
+const BUDGET_SLAB_SLOTS_LIMITED: usize = 32;
+const BUDGET_MAX_SLABS_LIMITED: usize = 1;
+/// 充裕内存主机 `card_budget` Placed Heap 配置：最多 2 堆 × 256 槽 = 32 MiB（按需懒建）。
+const BUDGET_SLAB_SLOTS_ABUNDANT: usize = 256;
+const BUDGET_MAX_SLABS_ABUNDANT: usize = 2;
 
-/// 将请求字节映射为 UAV 池分桶大小；超过 `UAV_INDIRECT_MAX` 不入池（返回 `None`）。
+/// 将请求字节映射为 UAV 池分桶大小；超过 `UAV_INDIRECT_MAX`（16 MiB）不入池（返回 `None`）。
 #[inline]
 pub(super) fn uav_bucket_size(requested: u64) -> Option<u64> {
     if requested == UAV_BUDGET_SIZE {
@@ -878,13 +1001,13 @@ fn uav_bucket_idx(alloc_size: u64) -> Option<usize> {
 const fn uav_physical_bytes(bucket: usize) -> u64 {
     if bucket == 0 {
         // D3D12 独立提交资源最小占用 64 KiB 物理显存页。
-        64 << 10
+        BUDGET_SLOT_BYTES
     } else {
         UAV_INDIRECT_MIN << (bucket - 1)
     }
 }
 
-/// 按内存/压力状态计算 UAV 复用池容量 `(card_budget 个数上限, indirect 总字节上限)`。
+/// 按内存/压力状态计算 UAV 复用池容量 `(card_budget 个数上限, 64 KiB..=16 MiB 总字节上限)`。
 pub(super) fn uav_limits_for(
     critical_commit: bool,
     emergency: bool,
@@ -894,23 +1017,382 @@ pub(super) fn uav_limits_for(
 ) -> (usize, u64) {
     if critical_commit || emergency || shared_tight {
         (0, 0)
-    } else if pressured || limited_host_ram {
-        // 16 GB RAM 基线最多 2 MiB + 2 MiB = 4 MiB 显存，极保守。
+    } else if pressured {
+        // 压力态极致收缩：2 MiB + 2 MiB。
         (32, 2 << 20)
+    } else if limited_host_ram {
+        // 16 GB RAM 基线严守 `card_shadow`/indirect 合计 `<= 16 MiB` + `card_budget` `<= 2 MiB`。
+        (32, 16 << 20)
     } else {
-        // 充裕内存主机最多 256 × 64 KiB（16 MiB）+ 16 MiB indirect = 32 MiB 显存，覆盖过场回归 +230 列表突发。
-        (256, 16 << 20)
+        // 充裕内存主机支持 `card_shadow`（<= 16 MiB）+ `indirect_args` 上限 `128 MiB` + 256 预算槽。
+        (256, 128 << 20)
     }
 }
 
+/// 计算卡侧缓冲专用 UAV 池分桶大小：强制下界为 `UAV_INDIRECT_MIN`（64 KiB），
+/// 严禁借用 `UAV_BUDGET_SIZE`（256 B）Placed Heap 槽位，避免 `Shadow::drop` 克隆语义引发槽位泄漏。
+#[inline]
+fn card_uav_bucket_size(requested: u64) -> Option<u64> {
+    if requested == 0 {
+        return None;
+    }
+    uav_bucket_size(if requested < UAV_INDIRECT_MIN {
+        UAV_INDIRECT_MIN
+    } else {
+        requested
+    })
+}
+
+/// 叠加实时显存红线（`vram >= 88%` 立即归零保护纹理池）后的 UAV 池上限。
+#[inline]
+fn uav_limits_with_vram(
+    critical_commit: bool,
+    emergency: bool,
+    shared_tight: bool,
+    pressured: bool,
+    limited_host_ram: bool,
+    vram_pct: Option<u32>,
+) -> (usize, u64) {
+    if vram_pct.is_some_and(|pct| pct >= UAV_VRAM_GUARD_PCT) {
+        return (0, 0);
+    }
+    uav_limits_for(critical_commit, emergency, shared_tight, pressured, limited_host_ram)
+}
+
 fn current_uav_limits() -> (usize, u64) {
-    uav_limits_for(
+    let vram_pct = super::host().and_then(|h| h.video_memory()).and_then(|[budget, used, ..]| {
+        (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)) as u32)
+    });
+    uav_limits_with_vram(
         crate::residency::critical_commit(),
         emergency_pressure(),
         is_shared_tight(),
         crate::residency::pressured(),
         crate::residency::limited_host_ram(),
+        vram_pct,
     )
+}
+
+/// `D3D12_HEAP_TYPE_DEFAULT` Placed Heap 槽位管理器（专供 `UAV_BUDGET_SIZE` 256 B 的 64 KiB 对齐子分配）：
+/// 仅在池内已过 GPU fence 且 `references == 1` 的 Placed 资源于锁外 `drop` 后，按唯一 GPU VA 归还槽位，
+/// 彻底杜绝 ABA 与堆提前释放。
+struct BudgetSlab<H> {
+    id: usize,
+    heap: H,
+    total_slots: u16,
+    next_slot: u16,
+    free_slots: Vec<u16>,
+    live_slots: usize,
+}
+
+struct BudgetSlabCore<H> {
+    slabs: Vec<BudgetSlab<H>>,
+    next_id: usize,
+    /// 活跃 Placed 资源的 `GPU VA -> (slab_id, slot_idx)` 映射（堆存活期间 GPU VA 全局唯一无 ABA）。
+    placed_by_va: Option<HashMap<u64, (usize, u16)>>,
+}
+
+impl<H> BudgetSlabCore<H> {
+    const fn new() -> Self {
+        Self {
+            slabs: Vec::new(),
+            next_id: 1,
+            placed_by_va: None,
+        }
+    }
+
+    #[inline]
+    const fn slab_config(limited_host_ram: bool) -> (usize, usize) {
+        if limited_host_ram {
+            (BUDGET_MAX_SLABS_LIMITED, BUDGET_SLAB_SLOTS_LIMITED)
+        } else {
+            (BUDGET_MAX_SLABS_ABUNDANT, BUDGET_SLAB_SLOTS_ABUNDANT)
+        }
+    }
+
+    /// 尝试从现有堆中预留一个空闲 64 KiB 槽位，返回 `(slab_id, slot_idx, &H)`。
+    fn reserve_existing(&mut self) -> Option<(usize, u16, &H)> {
+        for slab in &mut self.slabs {
+            if let Some(slot) = slab.free_slots.pop() {
+                slab.live_slots += 1;
+                return Some((slab.id, slot, &slab.heap));
+            }
+            if slab.next_slot < slab.total_slots {
+                let slot = slab.next_slot;
+                slab.next_slot += 1;
+                slab.live_slots += 1;
+                return Some((slab.id, slot, &slab.heap));
+            }
+        }
+        None
+    }
+
+    fn can_add_slab(&self, limited_host_ram: bool) -> bool {
+        let (max_slabs, _) = Self::slab_config(limited_host_ram);
+        self.slabs.len() < max_slabs
+    }
+
+    /// 注册锁外新建的堆并直接预留槽位 0；若并发竞态导致已满或可复用旧堆则返回 `Err(heap)` 供锁外释放。
+    fn install_slab_and_reserve(
+        &mut self,
+        heap: H,
+        total_slots: u16,
+        limited_host_ram: bool,
+    ) -> Result<(usize, u16, &H), H> {
+        let (max_slabs, _) = Self::slab_config(limited_host_ram);
+        if self.slabs.len() >= max_slabs || total_slots == 0 {
+            return Err(heap);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.slabs.push(BudgetSlab {
+            id,
+            heap,
+            total_slots,
+            next_slot: 1,
+            free_slots: Vec::new(),
+            live_slots: 1,
+        });
+        let slab = self.slabs.last().expect("just pushed");
+        Ok((slab.id, 0, &slab.heap))
+    }
+
+    /// `CreatePlacedResource` 成功后登记 GPU VA；失败时调用 [`cancel_reservation`] 退回槽位。
+    fn register_placed(&mut self, gpu_va: u64, slab_id: usize, slot: u16) {
+        if gpu_va != 0 {
+            self.placed_by_va
+                .get_or_insert_with(HashMap::new)
+                .insert(gpu_va, (slab_id, slot));
+        }
+    }
+
+    fn cancel_reservation(&mut self, slab_id: usize, slot: u16) {
+        if let Some(slab) = self.slabs.iter_mut().find(|s| s.id == slab_id) {
+            slab.live_slots = slab.live_slots.saturating_sub(1);
+            slab.free_slots.push(slot);
+        }
+    }
+
+    /// 仅在已过 GPU fence、独占（`references == 1`）且 COM 资源已 `drop` 后按 `gpu_va` 回收槽位。
+    fn reclaim_by_va(&mut self, gpu_va: u64) -> bool {
+        let Some((slab_id, slot)) = self
+            .placed_by_va
+            .as_mut()
+            .and_then(|map| map.remove(&gpu_va))
+        else {
+            return false;
+        };
+        if let Some(slab) = self.slabs.iter_mut().find(|s| s.id == slab_id) {
+            slab.live_slots = slab.live_slots.saturating_sub(1);
+            slab.free_slots.push(slot);
+            return true;
+        }
+        false
+    }
+
+    /// 在紧急排空时仅弹出已完全无活跃资源的空堆（`live_slots == 0`），返回给调用方于锁外释放。
+    fn drain_empty_slabs(&mut self, out: &mut Vec<H>) {
+        let mut idx = 0;
+        while idx < self.slabs.len() {
+            if self.slabs[idx].live_slots == 0 {
+                let slab = self.slabs.swap_remove(idx);
+                out.push(slab.heap);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+}
+
+struct BudgetHeap(ID3D12Heap);
+// SAFETY: D3D12 堆对象为自由线程安全，且仅在所有 Placed 资源确认过 fence 销毁后于锁外释放。
+unsafe impl Send for BudgetHeap {}
+
+static BUDGET_HEAPS: Mutex<BudgetSlabCore<BudgetHeap>> = Mutex::new(BudgetSlabCore::new());
+
+/// 从 `D3D12_HEAP_TYPE_DEFAULT` Placed Heap 为 `UAV_BUDGET_SIZE`（256 B）分配独立 64 KiB 对齐槽位。
+fn alloc_placed_budget(host: &Host, limited_host_ram: bool) -> Option<ID3D12Resource> {
+    let (_, slots_per_slab) = BudgetSlabCore::<BudgetHeap>::slab_config(limited_host_ram);
+    let reserved: Option<(usize, u16, ID3D12Heap)> = {
+        let mut heaps = BUDGET_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((id, slot, h)) = heaps.reserve_existing() {
+            Some((id, slot, h.0.clone()))
+        } else if !heaps.can_add_slab(limited_host_ram) {
+            return None;
+        } else {
+            None
+        }
+    };
+
+    let (slab_id, slot, heap) = match reserved {
+        Some(r) => r,
+        None => {
+            // 锁外创建 2 MiB（16 GB 档）/ 16 MiB（64 GB 档）`DEFAULT` buffer-only 堆。
+            let slab_bytes = slots_per_slab as u64 * BUDGET_SLOT_BYTES;
+            let heap_desc = D3D12_HEAP_DESC {
+                SizeInBytes: slab_bytes,
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | super::not_resident_buffer(),
+            };
+            let mut created: Option<ID3D12Heap> = None;
+            // SAFETY: 合法堆描述符与输出指针。
+            let ok = unsafe { host.device.CreateHeap(&heap_desc, &mut created) }
+                .and_then(|()| {
+                    let h = created.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    super::resident_buffer(&host.device, h)?;
+                    super::mapped_buffer(&host.device)
+                });
+            if let Err(e) = ok {
+                crate::residency::allocation_error(&e);
+                tracing::debug!(error = %e, slab_mb = slab_bytes >> 20, "budget placed heap creation failed, falling back to committed");
+                drop(created);
+                return None;
+            }
+            let new_heap = created?;
+            let mut extra_drop: Option<BudgetHeap> = None;
+            let got = {
+                let mut heaps = BUDGET_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((id, slot, h)) = heaps.reserve_existing() {
+                    extra_drop = Some(BudgetHeap(new_heap));
+                    Some((id, slot, h.0.clone()))
+                } else {
+                    match heaps.install_slab_and_reserve(
+                        BudgetHeap(new_heap),
+                        slots_per_slab as u16,
+                        limited_host_ram,
+                    ) {
+                        Ok((id, slot, h)) => Some((id, slot, h.0.clone())),
+                        Err(h) => {
+                            extra_drop = Some(h);
+                            None
+                        }
+                    }
+                }
+            };
+            // 并发落败的多余堆一律在锁外释放。
+            drop(extra_drop);
+            got?
+        }
+    };
+
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: UAV_BUDGET_SIZE,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let offset = u64::from(slot) * BUDGET_SLOT_BYTES;
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: `heap` 在 `slot * 64 KiB` 处独占该 64 KiB 槽位且堆保持存活。
+    let made = unsafe {
+        host.device.CreatePlacedResource(
+            &heap,
+            offset,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buffer,
+        )
+    };
+    drop(heap);
+    match (made, buffer) {
+        (Ok(()), Some(buf)) => {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&buf, || "a placed indirect budget buffer".into());
+            // SAFETY: 刚创建的有效 D3D12 缓冲。
+            let gpu_va = unsafe { buf.GetGPUVirtualAddress() };
+            let mut heaps = BUDGET_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            heaps.register_placed(gpu_va, slab_id, slot);
+            Some(buf)
+        }
+        (Err(e), _) => {
+            tracing::debug!(error = ?e, "CreatePlacedResource for budget failed, falling back to committed");
+            let mut heaps = BUDGET_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            heaps.cancel_reservation(slab_id, slot);
+            None
+        }
+        (Ok(()), None) => {
+            tracing::debug!("CreatePlacedResource for budget returned None, falling back to committed");
+            let mut heaps = BUDGET_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            heaps.cancel_reservation(slab_id, slot);
+            None
+        }
+    }
+}
+
+/// 在池锁外释放已确认过 GPU fence 的 UAV 资源；若独占且为 Placed 预算槽，先销毁 COM 资源再归还槽位，
+/// 若此时 UAV 池处于零预算排空态，同步在锁外释放已无活跃槽位的空堆。
+fn drop_uav_fenced(dropped: Vec<UavBuf>) {
+    if dropped.is_empty() {
+        return;
+    }
+    let mut reclaimed_vas: Vec<u64> = Vec::new();
+    for UavBuf(buf) in dropped {
+        let va = if references(&buf) == 1 {
+            // SAFETY: 有效缓冲；必须在 `drop(buf)` 前读取 GPU VA。
+            unsafe { buf.GetGPUVirtualAddress() }
+        } else {
+            0
+        };
+        drop(buf);
+        if va != 0 {
+            reclaimed_vas.push(va);
+        }
+    }
+    if !reclaimed_vas.is_empty() {
+        let drain_empty = current_uav_limits() == (0, 0);
+        let mut dropped_heaps: Vec<BudgetHeap> = Vec::new();
+        {
+            let mut heaps = BUDGET_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            if heaps.placed_by_va.as_ref().is_some_and(|m| !m.is_empty()) {
+                for va in reclaimed_vas {
+                    heaps.reclaim_by_va(va);
+                }
+                if drain_empty {
+                    heaps.drain_empty_slabs(&mut dropped_heaps);
+                }
+            }
+        }
+        drop(dropped_heaps);
+    }
+}
+
+/// 未经 `bury_lag` 的 UAV 缓冲安全退役包装：挂入 `RETIRED` 尾分片等待 GPU fence 完成后，
+/// 在锁外通过 `drop_uav_fenced` 销毁 COM 资源并按独占 GPU VA 回收 Placed 槽位与空堆，严禁提前 `drop` 引发 UAF 或槽位永久泄漏。
+struct FencedUavDrop(Option<ID3D12Resource>);
+// SAFETY: D3D12 资源为自由线程安全；仅在 `RETIRED` 确认过 GPU fence 后析构。
+unsafe impl Send for FencedUavDrop {}
+
+impl Drop for FencedUavDrop {
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            drop_uav_fenced(vec![UavBuf(buf)]);
+        }
+    }
+}
+
+fn retire_uav_drop(buffer: ID3D12Resource) {
+    super::flush_retired_tls();
+    let started = STARTED.load(Ordering::Acquire) + crate::queue::queued();
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        super::RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop_uav_fenced(vec![UavBuf(buffer)]);
+        return;
+    }
+    super::RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    super::RETIRED[super::RETIRED.len() - 1]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((started, super::Retired::Any(Box::new(FencedUavDrop(Some(buffer))))));
 }
 
 struct UavBuf(ID3D12Resource);
@@ -1029,6 +1511,8 @@ impl<T> UavPoolCore<T> {
         None
     }
 
+    /// 校验预算并腾挪旧 `ready` 条目（已过 fence 的被逐旧条目写入 `dropped`）；
+    /// 若新条目被拒收，以 `Err(item)` 单独返回，避免将未过 fence 的新条目与已过 fence 旧条目混淆。
     fn prepare_give(
         &mut self,
         item: T,
@@ -1037,32 +1521,28 @@ impl<T> UavPoolCore<T> {
         budget_cap: usize,
         indirect_cap: u64,
         dropped: &mut Vec<T>,
-    ) -> Option<T> {
+    ) -> Result<T, T> {
         if bucket >= UAV_BUCKETS {
-            dropped.push(item);
-            return None;
+            return Err(item);
         }
         self.promote(finished, budget_cap, indirect_cap, dropped);
         if bucket == 0 {
             if budget_cap == 0 {
                 self.enforce(0, indirect_cap, dropped);
-                dropped.push(item);
-                return None;
+                return Err(item);
             }
             while self.resting_budget_count + self.ready[0].len() >= budget_cap {
                 if let Some(old) = self.pop_ready_oldest(0) {
                     dropped.push(old);
                 } else {
-                    dropped.push(item);
-                    return None;
+                    return Err(item);
                 }
             }
         } else {
             let sz = uav_physical_bytes(bucket);
             if indirect_cap < sz {
                 self.enforce(budget_cap, indirect_cap, dropped);
-                dropped.push(item);
-                return None;
+                return Err(item);
             }
             while self
                 .resting_indirect_bytes
@@ -1071,15 +1551,14 @@ impl<T> UavPoolCore<T> {
                 > indirect_cap
             {
                 let Some(b) = (1..UAV_BUCKETS).rev().find(|&i| !self.ready[i].is_empty()) else {
-                    dropped.push(item);
-                    return None;
+                    return Err(item);
                 };
                 if let Some(old) = self.pop_ready_oldest(b) {
                     dropped.push(old);
                 }
             }
         }
-        Some(item)
+        Ok(item)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1092,9 +1571,10 @@ impl<T> UavPoolCore<T> {
         budget_cap: usize,
         indirect_cap: u64,
         dropped: &mut Vec<T>,
-    ) {
-        let Some(item) = self.prepare_give(item, bucket, finished, budget_cap, indirect_cap, dropped) else {
-            return;
+    ) -> Option<T> {
+        let item = match self.prepare_give(item, bucket, finished, budget_cap, indirect_cap, dropped) {
+            Ok(item) => item,
+            Err(rejected) => return Some(rejected),
         };
         if bucket == 0 {
             self.resting_budget_count += 1;
@@ -1108,6 +1588,7 @@ impl<T> UavPoolCore<T> {
             bucket,
             item,
         });
+        None
     }
 
     /// 将已确认完成 GPU fence 且处于 `COMMON` 态的 UAV 条目直接放回 `ready` 立即可用（绕过 `resting`）。
@@ -1120,8 +1601,12 @@ impl<T> UavPoolCore<T> {
         indirect_cap: u64,
         dropped: &mut Vec<T>,
     ) {
-        let Some(item) = self.prepare_give(item, bucket, finished, budget_cap, indirect_cap, dropped) else {
-            return;
+        let item = match self.prepare_give(item, bucket, finished, budget_cap, indirect_cap, dropped) {
+            Ok(item) => item,
+            Err(rejected) => {
+                dropped.push(rejected);
+                return;
+            }
         };
         self.ready[bucket].push(item);
         if bucket > 0 {
@@ -1167,8 +1652,9 @@ impl<T> UavPoolCore<T> {
 
 static SPARE_UAV: Mutex<UavPoolCore<UavBuf>> = Mutex::new(UavPoolCore::new());
 
-/// 从 `SPARE_UAV` 池获取处于 `COMMON` 态的设备侧 UAV 缓冲（`256 B` 预算或 `64 KiB..4 MiB` 间接参数），
-/// 未命中则调用 `host.uav_buffer`。返回 `(buffer, pool_alloc_size)`（超大缓冲 `pool_alloc_size == 0`）。
+/// 从 `SPARE_UAV` 池获取处于 `COMMON` 态的设备侧 UAV 缓冲（`256 B` 预算 Placed Heap 或 `64 KiB..=16 MiB`），
+/// 未命中则优先为 `256 B` 走 Placed Heap 子分配，否则调用 `host.uav_buffer`。
+/// 返回 `(buffer, pool_alloc_size)`（超过 `16 MiB` 直通新建且 `pool_alloc_size == 0`）。
 #[track_caller]
 pub(super) fn take_uav(host: &Host, requested: u64) -> Option<(ID3D12Resource, u64)> {
     let Some(alloc) = uav_bucket_size(requested) else {
@@ -1186,22 +1672,32 @@ pub(super) fn take_uav(host: &Host, requested: u64) -> Option<(ID3D12Resource, u
         let mut pool = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner());
         pool.take(bucket, finished, budget_cap, indirect_cap, |b| references(&b.0) == 1, &mut dropped)
     };
-    drop(dropped);
+    drop_uav_fenced(dropped);
     if let Some(UavBuf(buffer)) = hit {
         return Some((buffer, alloc));
+    }
+    if alloc == UAV_BUDGET_SIZE && budget_cap > 0 {
+        let limited = crate::residency::limited_host_ram();
+        if let Some(buffer) = alloc_placed_budget(host, limited) {
+            return Some((buffer, alloc));
+        }
     }
     let buffer = host.uav_buffer(alloc)?;
     Some((buffer, alloc))
 }
 
-/// 归还独占且处于 `COMMON` 态的列表 UAV 缓冲至 GPU fence 门控的 `SPARE_UAV` 池。
+/// 归还独占且处于 `COMMON` 态的设备侧 UAV 缓冲至 GPU fence 门控的 `SPARE_UAV` 池。
+/// 当池上限归零或满额拒收时绝不直接 `drop`，一律经 `RETIRED` 等待 `bury_lag` 后再执行 `drop_uav_fenced`，
+/// 防止在途 GPU UAF 与 `BUDGET_HEAPS` Placed 槽位/堆永久泄漏。
 pub(super) fn give_uav(buffer: ID3D12Resource, alloc_size: u64) {
     let Some(bucket) = uav_bucket_idx(alloc_size) else {
+        retire_uav_drop(buffer);
         return;
     };
     let (budget_cap, indirect_cap) = current_uav_limits();
     if budget_cap == 0 && indirect_cap == 0 {
         trim_uav(0);
+        retire_uav_drop(buffer);
         return;
     }
     let queued = crate::queue::queued();
@@ -1210,22 +1706,35 @@ pub(super) fn give_uav(buffer: ID3D12Resource, alloc_size: u64) {
         .saturating_add(queued)
         .saturating_add(bury_lag());
     let finished = FINISHED.load(Ordering::Acquire);
-    let mut dropped = Vec::new();
-    {
+    let mut evicted_fenced = Vec::new();
+    let rejected_unready = {
         let mut pool = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner());
-        pool.give(UavBuf(buffer), bucket, ready_at, finished, budget_cap, indirect_cap, &mut dropped);
+        pool.give(
+            UavBuf(buffer),
+            bucket,
+            ready_at,
+            finished,
+            budget_cap,
+            indirect_cap,
+            &mut evicted_fenced,
+        )
+    };
+    drop_uav_fenced(evicted_fenced);
+    if let Some(UavBuf(unready)) = rejected_unready {
+        retire_uav_drop(unready);
     }
-    drop(dropped);
 }
 
-/// 归还已确认过 GPU fence（来自已落地退役 `HostList`）且处于 `COMMON` 态的独占 UAV 缓冲，直接进入就绪复用态。
+/// 归还已确认过 GPU fence（来自已落地退役对象）且处于 `COMMON` 态的独占 UAV 缓冲，直接进入就绪复用态。
 pub(super) fn give_uav_ready(buffer: ID3D12Resource, alloc_size: u64) {
     let Some(bucket) = uav_bucket_idx(alloc_size) else {
+        drop_uav_fenced(vec![UavBuf(buffer)]);
         return;
     };
     let (budget_cap, indirect_cap) = current_uav_limits();
     if budget_cap == 0 && indirect_cap == 0 {
         trim_uav(0);
+        drop_uav_fenced(vec![UavBuf(buffer)]);
         return;
     }
     let finished = FINISHED.load(Ordering::Acquire);
@@ -1234,10 +1743,113 @@ pub(super) fn give_uav_ready(buffer: ID3D12Resource, alloc_size: u64) {
         let mut pool = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner());
         pool.give_ready(UavBuf(buffer), bucket, finished, budget_cap, indirect_cap, &mut dropped);
     }
-    drop(dropped);
+    drop_uav_fenced(dropped);
 }
 
-/// 立即排空或收缩 `SPARE_UAV`（`emergency_reclaim` / `shared_tight` 传 `0` 排空）。
+/// 延迟 UAV 回池 RAII 包装：当析构时因 `references(&buffer) > 1`（仍有列表或描述符槽在飞），
+/// 挂入 `RETIRED` 尾分片等待 `bury_lag` 后析构；即使建入时池处于零预算态也不提前丢弃，
+/// 到点独占即经 `give_uav_ready -> drop_uav_fenced` 安全复用或回收 Placed 槽位与空堆。
+struct DeferredUavReturn {
+    buffer: Option<ID3D12Resource>,
+    alloc_size: u64,
+    retries: u8,
+}
+
+// SAFETY: D3D12 资源为自由线程安全；仅在独占且过 GPU fence 后归还 `SPARE_UAV`。
+unsafe impl Send for DeferredUavReturn {}
+
+impl DeferredUavReturn {
+    fn new(buffer: ID3D12Resource, alloc_size: u64, retries: u8) -> Option<Self> {
+        if alloc_size == 0 || uav_bucket_idx(alloc_size).is_none() {
+            return None;
+        }
+        Some(Self {
+            buffer: Some(buffer),
+            alloc_size,
+            retries,
+        })
+    }
+}
+
+impl Drop for DeferredUavReturn {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take()
+            && self.alloc_size > 0
+        {
+            if references(&buffer) == 1 {
+                give_uav_ready(buffer, self.alloc_size);
+            } else if self.alloc_size == UAV_BUDGET_SIZE
+                && self.retries < 2
+                && (bury_lag() > 0
+                    || STARTED.load(Ordering::Acquire) + crate::queue::queued()
+                        > FINISHED.load(Ordering::Acquire))
+            {
+                // Placed 预算缓冲若仍有后续在飞列表未退役，最多再顺延 2 轮 `bury_lag` 等待独占回收槽位。
+                defer_return_uav_with_retries(buffer, self.alloc_size, self.retries + 1);
+            }
+        }
+    }
+}
+
+fn defer_return_uav_with_retries(buffer: ID3D12Resource, alloc_size: u64, retries: u8) {
+    let Some(deferred) = DeferredUavReturn::new(buffer, alloc_size, retries) else {
+        return;
+    };
+    super::flush_retired_tls();
+    let started = STARTED.load(Ordering::Acquire) + crate::queue::queued();
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        super::RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(deferred);
+        return;
+    }
+    super::RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    super::RETIRED[super::RETIRED.len() - 1]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((started, super::Retired::Any(Box::new(deferred))));
+}
+
+impl Host {
+    /// 从 GPU fence 门控 `SPARE_UAV` 池获取卡侧缓冲专用设备 UAV（下界 `64 KiB`，上限 `16 MiB`，
+    /// 绝不借用 `256 B` Placed Heap 预算槽；超过 `16 MiB` 直通 `uav_buffer` 且 `pool_alloc == 0`）。
+    #[track_caller]
+    pub(crate) fn take_card_uav_buffer(&self, requested: u64) -> Option<(ID3D12Resource, u64)> {
+        let Some(alloc) = card_uav_bucket_size(requested) else {
+            let buffer = self.uav_buffer(requested)?;
+            return Some((buffer, 0));
+        };
+        take_uav(self, alloc)
+    }
+
+    /// 查询卡侧专用 UAV 池对 `requested` 字节映射的实际分桶大小（供显存红线预判）。
+    #[inline]
+    pub(crate) fn card_uav_pool_bucket_size(requested: u64) -> Option<u64> {
+        card_uav_bucket_size(requested)
+    }
+
+    /// 查询通用 UAV 池对 `requested` 字节映射的实际分桶大小（含 `256 B` Placed 预算桶，供 `card.before` 归还判定）。
+    #[inline]
+    pub(crate) fn uav_pool_bucket_size(requested: u64) -> Option<u64> {
+        uav_bucket_size(requested)
+    }
+
+    /// 归还独占且处于 `COMMON` 态的设备侧 UAV 缓冲至 `SPARE_UAV`（带 `bury_lag` fence 保护）。
+    pub(crate) fn return_uav_buffer(buffer: ID3D12Resource, alloc_size: u64) {
+        give_uav(buffer, alloc_size);
+    }
+
+    /// 归还已走完宿主 `RETIRED` `bury_lag` 的独占 UAV 缓冲直入 `ready` 桶。
+    pub(crate) fn return_uav_buffer_ready(buffer: ID3D12Resource, alloc_size: u64) {
+        give_uav_ready(buffer, alloc_size);
+    }
+
+    /// `references > 1` 时挂入 `RETIRED` 尾分片，待 `bury_lag` 后独占再经 `give_uav_ready` 回池或安全销毁回收槽位。
+    pub(crate) fn defer_return_uav_buffer(buffer: ID3D12Resource, alloc_size: u64) {
+        defer_return_uav_with_retries(buffer, alloc_size, 0);
+    }
+}
+
+/// 立即排空或收缩 `SPARE_UAV`（`emergency_reclaim` / `shared_tight` 传 `0` 排空并释放空 Placed 堆）。
 pub(super) fn trim_uav(indirect_cap: u64) {
     let finished = FINISHED.load(Ordering::Acquire);
     let budget_cap = if indirect_cap == 0 { 0 } else { current_uav_limits().0 };
@@ -1246,7 +1858,16 @@ pub(super) fn trim_uav(indirect_cap: u64) {
         let mut pool = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner());
         pool.trim(finished, budget_cap, indirect_cap, &mut dropped);
     }
-    drop(dropped);
+    drop_uav_fenced(dropped);
+    if indirect_cap == 0 {
+        let mut empty_heaps = Vec::new();
+        {
+            let mut heaps = BUDGET_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            heaps.drain_empty_slabs(&mut empty_heaps);
+        }
+        // 空置 `ID3D12Heap` 一律在锁外销毁。
+        drop(empty_heaps);
+    }
 }
 
 fn tick_uav(now: u64, finished: u64) {
@@ -1257,7 +1878,15 @@ fn tick_uav(now: u64, finished: u64) {
         let mut pool = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner());
         pool.tick(now, finished, budget_cap, indirect_cap, interval, &mut dropped);
     }
-    drop(dropped);
+    drop_uav_fenced(dropped);
+    if budget_cap == 0 && indirect_cap == 0 {
+        let mut empty_heaps = Vec::new();
+        {
+            let mut heaps = BUDGET_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            heaps.drain_empty_slabs(&mut empty_heaps);
+        }
+        drop(empty_heaps);
+    }
 }
 
 fn promote_uav_after_bury(finished: u64) {
@@ -1272,7 +1901,7 @@ fn promote_uav_after_bury(finished: u64) {
         }
         pool.trim(finished, budget_cap, indirect_cap, &mut dropped);
     }
-    drop(dropped);
+    drop_uav_fenced(dropped);
 }
 
 #[cfg(test)]
@@ -1526,33 +2155,42 @@ mod tests {
         assert_eq!(uav_bucket_size(64 << 10), Some(64 << 10));
         assert_eq!(uav_bucket_size(192 << 10), Some(256 << 10));
         assert_eq!(uav_bucket_size(4 << 20), Some(4 << 20));
-        assert_eq!(uav_bucket_size((4 << 20) + 1), None);
+        assert_eq!(uav_bucket_size(5 << 20), Some(8 << 20));
+        assert_eq!(uav_bucket_size(16 << 20), Some(16 << 20));
+        assert_eq!(uav_bucket_size((16 << 20) + 1), None);
 
         assert_eq!(uav_limits_for(true, false, false, false, false), (0, 0));
         assert_eq!(uav_limits_for(false, true, false, false, false), (0, 0));
         assert_eq!(uav_limits_for(false, false, true, false, false), (0, 0));
-        assert_eq!(uav_limits_for(false, false, false, false, true), (32, 2 << 20));
-        assert_eq!(uav_limits_for(false, false, false, false, false), (256, 16 << 20));
+        assert_eq!(uav_limits_for(false, false, false, true, false), (32, 2 << 20));
+        assert_eq!(uav_limits_for(false, false, false, false, true), (32, 16 << 20));
+        assert_eq!(uav_limits_for(false, false, false, false, false), (256, 128 << 20));
+        assert_eq!(uav_limits_with_vram(false, false, false, false, false, Some(87)), (256, 128 << 20));
+        assert_eq!(uav_limits_with_vram(false, false, false, false, false, Some(88)), (0, 0));
 
         let mut pool: UavPoolCore<u32> = UavPoolCore::new();
         let mut dropped = Vec::new();
         let b_budget = uav_bucket_idx(UAV_BUDGET_SIZE).unwrap();
         let b_64k = uav_bucket_idx(64 << 10).unwrap();
+        let b_16m = uav_bucket_idx(16 << 20).unwrap();
 
-        // 归还 1 个 card_budget 与 1 个 64 KiB indirect_args，未过 fence 前不可复用。
-        pool.give(10, b_budget, 30, 10, 128, 8 << 20, &mut dropped);
-        pool.give(20, b_64k, 30, 10, 128, 8 << 20, &mut dropped);
+        // 归还 1 个 card_budget、1 个 64 KiB indirect_args 与 1 个 16 MiB card_shadow，未过 fence 前不可复用。
+        assert_eq!(pool.give(10, b_budget, 30, 10, 128, 32 << 20, &mut dropped), None);
+        assert_eq!(pool.give(20, b_64k, 30, 10, 128, 32 << 20, &mut dropped), None);
+        assert_eq!(pool.give(25, b_16m, 30, 10, 128, 32 << 20, &mut dropped), None);
         assert!(dropped.is_empty());
-        assert_eq!(pool.take(b_budget, 29, 128, 8 << 20, |_| true, &mut dropped), None);
-        assert_eq!(pool.take(b_64k, 29, 128, 8 << 20, |_| true, &mut dropped), None);
+        assert_eq!(pool.take(b_budget, 29, 128, 32 << 20, |_| true, &mut dropped), None);
+        assert_eq!(pool.take(b_64k, 29, 128, 32 << 20, |_| true, &mut dropped), None);
+        assert_eq!(pool.take(b_16m, 29, 128, 32 << 20, |_| true, &mut dropped), None);
 
         // fence 到达后立即复用。
-        assert_eq!(pool.take(b_budget, 30, 128, 8 << 20, |_| true, &mut dropped), Some(10));
-        assert_eq!(pool.take(b_64k, 30, 128, 8 << 20, |_| true, &mut dropped), Some(20));
+        assert_eq!(pool.take(b_budget, 30, 128, 32 << 20, |_| true, &mut dropped), Some(10));
+        assert_eq!(pool.take(b_64k, 30, 128, 32 << 20, |_| true, &mut dropped), Some(20));
+        assert_eq!(pool.take(b_16m, 30, 128, 32 << 20, |_| true, &mut dropped), Some(25));
 
         // 紧急态排空：已过 fence 的 ready 立即清空，未过 fence 的 resting 等过 fence 后再清。
-        pool.give(30, b_budget, 30, 30, 128, 8 << 20, &mut dropped);
-        pool.give(40, b_64k, 80, 30, 128, 8 << 20, &mut dropped);
+        assert_eq!(pool.give(30, b_budget, 30, 30, 128, 32 << 20, &mut dropped), None);
+        assert_eq!(pool.give(40, b_64k, 80, 30, 128, 32 << 20, &mut dropped), None);
         pool.trim(30, 0, 0, &mut dropped);
         assert_eq!(dropped, vec![30]);
         assert!(pool.ready[b_budget].is_empty());
@@ -1692,12 +2330,24 @@ mod tests {
     fn abundant_warm_floor_preserves_4m_and_8m_and_drains_on_limited_ram_or_pressure() {
         let mut pool = PoolCore::<u32>::new();
         let mut dropped = Vec::new();
+        let b_64k = bucket_idx_for(WARM_FLOOR_64K_SIZE, MAX_BUCKET_ABUNDANT).unwrap();
         let b_4m = bucket_idx_for(WARM_FLOOR_4M_SIZE, MAX_BUCKET_ABUNDANT).unwrap();
         let b_8m = bucket_idx_for(WARM_FLOOR_8M_SIZE, MAX_BUCKET_ABUNDANT).unwrap();
         let b_16m = bucket_idx_for(16 << 20, MAX_BUCKET_ABUNDANT).unwrap();
 
-        // 填入 20 个 4 MiB、6 个 8 MiB、2 个 16 MiB 就绪缓冲。
-        for id in 0..20u32 {
+        // 填入 70 个 64 KiB、28 个 4 MiB、10 个 8 MiB、2 个 16 MiB 就绪缓冲。
+        for id in 0..70u32 {
+            pool.give_ready(
+                id,
+                WARM_FLOOR_64K_SIZE,
+                10,
+                BUDGET_ABUNDANT,
+                SMALL_BUCKET_MAX_ABUNDANT,
+                MAX_BUCKET_ABUNDANT,
+                &mut dropped,
+            );
+        }
+        for id in 100..128u32 {
             pool.give_ready(
                 id,
                 WARM_FLOOR_4M_SIZE,
@@ -1708,7 +2358,7 @@ mod tests {
                 &mut dropped,
             );
         }
-        for id in 100..106u32 {
+        for id in 200..210u32 {
             pool.give_ready(
                 id,
                 WARM_FLOOR_8M_SIZE,
@@ -1719,7 +2369,7 @@ mod tests {
                 &mut dropped,
             );
         }
-        for id in 200..202u32 {
+        for id in 300..302u32 {
             pool.give_ready(
                 id,
                 16 << 20,
@@ -1732,7 +2382,7 @@ mod tests {
         }
         assert!(dropped.is_empty());
 
-        // 1. 充裕内存无压力态：经过 2 轮 180s 全闲置清扫，4 MiB 保留 16 个、8 MiB 保留 4 个、16 MiB 清零。
+        // 1. 充裕内存无压力态：经过 2 轮 180s 全闲置清扫，保留 64K:64、4M:24、8M:8，16M 清零。
         pool.tick_with_warm(
             TRIM_EVERY_MS_ABUNDANT,
             10,
@@ -1751,13 +2401,17 @@ mod tests {
             false,
             &mut dropped,
         );
+        assert_eq!(pool.ready[b_64k].len(), WARM_FLOOR_64K_KEEP);
         assert_eq!(pool.ready[b_4m].len(), WARM_FLOOR_4M_KEEP);
         assert_eq!(pool.ready[b_8m].len(), WARM_FLOOR_8M_KEEP);
         assert_eq!(pool.ready[b_16m].len(), 0);
-        assert_eq!(dropped.len(), (20 - WARM_FLOOR_4M_KEEP) + (6 - WARM_FLOOR_8M_KEEP) + 2);
+        assert_eq!(
+            dropped.len(),
+            (70 - WARM_FLOOR_64K_KEEP) + (28 - WARM_FLOOR_4M_KEEP) + (10 - WARM_FLOOR_8M_KEEP) + 2
+        );
         dropped.clear();
 
-        // 2. 再次全闲置清扫仍稳稳保活 16 x 4 MiB + 4 x 8 MiB（96 MiB）。
+        // 2. 再次全闲置清扫仍稳稳保活 64K:64 + 4M:24 + 8M:8。
         pool.tick_with_warm(
             TRIM_EVERY_MS_ABUNDANT * 3,
             10,
@@ -1768,6 +2422,7 @@ mod tests {
             &mut dropped,
         );
         assert!(dropped.is_empty());
+        assert_eq!(pool.ready[b_64k].len(), WARM_FLOOR_64K_KEEP);
         assert_eq!(pool.ready[b_4m].len(), WARM_FLOOR_4M_KEEP);
         assert_eq!(pool.ready[b_8m].len(), WARM_FLOOR_8M_KEEP);
 
@@ -1778,14 +2433,14 @@ mod tests {
                 id,
                 WARM_FLOOR_4M_SIZE,
                 10,
-                BUDGET_ABUNDANT,
+                64 << 20,
                 SMALL_BUCKET_MAX_COUNT,
                 MAX_BUCKET_LIMITED,
                 &mut dropped,
             );
         }
-        limited_pool.tick_with_warm(TRIM_EVERY_MS, 10, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_COUNT, TRIM_EVERY_MS, true, &mut dropped);
-        limited_pool.tick_with_warm(TRIM_EVERY_MS * 2, 10, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_COUNT, TRIM_EVERY_MS, true, &mut dropped);
+        limited_pool.tick_with_warm(TRIM_EVERY_MS, 10, 64 << 20, SMALL_BUCKET_MAX_COUNT, TRIM_EVERY_MS, true, &mut dropped);
+        limited_pool.tick_with_warm(TRIM_EVERY_MS * 2, 10, 64 << 20, SMALL_BUCKET_MAX_COUNT, TRIM_EVERY_MS, true, &mut dropped);
         assert_eq!(limited_pool.ready[b_4m].len(), 0);
         assert_eq!(limited_pool.ready_bytes, 0);
         dropped.clear();
@@ -1800,9 +2455,107 @@ mod tests {
             false,
             &mut dropped,
         );
+        assert_eq!(pool.ready[b_64k].len(), 0);
         assert_eq!(pool.ready[b_4m].len(), 0);
         assert_eq!(pool.ready[b_8m].len(), 0);
         assert_eq!(pool.ready_bytes, 0);
-        assert_eq!(dropped.len(), WARM_FLOOR_4M_KEEP + WARM_FLOOR_8M_KEEP);
+        assert_eq!(
+            dropped.len(),
+            WARM_FLOOR_64K_KEEP + WARM_FLOOR_4M_KEEP + WARM_FLOOR_8M_KEEP
+        );
+    }
+
+    #[test]
+    fn prewarm_plan_and_budget_placed_slabs_respect_dual_ram_tiers() {
+        // 1. 双内存档位后台补温门控：16 GB RAM 或任何压力态一律禁止补温。
+        assert!(!can_prewarm(true, false, false, false, false, 30, BUDGET_ABUNDANT));
+        assert!(!can_prewarm(false, true, false, false, false, 30, 32 << 20));
+        assert!(!can_prewarm(false, false, true, false, false, 30, 0));
+        assert!(!can_prewarm(false, false, false, true, false, 30, 0));
+        assert!(!can_prewarm(false, false, false, false, true, 30, 0));
+        assert!(!can_prewarm(false, false, false, false, false, 70, 32 << 20));
+        assert!(can_prewarm(false, false, false, false, false, 40, BUDGET_ABUNDANT));
+
+        let mut pool = PoolCore::<u32>::new();
+        let mut dropped = Vec::new();
+        // 受限主机即使给大预算也恒返空。
+        assert!(pool.plan_prewarm_buckets(true, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_COUNT, PREWARM_PER_TICK).is_empty());
+        // 充裕主机每次最多规划 2 块，优先 64K，补满后依次推进 4M 与 8M。
+        assert_eq!(
+            pool.plan_prewarm_buckets(false, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_ABUNDANT, PREWARM_PER_TICK),
+            vec![WARM_FLOOR_64K_SIZE, WARM_FLOOR_64K_SIZE]
+        );
+        for id in 0..WARM_FLOOR_64K_KEEP as u32 {
+            pool.give_ready(id, WARM_FLOOR_64K_SIZE, 1, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
+        }
+        assert_eq!(
+            pool.plan_prewarm_buckets(false, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_ABUNDANT, PREWARM_PER_TICK),
+            vec![WARM_FLOOR_4M_SIZE, WARM_FLOOR_4M_SIZE]
+        );
+        for id in 0..WARM_FLOOR_4M_KEEP as u32 {
+            pool.give_ready(100 + id, WARM_FLOOR_4M_SIZE, 1, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
+        }
+        assert_eq!(
+            pool.plan_prewarm_buckets(false, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_ABUNDANT, PREWARM_PER_TICK),
+            vec![WARM_FLOOR_8M_SIZE, WARM_FLOOR_8M_SIZE]
+        );
+        for id in 0..WARM_FLOOR_8M_KEEP as u32 {
+            pool.give_ready(200 + id, WARM_FLOOR_8M_SIZE, 1, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_ABUNDANT, MAX_BUCKET_ABUNDANT, &mut dropped);
+        }
+        assert!(pool.plan_prewarm_buckets(false, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_ABUNDANT, PREWARM_PER_TICK).is_empty());
+
+        // 2. `BudgetSlabCore` Placed Heap 槽位与双档上限、GPU VA 无 ABA 回收与空堆销毁。
+        let mut slabs = BudgetSlabCore::<u32>::new();
+        assert!(slabs.can_add_slab(true));
+        let (sid, s0, _) = slabs.install_slab_and_reserve(1001, 2, true).unwrap();
+        assert_eq!(s0, 0);
+        assert!(!slabs.can_add_slab(true), "16 GB RAM 档最多 1 块预算堆");
+        slabs.register_placed(0xABCD_0000, sid, s0);
+        let (sid1, s1, _) = slabs.reserve_existing().unwrap();
+        assert_eq!((sid1, s1), (sid, 1));
+        slabs.register_placed(0xABCD_1000, sid1, s1);
+        assert!(slabs.reserve_existing().is_none());
+
+        // 仅当有活跃槽位时 `drain_empty_slabs` 绝不提前销毁堆。
+        let mut freed = Vec::new();
+        slabs.drain_empty_slabs(&mut freed);
+        assert!(freed.is_empty());
+
+        // 通过 GPU VA 回收槽位 0 后可立即复用；未知 VA 不误回收。
+        assert!(!slabs.reclaim_by_va(0xDEAD_0000));
+        assert!(slabs.reclaim_by_va(0xABCD_0000));
+        let (_, reused, _) = slabs.reserve_existing().unwrap();
+        assert_eq!(reused, 0);
+        slabs.cancel_reservation(sid, reused);
+        assert!(slabs.reclaim_by_va(0xABCD_1000));
+        slabs.drain_empty_slabs(&mut freed);
+        assert_eq!(freed, vec![1001]);
+
+        // 3. 卡侧专用分桶严禁借用 `256 B` Placed 预算桶；满额拒收条目经 fence 退役后可完整回收槽位与空堆。
+        assert_eq!(uav_bucket_size(UAV_BUDGET_SIZE), Some(UAV_BUDGET_SIZE));
+        assert_eq!(card_uav_bucket_size(UAV_BUDGET_SIZE), Some(UAV_INDIRECT_MIN));
+        assert_eq!(card_uav_bucket_size(64), Some(UAV_INDIRECT_MIN));
+        assert_eq!(card_uav_bucket_size(UAV_INDIRECT_MAX), Some(UAV_INDIRECT_MAX));
+        assert_eq!(card_uav_bucket_size(UAV_INDIRECT_MAX + 1), None);
+
+        let mut uav = UavPoolCore::<u64>::new();
+        let mut evicted_fenced = Vec::new();
+        // 预算上限 1 且已有 1 条未过 fence 的在途条目 -> 第 2 条被拒收返回 `Some(va)`，不得立即回收。
+        assert_eq!(uav.give(0xBEEF_0001, 0, 20, 10, 1, 0, &mut evicted_fenced), None);
+        let rejected = uav.give(0xBEEF_0002, 0, 20, 10, 1, 0, &mut evicted_fenced);
+        assert_eq!(rejected, Some(0xBEEF_0002));
+        assert!(evicted_fenced.is_empty());
+        // 模拟被拒收条目经 `RETIRED` 过 fence 后回收 VA，原池内条目过 fence 并 `trim(0)` 回收 VA，最终空堆清零。
+        let (sid2, sl0, _) = slabs.install_slab_and_reserve(2002, 2, true).unwrap();
+        slabs.register_placed(0xBEEF_0001, sid2, sl0);
+        let (sid2b, sl1, _) = slabs.reserve_existing().unwrap();
+        slabs.register_placed(0xBEEF_0002, sid2b, sl1);
+        assert!(slabs.reclaim_by_va(rejected.unwrap()));
+        uav.trim(20, 0, 0, &mut evicted_fenced);
+        assert_eq!(evicted_fenced, vec![0xBEEF_0001]);
+        assert!(slabs.reclaim_by_va(evicted_fenced[0]));
+        freed.clear();
+        slabs.drain_empty_slabs(&mut freed);
+        assert_eq!(freed, vec![2002]);
     }
 }

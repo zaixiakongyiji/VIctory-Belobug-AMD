@@ -89,6 +89,12 @@ pub(crate) struct Staging {
     /// recorded again about a second later if the card has room by then
     /// ([`upload`]).
     waiting: std::sync::atomic::AtomicU64,
+    /// 是否已在关闭期异步预刷队列或工作线程中（无锁 CAS 去重，避免同帧多列表重复投递）。
+    pre_queued: std::sync::atomic::AtomicBool,
+    /// 最近一次有效异步预刷完成时的帧号（`u64::MAX` 表示无），供调度层轻量估权。
+    pre_done_frame: std::sync::atomic::AtomicU64,
+    /// 最近一次有效异步预刷快照时的 `PRE_WRITE_SEQ`（0 表示无）。
+    pre_done_seq: std::sync::atomic::AtomicU64,
 }
 
 /// 局部映射纹理在无页重映射变化时的常规复检冷却帧数。
@@ -112,9 +118,57 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// 关闭期异步预刷完成时的帧号（`None` 表示尚无有效同帧预刷）。
+    pre_frame: Option<u64>,
+    /// 异步预刷开始前记录的 `watch::changes()` 映射变更戳。
+    pre_changes: u64,
+    /// 异步预刷开始前记录的 `watch::remap_epoch()`。
+    pre_remap_epoch: u64,
+    /// 异步预刷开始前记录的客体写失效序号（`PRE_WRITE_SEQ`）。
+    pre_write_seq: u64,
+    /// 异步预刷在当帧是否已完成完整内容校验/转换（含首刷、`hot`、`turn` 或脏重刷）。
+    pre_verified: bool,
 }
 
 impl Last {
+    /// 记录同帧异步预刷快照，供提交线程 O(1) 判定是否可直接短路。
+    fn note_prerefresh(
+        &mut self,
+        frame: u64,
+        changes: u64,
+        remap_epoch: u64,
+        write_seq: u64,
+        verified: bool,
+    ) {
+        self.pre_frame = Some(frame);
+        self.pre_changes = changes;
+        self.pre_remap_epoch = remap_epoch;
+        self.pre_write_seq = write_seq;
+        self.pre_verified = verified;
+    }
+
+    fn clear_prerefresh(&mut self) {
+        self.pre_frame = None;
+        self.pre_changes = 0;
+        self.pre_remap_epoch = 0;
+        self.pre_write_seq = 0;
+        self.pre_verified = false;
+    }
+
+    /// 校验当帧是否存在未被映射变更或客体写入失效的完整异步预刷快照。
+    fn prerefresh_valid(
+        &self,
+        frame: u64,
+        changes: u64,
+        remap_epoch: u64,
+        invalidated: bool,
+    ) -> bool {
+        !self.incomplete
+            && self.pre_frame == Some(frame)
+            && self.pre_changes == changes
+            && self.pre_remap_epoch == remap_epoch
+            && !invalidated
+    }
     /// 判断局部映射纹理在 `frame` 与 `remap_epoch` 下是否仍应跳过复检：
     /// 若期间 `remap_epoch` 推进且距上次读取至少间隔 `PARTIAL_REMAP_DEBOUNCE_FRAMES` 帧，
     /// 立即提前结束 30 帧盲等以加速流式高 mip 升清。
@@ -992,21 +1046,112 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
-pub(crate) fn digest(bytes: &[u8]) -> Digest {
-    const K: [u64; 8] = [
-        0xa076_1d64_78bd_642f,
-        0xe703_7ed1_a0b4_28db,
-        0x8ebc_6af0_9c88_c6e3,
-        0x5899_65cc_7537_4cc3,
-        0x1d8e_4e27_c47d_124f,
-        0xeb44_acca_b455_d165,
-        0x9e37_79b9_7f4a_7c15,
-        0xc2b2_ae3d_27d4_eb4f,
-    ];
+/// 128-bit 纹理摘要常量键（供 AES-NI 与标量回退共用）。
+const DIGEST_K: [u64; 8] = [
+    0xa076_1d64_78bd_642f,
+    0xe703_7ed1_a0b4_28db,
+    0x8ebc_6af0_9c88_c6e3,
+    0x5899_65cc_7537_4cc3,
+    0x1d8e_4e27_c47d_124f,
+    0xeb44_acca_b455_d165,
+    0x9e37_79b9_7f4a_7c15,
+    0xc2b2_ae3d_27d4_eb4f,
+];
+
+/// 单遍计算 128-bit 纹理内容摘要并融合全零检测（`blank == bytes.iter().all(|&b| b == 0)`）：
+/// x86_64 运行时检测到 `aes + sse4.1` 时走 4 路 `_mm_aesenc_si128` 向量化流水线，
+/// 否则回退至 4 路 64B 标量折叠乘法，彻底消除独立的全零二次内存遍历。
+pub(crate) fn digest_and_zero(bytes: &[u8]) -> (Digest, bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: 已在运行时验证当前 CPU 支持 `aes` 与 `sse4.1` 指令集。
+            return unsafe { digest_and_zero_aesni(bytes) };
+        }
+    }
+    digest_and_zero_scalar(bytes)
+}
+
+/// 4 路 `_mm_aesenc_si128` 流水线摘要 + `_mm_or_si128`/`_mm_testz_si128` 融合全零检测。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse4.1")]
+unsafe fn digest_and_zero_aesni(bytes: &[u8]) -> (Digest, bool) {
+    use std::arch::x86_64::*;
+
+    let k0 = _mm_set_epi64x(DIGEST_K[1] as i64, DIGEST_K[0] as i64);
+    let k1 = _mm_set_epi64x(DIGEST_K[3] as i64, DIGEST_K[2] as i64);
+    let k2 = _mm_set_epi64x(DIGEST_K[5] as i64, DIGEST_K[4] as i64);
+    let k3 = _mm_set_epi64x(DIGEST_K[7] as i64, DIGEST_K[6] as i64);
+    let (mut s0, mut s1, mut s2, mut s3) = (k0, k1, k2, k3);
+    let mut zero_acc = _mm_setzero_si128();
+
+    let mut ptr = bytes.as_ptr();
+    let chunks = bytes.len() / 64;
+    for _ in 0..chunks {
+        // SAFETY: 循环次数严格受 `bytes.len() / 64` 约束，每次读取 64 字节均位于 `bytes` 边界内。
+        let (v0, v1, v2, v3) = unsafe {
+            (
+                _mm_loadu_si128(ptr.cast()),
+                _mm_loadu_si128(ptr.add(16).cast()),
+                _mm_loadu_si128(ptr.add(32).cast()),
+                _mm_loadu_si128(ptr.add(48).cast()),
+            )
+        };
+        zero_acc = _mm_or_si128(zero_acc, _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3)));
+        s0 = _mm_aesenc_si128(s0, v0);
+        s1 = _mm_aesenc_si128(s1, v1);
+        s2 = _mm_aesenc_si128(s2, v2);
+        s3 = _mm_aesenc_si128(s3, v3);
+        // SAFETY: 每次步进 64 字节，最终不超过 `bytes.as_ptr().add(chunks * 64)`。
+        ptr = unsafe { ptr.add(64) };
+    }
+
+    // 尾部不足 64 字节安全拷入零填充栈缓冲，绝不越界读相邻页。
+    let rem = bytes.len() & 63;
+    if rem != 0 {
+        let mut tail = [0u8; 64];
+        tail[..rem].copy_from_slice(&bytes[bytes.len() - rem..]);
+        let tp = tail.as_ptr();
+        // SAFETY: `tail` 为固定 64 字节本地栈数组。
+        let (t0, t1, t2, t3) = unsafe {
+            (
+                _mm_loadu_si128(tp.cast()),
+                _mm_loadu_si128(tp.add(16).cast()),
+                _mm_loadu_si128(tp.add(32).cast()),
+                _mm_loadu_si128(tp.add(48).cast()),
+            )
+        };
+        zero_acc = _mm_or_si128(zero_acc, _mm_or_si128(_mm_or_si128(t0, t1), _mm_or_si128(t2, t3)));
+        s0 = _mm_aesenc_si128(s0, t0);
+        s1 = _mm_aesenc_si128(s1, t1);
+        s2 = _mm_aesenc_si128(s2, t2);
+        s3 = _mm_aesenc_si128(s3, t3);
+    }
+
+    let len = bytes.len() as u64;
+    let len_vec = _mm_set_epi64x(
+        len.wrapping_mul(DIGEST_K[6]) as i64,
+        len.wrapping_mul(DIGEST_K[7]).rotate_left(17) as i64,
+    );
+    s0 = _mm_aesenc_si128(s0, _mm_xor_si128(k0, len_vec));
+    s1 = _mm_aesenc_si128(s1, _mm_xor_si128(k1, len_vec));
+    s2 = _mm_aesenc_si128(s2, _mm_xor_si128(k2, len_vec));
+    s3 = _mm_aesenc_si128(s3, _mm_xor_si128(k3, len_vec));
+    let lo = _mm_aesenc_si128(s0, s1);
+    let hi = _mm_aesenc_si128(s2, s3);
+    let mut out = _mm_aesenc_si128(lo, hi);
+    out = _mm_aesenc_si128(out, _mm_xor_si128(k0, len_vec));
+    out = _mm_aesenc_si128(out, k3);
+
+    let mut raw = [0u8; 16];
+    // SAFETY: `raw` 为 16 字节本地栈数组。
+    unsafe { _mm_storeu_si128(raw.as_mut_ptr().cast(), out) };
+    let blank = _mm_testz_si128(zero_acc, zero_acc) != 0;
+    (Digest(u128::from_le_bytes(raw)), blank)
+}
+
+/// 标量回退路径：4 路 64 字节折叠乘法 + 融合非零位 OR 检测。
+fn digest_and_zero_scalar(bytes: &[u8]) -> (Digest, bool) {
     let fold = |a: u64, b: u64| {
         let p = u128::from(a) * u128::from(b);
         p as u64 ^ (p >> 64) as u64
@@ -1016,14 +1161,18 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         w[..b.len()].copy_from_slice(b);
         u64::from_le_bytes(w)
     };
-    let mut lanes = [K[0], K[1], K[2], K[3]];
+    let mut lanes = [DIGEST_K[0], DIGEST_K[1], DIGEST_K[2], DIGEST_K[3]];
+    let mut non_zero = 0u64;
     let mut step = |block: &[u8; 64]| {
         for (i, lane) in lanes.iter_mut().enumerate() {
             let a = word(&block[16 * i..16 * i + 8]);
             let b = word(&block[16 * i + 8..16 * i + 16]);
+            non_zero |= a | b;
             // (What went in is added again: a product with a factor of zero
             // forgets neither the lane nor the block.)
-            *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
+            *lane = fold(a ^ DIGEST_K[4 + i], b ^ *lane)
+                .wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41))
+                ^ b;
         }
     };
     let mut blocks = bytes.chunks_exact(64);
@@ -1035,9 +1184,17 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     last[..rest.len()].copy_from_slice(rest);
     step(&last);
     let len = bytes.len() as u64;
-    let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
-    let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
-    Digest(u128::from(low) << 64 | u128::from(high))
+    let low = fold(lanes[0] ^ DIGEST_K[1], lanes[1] ^ len)
+        ^ fold(lanes[2] ^ DIGEST_K[3], lanes[3] ^ DIGEST_K[5]);
+    let high = fold(lanes[0].rotate_left(32) ^ DIGEST_K[6], lanes[2] ^ len)
+        ^ fold(lanes[1].rotate_left(32) ^ DIGEST_K[7], lanes[3] ^ DIGEST_K[2]);
+    (Digest(u128::from(low) << 64 | u128::from(high)), non_zero == 0)
+}
+
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed:
+/// dispatches to [`digest_and_zero`] (AES-NI 4-lane pipeline with scalar fallback).
+pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    digest_and_zero(bytes).0
 }
 
 /// See [`digest`].
@@ -1608,12 +1765,244 @@ impl Staging {
         }
         held
     }
+}
 
+/// 关闭期异步纹理预刷的客体写失效序号与有限写区间日志（O(1) 无锁快判）。
+const PRE_WRITE_LOG_CAP: usize = 128;
+static PRE_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static PRE_INVALIDATE_ALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRE_WRITE_LOG: Mutex<std::collections::VecDeque<(u64, usize, usize)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+#[inline]
+fn pre_write_seq() -> u64 {
+    PRE_WRITE_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// `Step::Run` 等未知范围客体写后调用，全局失效此前全部纹理预刷快照。
+pub(crate) fn invalidate_prerefresh_all() {
+    let seq = PRE_WRITE_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1);
+    PRE_INVALIDATE_ALL_SEQ.fetch_max(seq, std::sync::atomic::Ordering::Release);
+}
+
+/// `Step::Copy`/`Step::Placed`（含物理页别名）写 `[from, to)` 后调用，仅失效重叠区间内的预刷快照。
+pub(crate) fn invalidate_prerefresh_range(from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let mut log = PRE_WRITE_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = PRE_WRITE_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1);
+    while log.len() >= PRE_WRITE_LOG_CAP {
+        if let Some((old_seq, _, _)) = log.pop_front() {
+            PRE_INVALIDATE_ALL_SEQ.fetch_max(old_seq, std::sync::atomic::Ordering::Release);
+        }
+    }
+    log.push_back((seq, from, to));
+}
+
+/// 检查自 `since_seq` 以来是否发生影响 `[from, to)` 的客体写；常态零写时仅 1 次原子读。
+fn prerefresh_invalidated(since_seq: u64, from: usize, to: usize) -> bool {
+    if since_seq == 0 {
+        return true;
+    }
+    if PRE_WRITE_SEQ.load(std::sync::atomic::Ordering::Acquire) == since_seq {
+        return false;
+    }
+    if PRE_INVALIDATE_ALL_SEQ.load(std::sync::atomic::Ordering::Acquire) > since_seq {
+        return true;
+    }
+    let log = PRE_WRITE_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    // 再复核一次溢出水位线，防止读取期间老条目被逐出。
+    if PRE_INVALIDATE_ALL_SEQ.load(std::sync::atomic::Ordering::Acquire) > since_seq {
+        return true;
+    }
+    log.iter()
+        .rev()
+        .take_while(|&&(seq, _, _)| seq > since_seq)
+        .any(|&(_, a, b)| a < to && from < b)
+}
+
+/// 判定关闭期预刷在提交点是否允许 O(1) 短路：
+/// 仅当受守卫监视、期间无新脏页、非盲写热点（`!hot`）且存在有效完整同帧预刷快照时放行；
+/// `hot` 盲写纹理与非守卫（`!guarded_hit`）纹理严禁短路，防止漏刷列表关闭至提交点之间的 CPU 晚写。
+#[inline]
+const fn prerefresh_can_short_circuit(
+    guarded_hit: bool,
+    unwritten: bool,
+    hot: bool,
+    pre_valid: bool,
+    pre_verified: bool,
+) -> bool {
+    guarded_hit && unwritten && !hot && pre_valid && pre_verified
+}
+
+/// 判定非写监视路径下关闭期预刷完成后是否允许打标 `pre_done_frame` / `pre_verified`：
+/// 仅允许受守卫监视且非盲写热点的纹理打标，`hot` 与非守卫纹理禁止打标以免被降权或误判为已就绪。
+#[inline]
+const fn prerefresh_can_stamp_non_watched(guarded_hit: bool, hot: bool) -> bool {
+    guarded_hit && !hot
+}
+
+/// 关闭期异步纹理预刷有界工作池：非阻塞投递、弱引用保活零泄漏、工作后限缩 TLS 读缓冲。
+const PRE_REFRESH_QUEUE_CAP: usize = 64;
+
+struct PreRefreshPool {
+    queue: Mutex<std::collections::VecDeque<std::sync::Weak<Staging>>>,
+    wake: std::sync::Condvar,
+}
+
+static PRE_REFRESH_POOL: std::sync::OnceLock<Arc<PreRefreshPool>> = std::sync::OnceLock::new();
+
+fn pre_refresh_pool() -> &'static Arc<PreRefreshPool> {
+    PRE_REFRESH_POOL.get_or_init(|| {
+        let pool = Arc::new(PreRefreshPool {
+            queue: Mutex::new(std::collections::VecDeque::with_capacity(PRE_REFRESH_QUEUE_CAP)),
+            wake: std::sync::Condvar::new(),
+        });
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = if logical <= 6 || crate::residency::limited_host_ram() { 1 } else { 2 };
+        for idx in 0..workers {
+            let worker_pool = Arc::clone(&pool);
+            let _ = std::thread::Builder::new()
+                .name(format!("victory-tex-pre-{idx}"))
+                .spawn(move || pre_refresh_worker(worker_pool));
+        }
+        pool
+    })
+}
+
+fn pre_refresh_worker(pool: Arc<PreRefreshPool>) {
+    loop {
+        let weak = {
+            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(w) = q.pop_front() {
+                    break w;
+                }
+                q = pool.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(staging) = weak.upgrade() else {
+            continue;
+        };
+        struct ClearQueued<'a>(&'a Staging);
+        impl Drop for ClearQueued<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .pre_queued
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _guard = ClearQueued(&staging);
+        if crate::host::emergency_pressure() || crate::residency::critical_commit() {
+            continue;
+        }
+        let cur_frame = crate::frame::current();
+        if !staging.is_prerefresh_ready(cur_frame) {
+            staging.pre_refresh_one();
+        }
+        // 限制后台预刷线程 TLS 读缓冲上限，严守 16 GB RAM 内存水位。
+        let keep_cap = if crate::residency::limited_host_ram() {
+            1 << 20
+        } else {
+            8 << 20
+        };
+        READ.with(|read| {
+            let mut buf = read.borrow_mut();
+            if buf.capacity() > keep_cap {
+                *buf = Vec::new();
+            }
+        });
+    }
+}
+
+/// 在录制线程关闭命令列表构造 `ListFront` 后，非阻塞投递纹理异步预刷（遇压或队满直接跳过）。
+pub(crate) fn enqueue_pre_refresh(staged: &[Arc<Staging>]) {
+    if staged.is_empty()
+        || crate::host::emergency_pressure()
+        || crate::residency::critical_commit()
+    {
+        return;
+    }
+    let cur_frame = crate::frame::current();
+    let mut claimed: Vec<&Arc<Staging>> = Vec::new();
+    for s in staged {
+        if s.is_prerefresh_ready(cur_frame) {
+            continue;
+        }
+        if s.pre_queued
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            claimed.push(s);
+            if claimed.len() >= PRE_REFRESH_QUEUE_CAP {
+                break;
+            }
+        }
+    }
+    if claimed.is_empty() {
+        return;
+    }
+    let pool = pre_refresh_pool();
+    let Ok(mut q) = pool.queue.try_lock() else {
+        for s in claimed {
+            s.pre_queued
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        return;
+    };
+    let mut pushed = 0usize;
+    for s in claimed {
+        if q.len() >= PRE_REFRESH_QUEUE_CAP {
+            s.pre_queued
+                .store(false, std::sync::atomic::Ordering::Release);
+            continue;
+        }
+        q.push_back(Arc::downgrade(s));
+        pushed += 1;
+    }
+    drop(q);
+    if pushed == 1 {
+        pool.wake.notify_one();
+    } else if pushed > 1 {
+        pool.wake.notify_all();
+    }
+}
+
+impl Staging {
     /// Forgets what the staging buffer was last filled from: the next
     /// refresh detiles anew, whether the memory changed or not.
     fn forget(&self) {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         *last = Last { incomplete: last.incomplete, ..Last::default() };
+        self.clear_prerefresh_atomic();
+    }
+
+    #[inline]
+    fn clear_prerefresh_atomic(&self) {
+        self.pre_done_frame
+            .store(u64::MAX, std::sync::atomic::Ordering::Release);
+        self.pre_done_seq
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    /// 无锁快查该纹理是否已在 `frame` 完成关闭期预刷且未被后续客体写失效（用于提交期 LPT 调度降权与重复投递去重）。
+    #[inline]
+    pub(crate) fn is_prerefresh_ready(&self, frame: u64) -> bool {
+        if self.pre_done_frame.load(std::sync::atomic::Ordering::Acquire) != frame {
+            return false;
+        }
+        let seq = self.pre_done_seq.load(std::sync::atomic::Ordering::Acquire);
+        !prerefresh_invalidated(seq, self.memory as usize, (self.memory as usize).saturating_add(self.read))
     }
 
     /// The title memory the texture is read from: address and bytes.
@@ -1634,6 +2023,11 @@ impl Staging {
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
     }
 
+    /// 后台预刷入口：不计入提交线程 `PREPARING[2..4]` 墙钟，完成后打上当帧快照戳。
+    fn pre_refresh_one(&self) {
+        let _ = self.refresh_timed_inner(true);
+    }
+
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
@@ -1649,23 +2043,64 @@ impl Staging {
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
-        let read = self.refresh_timed();
+        let read = self.refresh_timed_inner(false);
         REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         read
     }
 
-    fn refresh_timed(&self) -> usize {
+    fn refresh_timed_inner(&self, is_pre: bool) -> usize {
         let _census = crate::census::tag();
         let size = self.read;
         let start = self.memory as usize;
-        let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut last = if is_pre {
+            // 后台预刷非阻塞加锁：若提交线程已持有锁则立即让步，不争抢提交路径也不污染等待统计。
+            let Ok(guard) = self.last.try_lock() else {
+                return 0;
+            };
+            guard
+        } else {
+            waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()))
+        };
         let last = &mut *last;
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
+        let frame = crate::frame::current();
+        let changes_before = crate::watch::changes();
+        let remap_before = crate::watch::remap_epoch();
+        let write_seq_before = pre_write_seq();
+        let pre_invalidated = prerefresh_invalidated(last.pre_write_seq, start, start.saturating_add(size));
+        let pre_valid = !is_pre && last.prerefresh_valid(frame, changes_before, remap_before, pre_invalidated);
+
+        let finish_pre = |last: &mut Last, verified: bool| {
+            if is_pre
+                && !last.incomplete
+                && crate::watch::changes() == changes_before
+                && !prerefresh_invalidated(write_seq_before, start, start.saturating_add(size))
+            {
+                last.note_prerefresh(frame, changes_before, remap_before, write_seq_before, verified);
+                self.pre_done_seq
+                    .store(write_seq_before, std::sync::atomic::Ordering::Release);
+                self.pre_done_frame
+                    .store(frame, std::sync::atomic::Ordering::Release);
+            }
+        };
+        let clear_pre = |last: &mut Last| {
+            last.clear_prerefresh();
+            self.clear_prerefresh_atomic();
+        };
+        let ask_writes = |guarded: bool| {
+            if is_pre {
+                crate::watch::writes(start, start + size, guarded)
+            } else {
+                waited(1, || crate::watch::writes(start, start + size, guarded))
+            }
+        };
+
+        if !alone && let Some((now, written)) = ask_writes(false) {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+                finish_pre(last, false);
                 return 0;
             }
             // Read through the copy, which stands unmapped pages: memory of
@@ -1674,11 +2109,16 @@ impl Staging {
             // written when content is unchanged; digest is cheaper than detile.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
-                if last.hash == Some(hash) || last.convert(Some(hash), || self.detile(read)) {
+                let (hash, blank) = digest_and_zero(read);
+                if last.hash == Some(hash) || last.convert(Some(hash), || self.detile_checked(read, blank)) {
                     last.asked = now;
                 }
             });
+            if is_pre {
+                finish_pre(last, true);
+            } else {
+                clear_pre(last);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
@@ -1696,16 +2136,16 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        let mut guarded_hit = false;
+        let mut is_hot = false;
+        let mut pre_guarded_now: Option<u64> = None;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, written)) = ask_writes(true)
         {
+            guarded_hit = true;
             const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
-            if !last.incomplete {
-                last.asked = now;
-            }
-            let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(HASH_EVERY);
@@ -1715,11 +2155,45 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if unwritten && !turn && !hot {
-                return 0;
+            is_hot = hot;
+            if is_pre {
+                // `hot` 盲写纹理提交点必须重算哈希，后台预刷直接让出且不修改 `last.asked` / `pre_done_frame`。
+                if hot {
+                    return 0;
+                }
+                if unwritten && !turn {
+                    if !last.incomplete {
+                        last.asked = now;
+                    }
+                    finish_pre(last, false);
+                    return 0;
+                }
+                // 延迟到完整读校验成功后再推进 `last.asked`，防止部分未映射空读误抑制提交点复检。
+                pre_guarded_now = Some(now);
+            } else {
+                if !last.incomplete {
+                    last.asked = now;
+                }
+                if unwritten && !turn && !hot {
+                    return 0;
+                }
+                // 提交线程命中同帧异步预刷：仅受守卫、无新脏页且非盲写热点（`!hot`）时允许 O(1) 短路返回。
+                if prerefresh_can_short_circuit(guarded_hit, unwritten, hot, pre_valid, last.pre_verified) {
+                    return 0;
+                }
             }
             blind = unwritten;
         }
+        // 非守卫纹理与盲写热点纹理严禁短路，且预刷完成后不打标 `pre_done_frame` / `pre_verified`。
+        let can_stamp_pre = prerefresh_can_stamp_non_watched(guarded_hit, is_hot);
+        let commit_pre_guarded = |last: &mut Last| {
+            if let Some(now) = pre_guarded_now
+                && !last.incomplete
+            {
+                last.asked = now;
+            }
+            finish_pre(last, true);
+        };
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
             if blind && hot_textures() {
@@ -1739,9 +2213,19 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
-                return self.refresh_unlocked(last, size);
+                let got = self.refresh_unlocked(last, size);
+                if is_pre {
+                    if got > 0 && can_stamp_pre {
+                        commit_pre_guarded(last);
+                    }
+                } else {
+                    clear_pre(last);
+                }
+                return got;
             };
             mapped
+        } else if is_pre {
+            crate::watch::title_memory_reading()
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
@@ -1752,26 +2236,36 @@ impl Staging {
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
             // 当 `watch::remap_epoch()` 递增且满足 2 帧短防抖时立即提前唤醒复检，否则维持 30 帧保底间隔。
-            let frame = crate::frame::current();
             if last.partial_skip(frame, remap_epoch) {
                 return 0;
             }
-            last.note_partial(frame, remap_epoch);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-            let changed = with_read(size, |read| {
+            let (changed, blank) = with_read(size, |read| {
                 crate::host::copy_mapped_sparse(read.as_mut_ptr(), self.memory, size);
-                if read.iter().all(|&b| b == 0) {
-                    return false;
+                let (hash, blank) = digest_and_zero(read);
+                if blank {
+                    return (false, true);
                 }
-                last.convert(Some(digest(read)), || self.detile(read))
+                (last.convert(Some(hash), || self.detile_checked(read, blank)), false)
             });
+            // 关闭期预刷绝不提前写入 `partial` 冷却，确保提交点能立即校验新到页或非守卫晚写。
+            if !is_pre {
+                last.note_partial(frame, remap_epoch);
+            }
             #[cfg(feature = "diagnostics")]
             if changed {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
             }
             if changed {
                 found_blind(last);
+            }
+            if is_pre {
+                if !blank && can_stamp_pre {
+                    commit_pre_guarded(last);
+                }
+            } else {
+                clear_pre(last);
             }
             return size;
         }
@@ -1779,11 +2273,19 @@ impl Staging {
         let mut refresh_whole = |tiled: &[u8]| {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-            if last.convert(Some(digest(tiled)), || self.detile(tiled)) {
+            let (hash, blank) = digest_and_zero(tiled);
+            if last.convert(Some(hash), || self.detile_checked(tiled, blank)) {
                 found_blind(last);
                 self.keep_whole(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+            }
+            if is_pre {
+                if can_stamp_pre {
+                    commit_pre_guarded(last);
+                }
+            } else {
+                clear_pre(last);
             }
             size
         };
@@ -1809,7 +2311,8 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            if last.convert(Some(digest(read)), || self.detile(read)) {
+            let (hash, blank) = digest_and_zero(read);
+            if last.convert(Some(hash), || self.detile_checked(read, blank)) {
                 self.keep_whole(read);
             }
             true
@@ -1850,7 +2353,8 @@ impl Staging {
                 crate::watch::change_over();
             }
             if got != 0 {
-                last.convert(Some(digest(read)), || self.detile(read));
+                let (hash, blank) = digest_and_zero(read);
+                last.convert(Some(hash), || self.detile_checked(read, blank));
             }
             got
         });
@@ -1892,13 +2396,14 @@ impl Staging {
         crate::texstore::keep(self.shape, &self.layout, tiled, parts);
     }
 
-    /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) -> bool {
+    /// Detiles `tiled` (the texture's memory) into the staging buffer, reusing
+    /// the fused `blank` flag from [`digest_and_zero`] without a second scan.
+    fn detile_checked(&self, tiled: &[u8], #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] blank: bool) -> bool {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let judged = self.on_demand.then(|| self.judgement());
         let held = judged.map_or(u32::MAX, |judged| self.held_levels(judged));
         #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        if blank {
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,
@@ -2403,6 +2908,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
+        pre_queued: std::sync::atomic::AtomicBool::new(false),
+        pre_done_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+        pre_done_seq: std::sync::atomic::AtomicU64::new(0),
     });
     let (winner, dropped) = table.insert_double_checked(key, s, |existing, cand| {
         if existing.serial == cand.serial && existing.first <= cand.first {
@@ -3206,5 +3714,105 @@ mod card_write_tests {
         // 全提交后清除 partial 状态，后续若再局部映射立即读取。
         last.clear_partial();
         assert!(!last.partial_skip(130, 10));
+    }
+
+    /// 校验 AES-NI 与标量 `digest_and_zero` 对齐/非对齐/尾部/大图的全零检测与单字节区分能力。
+    #[test]
+    fn digest_and_zero_aesni_and_scalar_detect_all_changes_and_zero_buffers() {
+        use super::{digest_and_zero, digest_and_zero_scalar};
+
+        let check_fn = |name: &str, f: fn(&[u8]) -> (super::Digest, bool)| {
+            // 空与各长度全零缓冲必须全部判 `blank == true` 且摘要互不碰撞。
+            let zeros = [0u8; 400];
+            let mut seen = Vec::new();
+            for len in 0..=400 {
+                let (d, blank) = f(&zeros[..len]);
+                assert!(blank, "{name}: len {len} zeros must be blank");
+                seen.push(d);
+            }
+            // 任一位置写入单字节非零值必须立即判 `blank == false` 且摘要唯一。
+            for at in [0usize, 1, 7, 15, 16, 31, 48, 63, 64, 65, 127, 128, 255, 399] {
+                let mut buf = zeros;
+                buf[at] = 1;
+                let (d, blank) = f(&buf);
+                assert!(!blank, "{name}: byte at {at} must clear blank");
+                seen.push(d);
+            }
+            let n = seen.len();
+            seen.sort_unstable_by_key(|d| d.0);
+            seen.dedup();
+            assert_eq!(seen.len(), n, "{name}: digest collision detected");
+
+            // 4 KiB 非对齐子切片末尾单字节变更检测。
+            let mut big = vec![0u8; 4101];
+            let (_, b0) = f(&big[3..4099]);
+            assert!(b0, "{name}: unaligned 4 KiB zeros must be blank");
+            big[4098] = 0x80;
+            let (d1, b1) = f(&big[3..4099]);
+            assert!(!b1, "{name}: last byte non-zero must clear blank");
+            let (d2, _) = f(&big[3..4099]);
+            assert_eq!(d1, d2, "{name}: digest must be deterministic");
+        };
+
+        check_fn("runtime", digest_and_zero);
+        check_fn("scalar", digest_and_zero_scalar);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("sse4.1") {
+            check_fn("aesni", |b| {
+                // SAFETY: 已在上方检测 `aes` 与 `sse4.1` 特性。
+                unsafe { super::digest_and_zero_aesni(b) }
+            });
+        }
+    }
+
+    /// 验证关闭期纹理预刷的区间写失效、全局写失效、日志溢出水位线与同帧快照校验。
+    #[test]
+    fn prerefresh_invalidation_and_last_snapshot_rules() {
+        use super::{
+            PRE_WRITE_LOG_CAP, invalidate_prerefresh_all, invalidate_prerefresh_range,
+            pre_write_seq, prerefresh_invalidated,
+        };
+
+        let mut last = Last::default();
+        let s0 = pre_write_seq();
+        assert!(!prerefresh_invalidated(s0, 0x10_0000, 0x11_0000));
+        last.note_prerefresh(50, 7, 3, s0, true);
+        assert!(last.prerefresh_valid(50, 7, 3, prerefresh_invalidated(last.pre_write_seq, 0x10_0000, 0x11_0000)));
+        // 跨帧 / 映射变更 / remap_epoch 递增均立即失效。
+        assert!(!last.prerefresh_valid(51, 7, 3, false));
+        assert!(!last.prerefresh_valid(50, 8, 3, false));
+        assert!(!last.prerefresh_valid(50, 7, 4, false));
+
+        // 不相交区间写不影响 `[0x10_0000, 0x11_0000)`；重叠区间写立即失效。
+        invalidate_prerefresh_range(0x20_0000, 0x20_1000);
+        assert!(!prerefresh_invalidated(s0, 0x10_0000, 0x11_0000));
+        invalidate_prerefresh_range(0x10_F000, 0x11_1000);
+        assert!(prerefresh_invalidated(s0, 0x10_0000, 0x11_0000));
+
+        // 超过日志容量溢出时，较早序号通过 `PRE_INVALIDATE_ALL_SEQ` 保守失效，不漏任何写入。
+        let s_old = pre_write_seq();
+        for i in 0..=PRE_WRITE_LOG_CAP {
+            let base = 0x40_0000 + i * 0x1000;
+            invalidate_prerefresh_range(base, base + 0x100);
+        }
+        assert!(prerefresh_invalidated(s_old, 0x90_0000, 0x90_1000));
+
+        // 全局失效（`Step::Run`）覆盖全部先前序号。
+        let s_before_all = pre_write_seq();
+        invalidate_prerefresh_all();
+        assert!(prerefresh_invalidated(s_before_all, 0x90_0000, 0x90_1000));
+
+        // 仅受守卫、无新脏页、非盲写热点（`!hot`）且预刷完整有效时允许短路与打标；
+        // `hot` 盲写纹理与非守卫（`!guarded_hit`）纹理严禁短路或打标，防漏刷晚写。
+        assert!(super::prerefresh_can_short_circuit(true, true, false, true, true));
+        assert!(!super::prerefresh_can_short_circuit(true, true, true, true, true));
+        assert!(!super::prerefresh_can_short_circuit(false, true, false, true, true));
+        assert!(!super::prerefresh_can_short_circuit(true, false, false, true, true));
+        assert!(!super::prerefresh_can_short_circuit(true, true, false, false, true));
+        assert!(!super::prerefresh_can_short_circuit(true, true, false, true, false));
+        assert!(super::prerefresh_can_stamp_non_watched(true, false));
+        assert!(!super::prerefresh_can_stamp_non_watched(true, true));
+        assert!(!super::prerefresh_can_stamp_non_watched(false, false));
+        assert!(!super::prerefresh_can_stamp_non_watched(false, true));
     }
 }

@@ -26,7 +26,7 @@
 //! it has nothing). `VICTORY_VIEW_GUARD=0`: each address for itself, as
 //! before.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
@@ -2274,7 +2274,7 @@ fn record_cold_outcomes(outcomes: &[ColdOutcome]) -> Vec<ColdCandidate> {
 
 /// 在持有 `Asking::hold_all()` 期间尝试将静止的 `MEM_WRITE_WATCH` 候选区间（含稀疏保留区内的 `>= 256 KiB` 已提交子段）
 /// 晋升为硬件只读冷护栏：
-/// 1. 在 `GUARDS.read()` + `COLD_WATCH` 下分离已提交纯 `PAGE_READWRITE` 子段与空洞/特殊页，逐段核验无并发 `kernel_writing`/视图护栏后先置 `COLD_ARMED` 再改 `PAGE_READONLY`；
+/// 1. 在 `GUARD_LOCKS.read_mask(...)` + `COLD_WATCH` 下分离已提交纯 `PAGE_READWRITE` 子段与空洞/特殊页，逐段核验无并发 `kernel_writing`/视图护栏后先置 `COLD_ARMED` 再改 `PAGE_READONLY`；
 /// 2. 放锁后对各已武装子段调用 `GetWriteWatch(RESET)` 捕获改保护前的窗口写入；
 /// 3. 仅当验证零写入且期间未被 VEH/写通知唤醒时置 `COLD_CLEAN`；否则立即撤除并返回捕获到的脏页（零漏写）。
 fn arm_cold_range(cand: ColdCandidate, budget: &mut usize) -> Option<Vec<(usize, u16)>> {
@@ -2286,7 +2286,7 @@ fn arm_cold_range(cand: ColdCandidate, budget: &mut usize) -> Option<Vec<(usize,
     install();
     let mut armed_now: Vec<(usize, usize)> = Vec::new();
     {
-        let _g = guards_shared();
+        let _g = GUARD_LOCKS.read_mask(guard_shards_of(cand.first, cand.last));
         let mut state = COLD_WATCH.lock().unwrap_or_else(|e| e.into_inner());
         let (eligible_runs, invalid_runs) =
             collect_pure_private_rw_runs(cand.first, cand.last, cand.allow_small);
@@ -3655,14 +3655,14 @@ pub(crate) fn light() -> bool {
 /// looks at view memory, wait for one another.
 ///
 /// What it was (run best-1, Series S, ports 1, 2 and 5 on): some 350 write
-/// faults a frame, each taking [`GUARDS`] alone to give one block its write
+/// faults a frame, each taking [`GUARD_LOCKS`] alone to give one block its write
 /// access back, and some 220 refreshes a frame guarding view memory block by
 /// block under the same lock (every `VirtualProtect` of theirs under it):
 /// 450 waits for the lock, 58-62 ms a frame of all threads' time, 20 of it the
 /// refreshes' (2.5-4.5 ms of the submitting thread's), the rest the title's
 /// threads, mostly queued behind one another.
 ///
-/// What it is with the switch: [`GUARDS`] is a lock for readers and one
+/// What it is with the switch: [`GUARD_LOCKS`] is sharded into 64 locks for readers and one
 /// writer. The sets of blocks in it are of atomic words, so what changes a
 /// block's state needs no lock of all of them: a block's own claim does
 /// ([`BUSY`]). A fault, a refresh guarding its range and a block made known
@@ -3728,7 +3728,7 @@ thread_local! {
     pub(crate) static PORT_GUARD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The blocks a thread holding [`GUARDS`] shared is changing the state of
+/// The blocks a thread holding [`GUARD_LOCKS`] shared is changing the state of
 /// (renderer port #6, [`port_guard`]): a bit each, set by who changes it
 /// ([`Claims`]).
 static BUSY: Bits = Bits::new();
@@ -3789,6 +3789,40 @@ impl Claims {
         Claims { first: None, rest: blocks.to_vec() }
     }
 
+    /// 获取已排序去重 `Vec<usize>` 的块声明（免二次拷贝）。
+    fn wait_vec(blocks: Vec<usize>) -> Claims {
+        if blocks.is_empty() {
+            return Claims::none();
+        }
+        if blocks.len() == 1 {
+            return Self::wait_one(blocks[0]);
+        }
+        debug_assert!(blocks.windows(2).all(|w| w[0] < w[1]));
+        let mut spun = 0u64;
+        for &block in &blocks {
+            let mut tries = 0u32;
+            while !BUSY.try_set(block) {
+                tries += 1;
+                spun += 1;
+                if tries < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        if spun != 0 {
+            port6_count(P6_CLAIM_SPINS, spun);
+        }
+        Claims { first: None, rest: blocks }
+    }
+
+    /// 针对有序 `Claims`（由 `wait_one`/`wait_for`/`wait_vec` 构造）的二分包含判定。
+    #[inline]
+    fn contains_sorted(&self, block: usize) -> bool {
+        self.first == Some(block) || self.rest.binary_search(&block).is_ok()
+    }
+
     /// The claim of `block` if it is free; nothing waited for.
     fn try_one(&mut self, block: usize) -> bool {
         let got = BUSY.try_set(block);
@@ -3832,6 +3866,15 @@ impl Drop for Claims {
         for &block in &self.rest {
             BUSY.clear(block);
         }
+    }
+}
+
+/// 跨分片别名保护的单块临时 `BUSY` 声明；须声明在跨分片锁之后，按 LIFO 先清 `BUSY` 再放分片锁。
+struct ScopedClaim(usize);
+
+impl Drop for ScopedClaim {
+    fn drop(&mut self) {
+        BUSY.clear(self.0);
     }
 }
 
@@ -4144,7 +4187,7 @@ impl Bits {
 /// after an asking: the next asking finds the block open.
 ///
 /// So too for the blocks of placeholders that were copied as zeros
-/// (`Guards::held`): nothing can be there before the runtime maps it, and
+/// (`GuardsState::held`): nothing can be there before the runtime maps it, and
 /// it tells of that ([`title_memory_remapped`]) before the title is.
 static PUBLISHED: Bits = Bits::new();
 
@@ -4247,42 +4290,72 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// is changed by nobody else meanwhile, and other faults go on beside this.
 fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     let block = at / BLOCK;
-    let began = std::time::Instant::now();
     if !port_guard() {
-        let g = guards();
-        let waited = began.elapsed();
-        let opened = open(&g, at, at + 1);
-        if opened != 0 {
-            g.opened(block);
+        let mut mask = 1u64 << guard_shard_of(block);
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            let step = std::time::Instant::now();
+            let locks = GUARD_LOCKS.write_mask(mask);
+            waited += step.elapsed();
+            if !GUARDS_STATE.protected.contains(block) {
+                return (0, waited);
+            }
+            let given = if GUARDS_STATE.aliased.contains(block) {
+                let mut now: Vec<usize> = crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect();
+                now.push(block);
+                now.sort_unstable();
+                now.dedup();
+                let need_mask = mask | guard_shards_of_blocks(&now);
+                if need_mask != mask {
+                    drop(locks);
+                    mask = need_mask;
+                    continue;
+                }
+                Some(now)
+            } else {
+                None
+            };
+            let opened = open_given(&GUARDS_STATE, at, at + 1, given.as_deref(), mask);
+            if opened != 0 {
+                GUARDS_STATE.opened(block);
+            }
+            return (opened, waited);
         }
-        return (opened, waited);
     }
-    let g = guards_shared();
-    let waited = began.elapsed();
-    port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
+    let mut mask = 1u64 << guard_shard_of(block);
     let mut views: Option<Vec<usize>> = None;
+    let mut waited = std::time::Duration::ZERO;
     loop {
-        let _claims = match &views {
+        let step = std::time::Instant::now();
+        let locks = GUARD_LOCKS.read_mask(mask);
+        let step_wait = step.elapsed();
+        waited += step_wait;
+        port6_count(P6_FAULT_WAIT_NS, step_wait.as_nanos() as u64);
+        let claims = match &views {
             None => Claims::wait_one(block),
             Some(v) => Claims::wait_for(v),
         };
-        if !g.protected.contains(block) {
+        if !GUARDS_STATE.protected.contains(block) {
             return (0, waited);
         }
-        let given = if g.aliased.contains(block) {
+        let given = if GUARDS_STATE.aliased.contains(block) {
             // (The views as the table has them now, as `open` looks them up;
             // a view mapped after this opens what is guarded of the page
-            // again, holding the lock alone: `views_mapped_batch`.)
+            // again: `views_mapped_batch`.)
             let mut now: Vec<usize> = crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect();
             now.push(block);
             now.sort_unstable();
             now.dedup();
+            let need_mask = mask | guard_shards_of_blocks(&now);
             let missing = match &views {
                 None => now.iter().any(|&b| b != block),
                 Some(v) => now.iter().any(|b| v.binary_search(b).is_err()),
             };
-            if missing {
-                // Their claims too, in order: again.
+            if need_mask != mask || missing {
+                // 跨分片别名：严格先释 `BUSY` 再释分片锁，随后按 `0..64` 升序重取扩展后的分片与块声明。
+                drop(claims);
+                drop(locks);
+                mask = need_mask;
                 views = Some(now);
                 continue;
             }
@@ -4290,9 +4363,9 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         } else {
             None
         };
-        let opened = open_given(&g, at, at + 1, given.as_deref());
+        let opened = open_given(&GUARDS_STATE, at, at + 1, given.as_deref(), mask);
         if opened != 0 {
-            g.opened(block);
+            GUARDS_STATE.opened(block);
             port6_count(P6_FAULTS, 1);
         }
         return (opened, waited);
@@ -4301,27 +4374,17 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish_iter(pages: impl IntoIterator<Item = usize>) {
-    if port_guard() {
-        // A block's claim while its bit is set: a fault opening it meanwhile
-        // clears the bit after this sets it, never before.
-        let g = guards_shared();
-        for page in pages {
-            let _claim = Claims::wait_one(page);
-            if g.clean.contains(page) || g.held.contains(page) {
-                PUBLISHED.set(page);
-                if BESIDE.any(page, page + 1) {
-                    PUBLISHED.clear(page);
-                }
-            }
-        }
-        return;
-    }
-    let g = guards_shared();
+    // 逐分片持读锁并无条件取单块 `BUSY` 声明：消除混合 A/B 模式下与 `open_faulted` 的发布竞态。
+    let mut cached: Option<(usize, std::sync::RwLockReadGuard<'static, ()>)> = None;
     for page in pages {
-        if g.clean.contains(page) || g.held.contains(page) {
+        let shard = guard_shard_of(page);
+        if cached.as_ref().is_none_or(|(s, _)| *s != shard) {
+            drop(cached.take());
+            cached = Some((shard, GUARD_LOCKS.read_one(shard)));
+        }
+        let _claim = Claims::wait_one(page);
+        if GUARDS_STATE.clean.contains(page) || GUARDS_STATE.held.contains(page) {
             PUBLISHED.set(page);
-            // (Put there since: whoever did clears the bit after this is
-            // set, or its own bit is found here.)
             if BESIDE.any(page, page + 1) {
                 PUBLISHED.clear(page);
             }
@@ -4334,34 +4397,50 @@ fn publish(pages: &[usize]) {
     publish_iter(pages.iter().copied());
 }
 
-/// 按 64 块位图补齐 `[first, last)` 中已 `clean`/`held` 却尚未置位 `PUBLISHED` 的块，
-/// 跳过已发布与非 `clean`/`held` 块以避免大范围重复争抢单块 `Claims`。
+/// 按 16 MiB 条带与 64 块位图补齐 `[first, last)` 中已 `clean`/`held` 却尚未置位 `PUBLISHED` 的块，
+/// 无待发布块的条带零锁跳过，避免大范围重复争抢分片锁与单块 `Claims`。
 fn publish_missing_range(first: usize, last: usize) {
     if first >= last {
         return;
     }
-    let g = guards_shared();
-    let use_port = port_guard();
-    for word in first / 64..last.div_ceil(64) {
-        let mask = in_word(word * 64, first, last);
-        let ready = (g.clean.word(word) | g.held.word(word)) & !PUBLISHED.word(word) & !BESIDE.word(word) & mask;
-        if ready == 0 {
+    let a = first >> GUARD_SHARD_SHIFT;
+    let b = (last - 1) >> GUARD_SHARD_SHIFT;
+    for stripe in a..=b {
+        let s_from = first.max(stripe << GUARD_SHARD_SHIFT);
+        let s_to = last.min((stripe + 1) << GUARD_SHARD_SHIFT);
+        let mut any_ready = false;
+        for word in s_from / 64..s_to.div_ceil(64) {
+            let mask = in_word(word * 64, s_from, s_to);
+            let ready = (GUARDS_STATE.clean.word(word) | GUARDS_STATE.held.word(word))
+                & !PUBLISHED.word(word)
+                & !BESIDE.word(word)
+                & mask;
+            if ready != 0 {
+                any_ready = true;
+                break;
+            }
+        }
+        if !any_ready {
             continue;
         }
-        for bit in BitsOf(ready) {
-            let page = word * 64 + bit;
-            if use_port {
+        let _lock = GUARD_LOCKS.read_one(guard_shard_of_stripe(stripe));
+        for word in s_from / 64..s_to.div_ceil(64) {
+            let mask = in_word(word * 64, s_from, s_to);
+            let ready = (GUARDS_STATE.clean.word(word) | GUARDS_STATE.held.word(word))
+                & !PUBLISHED.word(word)
+                & !BESIDE.word(word)
+                & mask;
+            if ready == 0 {
+                continue;
+            }
+            for bit in BitsOf(ready) {
+                let page = word * 64 + bit;
                 let _claim = Claims::wait_one(page);
-                if g.clean.contains(page) || g.held.contains(page) {
+                if GUARDS_STATE.clean.contains(page) || GUARDS_STATE.held.contains(page) {
                     PUBLISHED.set(page);
                     if BESIDE.any(page, page + 1) {
                         PUBLISHED.clear(page);
                     }
-                }
-            } else if g.clean.contains(page) || g.held.contains(page) {
-                PUBLISHED.set(page);
-                if BESIDE.any(page, page + 1) {
-                    PUBLISHED.clear(page);
                 }
             }
         }
@@ -4438,19 +4517,26 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         return;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    // Fast path: skip the exclusive GUARDS write lock when no concurrent claim or known hole lies in the range.
-    {
-        let g = guards_shared();
-        if !BUSY.any(first, last) && !g.held.any(first, last) {
-            return;
+    if first >= last {
+        return;
+    }
+    let _ = with_guards_access(&[(first, last)], SCAN_ALLOCATED, false, true, false, |access| {
+        match access {
+            GuardAccess::Shared(targets, _) => {
+                for block in targets {
+                    GUARDS_STATE.held.remove(block);
+                    PUBLISHED.clear(block);
+                }
+            }
+            GuardAccess::Exclusive(_) => {
+                let blocks: Vec<usize> = GUARDS_STATE.held.range(first..last).collect();
+                for block in blocks {
+                    GUARDS_STATE.held.remove(block);
+                    PUBLISHED.clear(block);
+                }
+            }
         }
-    }
-    let g = guards();
-    let blocks: Vec<usize> = g.held.range(first..last).collect();
-    for block in blocks {
-        g.held.remove(block);
-        PUBLISHED.clear(block);
-    }
+    });
 }
 
 /// [`look_at_holes`] 跨帧续扫游标（64 KiB 块号）。
@@ -4507,17 +4593,16 @@ pub(crate) fn look_at_holes() {
         return;
     }
     let (blocks, reached_end) = {
-        let g = guards_shared();
-        let total = g.held.len();
+        let total = GUARDS_STATE.held.len();
         if total == 0 {
             LOOK_AT_HOLES_FROM.store(0, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         let from = LOOK_AT_HOLES_FROM.load(std::sync::atomic::Ordering::Relaxed);
         let take = (total / PARTS + 1).min(MAX_BLOCKS_PER_PASS);
-        let mut part: Vec<usize> = g.held.range(from..).take(take).collect();
+        let mut part: Vec<usize> = GUARDS_STATE.held.range(from..).take(take).collect();
         if part.is_empty() && from != 0 {
-            part = g.held.range(0..).take(take).collect();
+            part = GUARDS_STATE.held.range(0..).take(take).collect();
         }
         let reached_end = part.len() < take;
         (part, reached_end)
@@ -4526,21 +4611,33 @@ pub(crate) fn look_at_holes() {
         LOOK_AT_HOLES_FROM.store(0, std::sync::atomic::Ordering::Relaxed);
         return;
     }
-    let (filled, store_from, queries) = scan_holes_step(&blocks, reached_end, MAX_QUERIES_PER_FRAME, uncommitted_end);
+    let (mut filled, store_from, queries) = scan_holes_step(&blocks, reached_end, MAX_QUERIES_PER_FRAME, uncommitted_end);
     #[cfg(test)]
     TEST_LOOK_AT_HOLES_QUERIES.with(|c| c.set(c.get() + queries as u64));
     #[cfg(not(test))]
     let _ = queries;
     LOOK_AT_HOLES_FROM.store(store_from, std::sync::atomic::Ordering::Relaxed);
     if !filled.is_empty() {
-        // (Or unmapped memory was mapped since the part was taken: told
-        // already, and forgotten.)
-        let g = guards();
+        filled.sort_unstable();
+        filled.dedup();
+        let mask = guard_shards_of_blocks(&filled);
         let mut removed_any = None;
-        for block in filled {
-            if g.held.remove(block) {
-                PUBLISHED.clear(block);
-                removed_any.get_or_insert(block);
+        if port_guard() && filled.len() <= SHARED_CLAIM_LIMIT {
+            let _locks = GUARD_LOCKS.read_mask(mask);
+            let _claims = Claims::wait_for(&filled);
+            for block in filled {
+                if GUARDS_STATE.held.remove(block) {
+                    PUBLISHED.clear(block);
+                    removed_any.get_or_insert(block);
+                }
+            }
+        } else {
+            let _locks = GUARD_LOCKS.write_mask(mask);
+            for block in filled {
+                if GUARDS_STATE.held.remove(block) {
+                    PUBLISHED.clear(block);
+                    removed_any.get_or_insert(block);
+                }
             }
         }
         if let Some(block) = removed_any {
@@ -4592,30 +4689,10 @@ pub(crate) fn asks() -> [u64; 13] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
-/// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
-    let g = guards();
-    #[cfg(feature = "diagnostics")]
-    tally(7, started.elapsed().as_nanos() as u64);
-    g
-}
-
-/// [`guards_shared`], the wait for it counted.
-fn guards_timed_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
-    let g = guards_shared();
-    #[cfg(feature = "diagnostics")]
-    tally(7, started.elapsed().as_nanos() as u64);
-    g
-}
-
 /// A set of blocks, a bit each: a fault, or a look at a range of thousands of
 /// blocks, is a few words of it and no walk through a tree of every guarded
 /// block there is. Of atomic words (renderer port #6): a thread holding
-/// [`GUARDS`] shared changes the bits of the blocks it holds the claims of
+/// [`GUARD_LOCKS`] shared changes the bits of the blocks it holds the claims of
 /// ([`BUSY`]), while others read and change other blocks' bits of the same
 /// words. Who holds the lock alone sees and changes them as before.
 struct Blocks(Bits);
@@ -4676,7 +4753,7 @@ impl Blocks {
     }
 }
 
-/// 带原子计数与高水位上界的块位图（供 [`Guards::held`] 使用）：
+/// 带原子计数与高水位上界的块位图（供 [`GuardsState::held`] 使用）：
 /// - `len()` 为 O(1) 原子读，消除每帧 [`look_at_holes`] 全表 `SeqCst` 扫描所有 4 GiB 分片；
 /// - `end_bound` 在置位前单调抬高，将 `range(from..)` 与 `any(first, last)` 收紧至有界范围。
 struct CountedBlocks {
@@ -4825,7 +4902,219 @@ thread_local! {
     static REST_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
-struct Guards {
+/// 护栏分片条带移位：每条带 `1 << 8 = 256` 个 64 KiB 块（16 MiB）。
+const GUARD_SHARD_SHIFT: u32 = 8;
+/// 护栏分片数：64 个缓存行对齐分片，位掩码无堆分配收入单 `u64`。
+const GUARD_SHARDS: usize = 64;
+/// `VICTORY_PORT_GUARD=1` 稳态共享声明路径的受影响块上限；超阈回落按分片写锁。
+const SHARED_CLAIM_LIMIT: usize = 256;
+/// 单分片 `opened` 冷却表裁剪水位（64 分片总容量 16,384 项，覆盖原全局 `8,192` 上限）。
+const SHARD_OPENED_MANY: usize = 256;
+
+/// 将 16 MiB 条带号映射至 `0..64` 分片，混入高位域索引以防 4 GiB 对齐区域同偏移撞片。
+#[inline]
+const fn guard_shard_of_stripe(stripe: usize) -> usize {
+    (stripe.wrapping_add((stripe >> 6).wrapping_mul(17))) & (GUARD_SHARDS - 1)
+}
+
+#[inline]
+const fn guard_shard_of(block: usize) -> usize {
+    guard_shard_of_stripe(block >> GUARD_SHARD_SHIFT)
+}
+
+/// 页块区间 `[first, last)` 覆盖的护栏分片位掩码。
+#[inline]
+fn guard_shards_of(first: usize, last: usize) -> u64 {
+    if first >= last {
+        return 0;
+    }
+    let a = first >> GUARD_SHARD_SHIFT;
+    let b = (last - 1) >> GUARD_SHARD_SHIFT;
+    if a == b {
+        return 1u64 << guard_shard_of_stripe(a);
+    }
+    if b - a >= 127 {
+        return u64::MAX;
+    }
+    let mut mask = 0u64;
+    let mut stripe = a;
+    while stripe <= b {
+        mask |= 1u64 << guard_shard_of_stripe(stripe);
+        if mask == u64::MAX {
+            break;
+        }
+        stripe += 1;
+    }
+    mask
+}
+
+#[inline]
+fn guard_shards_of_blocks(blocks: &[usize]) -> u64 {
+    let mut mask = 0u64;
+    for &b in blocks {
+        mask |= 1u64 << guard_shard_of(b);
+    }
+    mask
+}
+
+#[inline]
+fn guard_shards_of_block_runs(runs: &[(usize, usize)]) -> u64 {
+    let mut mask = 0u64;
+    for &(first, last) in runs {
+        mask |= guard_shards_of(first, last);
+        if mask == u64::MAX {
+            break;
+        }
+    }
+    mask
+}
+
+/// 缓存行对齐的单个护栏分片锁与本分片写故障冷却表。
+#[repr(align(64))]
+struct AlignedGuardShard {
+    lock: RwLock<()>,
+    opened: Mutex<std::collections::HashMap<usize, Opened, std::hash::BuildHasherDefault<PageHash>>>,
+}
+
+impl AlignedGuardShard {
+    const fn new() -> Self {
+        Self {
+            lock: RwLock::new(()),
+            opened: Mutex::new(std::collections::HashMap::with_hasher(
+                std::hash::BuildHasherDefault::new(),
+            )),
+        }
+    }
+}
+
+/// 持有的护栏分片锁集合：单分片内联零堆分配，多分片严格按 `0..64` 升序加锁防死锁。
+enum HeldGuardLocks {
+    Empty,
+    OneRead(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>),
+    OneWrite(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>),
+    ManyRead(#[allow(dead_code)] Vec<std::sync::RwLockReadGuard<'static, ()>>),
+    ManyWrite(#[allow(dead_code)] Vec<std::sync::RwLockWriteGuard<'static, ()>>),
+}
+
+struct GuardLocks([AlignedGuardShard; GUARD_SHARDS]);
+
+impl GuardLocks {
+    const fn new() -> Self {
+        Self([const { AlignedGuardShard::new() }; GUARD_SHARDS])
+    }
+
+    #[inline]
+    fn read_one(&'static self, shard: usize) -> std::sync::RwLockReadGuard<'static, ()> {
+        let lock = &self.0[shard].lock;
+        if let Ok(g) = lock.try_read() {
+            return g;
+        }
+        waited(3, || lock.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    #[inline]
+    fn read_one_timed(&'static self, shard: usize) -> std::sync::RwLockReadGuard<'static, ()> {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let g = self.read_one(shard);
+        #[cfg(feature = "diagnostics")]
+        tally(7, started.elapsed().as_nanos() as u64);
+        g
+    }
+
+    #[inline]
+    fn write_one(&'static self, shard: usize) -> std::sync::RwLockWriteGuard<'static, ()> {
+        #[cfg(test)]
+        TEST_GUARD_EXCLUSIVE_WRITES.with(|c| c.set(c.get() + 1));
+        let lock = &self.0[shard].lock;
+        if let Ok(g) = lock.try_write() {
+            return g;
+        }
+        waited(3, || lock.write().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    #[inline]
+    fn write_one_timed(&'static self, shard: usize) -> std::sync::RwLockWriteGuard<'static, ()> {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let g = self.write_one(shard);
+        #[cfg(feature = "diagnostics")]
+        tally(7, started.elapsed().as_nanos() as u64);
+        g
+    }
+
+    #[inline]
+    fn try_read_shard(&'static self, shard: usize) -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+        match self.0[shard].lock.try_read() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// 按 `0..64` 严格升序获取掩码 `mask` 覆盖的所有分片读锁。
+    fn read_mask(&'static self, mask: u64) -> HeldGuardLocks {
+        let count = mask.count_ones() as usize;
+        if count == 0 {
+            return HeldGuardLocks::Empty;
+        }
+        if count == 1 {
+            return HeldGuardLocks::OneRead(self.read_one(mask.trailing_zeros() as usize));
+        }
+        let mut guards = Vec::with_capacity(count);
+        let mut m = mask;
+        while m != 0 {
+            let shard = m.trailing_zeros() as usize;
+            m &= m - 1;
+            guards.push(self.read_one(shard));
+        }
+        HeldGuardLocks::ManyRead(guards)
+    }
+
+    fn read_mask_timed(&'static self, mask: u64) -> HeldGuardLocks {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let g = self.read_mask(mask);
+        #[cfg(feature = "diagnostics")]
+        tally(7, started.elapsed().as_nanos() as u64);
+        g
+    }
+
+    /// 按 `0..64` 严格升序获取掩码 `mask` 覆盖的所有分片写锁。
+    fn write_mask(&'static self, mask: u64) -> HeldGuardLocks {
+        let count = mask.count_ones() as usize;
+        if count == 0 {
+            return HeldGuardLocks::Empty;
+        }
+        if count == 1 {
+            return HeldGuardLocks::OneWrite(self.write_one(mask.trailing_zeros() as usize));
+        }
+        let mut guards = Vec::with_capacity(count);
+        let mut m = mask;
+        while m != 0 {
+            let shard = m.trailing_zeros() as usize;
+            m &= m - 1;
+            guards.push(self.write_one(shard));
+        }
+        HeldGuardLocks::ManyWrite(guards)
+    }
+
+    fn write_mask_timed(&'static self, mask: u64) -> HeldGuardLocks {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let g = self.write_mask(mask);
+        #[cfg(feature = "diagnostics")]
+        tally(7, started.elapsed().as_nanos() as u64);
+        g
+    }
+
+    fn write_all(&'static self) -> HeldGuardLocks {
+        self.write_mask(u64::MAX)
+    }
+}
+
+/// 全局无锁原子护栏位图集合：所有字段均基于 `SeqCst` 原子位图，按分片锁 + 块级 `BUSY` 声明协调并发访问。
+struct GuardsState {
     /// Blocks we made read-only.
     protected: Blocks,
     /// Of those, the ones not written since a copy took them.
@@ -4837,16 +5126,12 @@ struct Guards {
     held: CountedBlocks,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
-    foreign: BTreeSet<usize>,
+    foreign: Blocks,
     /// Blocks whose page is shown at other addresses too and that were made
     /// read-only together with those (which are in it as well): what opens
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
     /// these are looked up.)
     aliased: Blocks,
-    /// Blocks opened by a write fault, and when ([`rest`]); and how hot each
-    /// is ([`hot_rest`]). Behind a lock of its own: faults note in it holding
-    /// [`GUARDS`] shared.
-    opened: Mutex<std::collections::HashMap<usize, Opened, std::hash::BuildHasherDefault<PageHash>>>,
 }
 
 /// When a write fault opened a block, and how often it had been written again
@@ -4901,8 +5186,8 @@ impl Opened {
 
 /// 正在由内核写入（[`kernel_writing`]）或运行时解映射重排（[`title_memory_unmapping_batch`] /
 /// [`title_memory_splitting`]）的 64 KiB 块区间集合。
-/// 拆离出 [`GUARDS`] 为独立叶锁以消除流式 I/O 与重映射高频争抢 `GUARDS.write()` 阻塞 VEH；
-/// **严格锁序**：允许持 `GUARDS` 或 `COLD_WATCH` 时单向读 `LEFT_ALONE`，绝不反向持 `LEFT_ALONE` 求其他锁。
+/// 拆离出 [`GUARD_LOCKS`] 为独立叶锁以消除流式 I/O 与重映射高频争抢分片写锁阻塞 VEH；
+/// **严格锁序**：允许持 `GUARD_LOCKS` 或 `COLD_WATCH` 时单向读 `LEFT_ALONE`，绝不反向持 `LEFT_ALONE` 求其他锁。
 struct LeftAlone {
     kernel: Vec<(usize, usize)>,
     changing: Vec<(usize, usize)>,
@@ -5007,7 +5292,7 @@ fn left_alone_clear_changing() {
     }
 }
 
-impl Guards {
+impl GuardsState {
     fn left_alone(&self, block: usize) -> bool {
         left_alone_block(block)
     }
@@ -5017,7 +5302,7 @@ impl Guards {
         if rest.is_zero() {
             return false;
         }
-        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        let opened = GUARD_LOCKS.0[guard_shard_of(block)].opened.lock().unwrap_or_else(|e| e.into_inner());
         opened.get(&block).is_some_and(|o| {
             let elapsed = o.at.elapsed();
             let longer = o.rest(rest);
@@ -5030,13 +5315,12 @@ impl Guards {
 
     /// A write fault opened `block`.
     fn opened(&self, block: usize) {
-        const MANY: usize = 1 << 13;
         let rest = rest();
-        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        if opened.len() >= MANY {
+        let mut opened = GUARD_LOCKS.0[guard_shard_of(block)].opened.lock().unwrap_or_else(|e| e.into_inner());
+        if opened.len() >= SHARD_OPENED_MANY {
             let keep = std::time::Duration::from_millis(50).max(hot_rest() + std::time::Duration::from_millis(50));
             opened.retain(|_, o| o.at.elapsed() < keep);
-            if opened.len() >= MANY {
+            if opened.len() >= SHARD_OPENED_MANY {
                 opened.clear();
             }
         }
@@ -5054,33 +5338,292 @@ impl Guards {
     }
 }
 
-/// Read by many threads at once with renderer port #6 ([`port_guard`]), held
-/// alone otherwise and by what changes more than single blocks' states.
-static GUARDS: RwLock<Guards> = RwLock::new(Guards {
+/// 64 个缓存行对齐的护栏分片锁（16 MiB 条带 + 高位反混叠映射）。
+static GUARD_LOCKS: GuardLocks = GuardLocks::new();
+
+/// 全局原子护栏状态位图。
+static GUARDS_STATE: GuardsState = GuardsState {
     protected: Blocks::new(),
     clean: Blocks::new(),
     absent: Blocks::new(),
     held: CountedBlocks::new(),
-    foreign: BTreeSet::new(),
+    foreign: Blocks::new(),
     aliased: Blocks::new(),
-    opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
-});
+};
 
-/// The guards, alone.
-fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_write() {
-        return g;
+/// 护栏受影响块扫描位掩码。
+const SCAN_BUSY: u8 = 1 << 0;
+const SCAN_PROTECTED: u8 = 1 << 1;
+const SCAN_ALIASED: u8 = 1 << 2;
+const SCAN_CLEAN: u8 = 1 << 3;
+const SCAN_ABSENT: u8 = 1 << 4;
+const SCAN_HELD: u8 = 1 << 5;
+const SCAN_FOREIGN: u8 = 1 << 6;
+
+const SCAN_WRITING: u8 = SCAN_BUSY | SCAN_PROTECTED | SCAN_ALIASED;
+const SCAN_KERNEL: u8 = SCAN_BUSY | SCAN_PROTECTED | SCAN_ALIASED | SCAN_ABSENT | SCAN_HELD;
+const SCAN_VIEWS_MAPPED: u8 = SCAN_BUSY | SCAN_PROTECTED;
+const SCAN_CHANGED: u8 =
+    SCAN_BUSY | SCAN_PROTECTED | SCAN_ALIASED | SCAN_CLEAN | SCAN_ABSENT | SCAN_HELD | SCAN_FOREIGN;
+const SCAN_ALLOCATED: u8 = SCAN_BUSY | SCAN_HELD;
+
+/// 将客体字节区间列表归一化为非空 64 KiB 块区间 `(first, last)`。
+fn byte_runs_to_block_runs(runs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(runs.len());
+    for &(at, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        let first = at / BLOCK;
+        let last = at.saturating_add(len).div_ceil(BLOCK);
+        if first < last {
+            out.push((first, last));
+        }
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    out
 }
 
-/// The guards, shared (renderer port #6): what changes a block's state holds
-/// its claim ([`Claims`]).
-fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_read() {
-        return g;
+/// O(1) 跳过未分配 4 GiB 位图块，快速判定 `[first, last)` 是否命中 `flags` 中任意位图。
+fn has_any_in_scan(first: usize, last: usize, flags: u8) -> bool {
+    if first >= last {
+        return false;
     }
-    waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+    (flags & SCAN_BUSY != 0 && BUSY.any(first, last))
+        || (flags & SCAN_PROTECTED != 0 && (PROTECTED.any(first, last) || GUARDS_STATE.protected.0.any(first, last)))
+        || (flags & SCAN_ALIASED != 0 && GUARDS_STATE.aliased.0.any(first, last))
+        || (flags & SCAN_CLEAN != 0 && GUARDS_STATE.clean.0.any(first, last))
+        || (flags & SCAN_ABSENT != 0 && GUARDS_STATE.absent.0.any(first, last))
+        || (flags & SCAN_HELD != 0 && GUARDS_STATE.held.any(first, last))
+        || (flags & SCAN_FOREIGN != 0 && GUARDS_STATE.foreign.0.any(first, last))
+}
+
+/// 按字合并收集 `block_runs` 中命中 `flags` 的全部块号（排序去重）；超过 `limit` 立即返回 `Err(())` 以走分片写锁回落。
+fn collect_scan_blocks(block_runs: &[(usize, usize)], flags: u8, limit: usize) -> Result<Vec<usize>, ()> {
+    let mut out = Vec::new();
+    for &(first, last) in block_runs {
+        if !has_any_in_scan(first, last, flags) {
+            continue;
+        }
+        if limit == 0 {
+            return Err(());
+        }
+        for word in first / 64..last.div_ceil(64) {
+            let mut bits = 0u64;
+            if flags & SCAN_BUSY != 0 {
+                bits |= BUSY.word(word);
+            }
+            if flags & SCAN_PROTECTED != 0 {
+                bits |= PROTECTED.word(word) | GUARDS_STATE.protected.word(word);
+            }
+            if flags & SCAN_ALIASED != 0 {
+                bits |= GUARDS_STATE.aliased.word(word);
+            }
+            if flags & SCAN_CLEAN != 0 {
+                bits |= GUARDS_STATE.clean.word(word);
+            }
+            if flags & SCAN_ABSENT != 0 {
+                bits |= GUARDS_STATE.absent.word(word);
+            }
+            if flags & SCAN_HELD != 0 {
+                bits |= GUARDS_STATE.held.word(word);
+            }
+            if flags & SCAN_FOREIGN != 0 {
+                bits |= GUARDS_STATE.foreign.word(word);
+            }
+            bits &= in_word(word * 64, first, last);
+            if bits == 0 {
+                continue;
+            }
+            for bit in BitsOf(bits) {
+                if out.len() >= limit {
+                    return Err(());
+                }
+                out.push(word * 64 + bit);
+            }
+        }
+    }
+    if block_runs.len() > 1 && out.len() > 1 {
+        out.sort_unstable();
+        out.dedup();
+    }
+    Ok(out)
+}
+
+/// 护栏清理/解护栏路径的并发持有模式。
+enum GuardAccess<'a> {
+    /// `VICTORY_PORT_GUARD=1` 稳态零写锁路径：持有升序分片读锁及 `targets`（含跨分片别名）的升序 `BUSY` 声明。
+    Shared(Vec<usize>, &'a Claims),
+    /// 回落路径（`!port_guard()`、受影响块超 `SHARED_CLAIM_LIMIT` 或独立解映射）：持有 `wmask` 覆盖分片的升序写锁。
+    Exclusive(u64),
+}
+
+/// 在受影响分片上统一执行护栏清理/解护栏（带首次分片读锁内回调，供 `kernel_writing` 同锁执行 `census::disarm`）。
+fn with_guards_access_ext<R>(
+    block_runs: &[(usize, usize)],
+    scan_flags: u8,
+    follow_aliases: bool,
+    allow_shared: bool,
+    timed: bool,
+    mut on_first_read: impl FnMut(),
+    mut on_access: impl FnMut(GuardAccess<'_>) -> R,
+) -> Result<R, u64> {
+    let mut mask = guard_shards_of_block_runs(block_runs);
+    if mask == 0 {
+        return Err(current_asking());
+    }
+    let use_shared = allow_shared && port_guard();
+    let mut ran_first_read = false;
+    loop {
+        let locks = if timed {
+            GUARD_LOCKS.read_mask_timed(mask)
+        } else {
+            GUARD_LOCKS.read_mask(mask)
+        };
+        if !ran_first_read {
+            on_first_read();
+            ran_first_read = true;
+        }
+        let fast_cutoff = current_asking();
+        match collect_scan_blocks(block_runs, scan_flags, if use_shared { SHARED_CLAIM_LIMIT } else { 0 }) {
+            Ok(targets) if targets.is_empty() => {
+                drop(locks);
+                return Err(fast_cutoff);
+            }
+            Ok(targets) if use_shared => {
+                let mut claim_blocks = targets.clone();
+                if follow_aliases {
+                    for &b in &targets {
+                        if GUARDS_STATE.aliased.contains(b) {
+                            claim_blocks.extend(
+                                crate::inplace::pages_of(b * BLOCK).into_iter().map(|p| p / BLOCK),
+                            );
+                        }
+                    }
+                    if claim_blocks.len() > targets.len() {
+                        claim_blocks.sort_unstable();
+                        claim_blocks.dedup();
+                    }
+                }
+                let need_mask = mask | guard_shards_of_blocks(&claim_blocks);
+                if need_mask != mask {
+                    // 严守分片锁序：绝不在持锁状态下扩展更高或更低分片，先全释再按 `0..64` 升序重取。
+                    drop(locks);
+                    mask = need_mask;
+                    continue;
+                }
+                let claims = Claims::wait_vec(claim_blocks);
+                if follow_aliases {
+                    let mut extra_mask = 0u64;
+                    let mut missing_alias = false;
+                    for &b in &targets {
+                        if GUARDS_STATE.aliased.contains(b) {
+                            for p in crate::inplace::pages_of(b * BLOCK) {
+                                let ob = p / BLOCK;
+                                if !claims.contains_sorted(ob) {
+                                    missing_alias = true;
+                                    extra_mask |= 1u64 << guard_shard_of(ob);
+                                }
+                            }
+                        }
+                    }
+                    if missing_alias {
+                        drop(claims);
+                        drop(locks);
+                        mask |= extra_mask;
+                        continue;
+                    }
+                }
+                let res = on_access(GuardAccess::Shared(targets, &claims));
+                drop(claims);
+                drop(locks);
+                return Ok(res);
+            }
+            _ => {
+                drop(locks);
+                let mut wmask = mask;
+                loop {
+                    if follow_aliases {
+                        for &(first, last) in block_runs {
+                            if GUARDS_STATE.aliased.0.any(first, last) {
+                                for b in GUARDS_STATE.aliased.range(first..last) {
+                                    for p in crate::inplace::pages_of(b * BLOCK) {
+                                        wmask |= 1u64 << guard_shard_of(p / BLOCK);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let wlocks = if timed {
+                        GUARD_LOCKS.write_mask_timed(wmask)
+                    } else {
+                        GUARD_LOCKS.write_mask(wmask)
+                    };
+                    if follow_aliases {
+                        let mut extra = 0u64;
+                        for &(first, last) in block_runs {
+                            if GUARDS_STATE.aliased.0.any(first, last) {
+                                for b in GUARDS_STATE.aliased.range(first..last) {
+                                    for p in crate::inplace::pages_of(b * BLOCK) {
+                                        let bit = 1u64 << guard_shard_of(p / BLOCK);
+                                        if wmask & bit == 0 {
+                                            extra |= bit;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if extra != 0 {
+                            drop(wlocks);
+                            wmask |= extra;
+                            continue;
+                        }
+                    }
+                    let res = on_access(GuardAccess::Exclusive(wmask));
+                    drop(wlocks);
+                    return Ok(res);
+                }
+            }
+        }
+    }
+}
+
+/// 在受影响分片上统一执行护栏清理/解护栏。
+fn with_guards_access<R>(
+    block_runs: &[(usize, usize)],
+    scan_flags: u8,
+    follow_aliases: bool,
+    allow_shared: bool,
+    timed: bool,
+    on_access: impl FnMut(GuardAccess<'_>) -> R,
+) -> Result<R, u64> {
+    with_guards_access_ext(block_runs, scan_flags, follow_aliases, allow_shared, timed, || {}, on_access)
+}
+
+#[cfg(test)]
+struct TestGuardsGuard {
+    _locks: HeldGuardLocks,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestGuardsGuard {
+    type Target = GuardsState;
+    fn deref(&self) -> &GuardsState {
+        &GUARDS_STATE
+    }
+}
+
+#[cfg(test)]
+fn guards() -> TestGuardsGuard {
+    TestGuardsGuard {
+        _locks: GUARD_LOCKS.write_all(),
+    }
+}
+
+#[cfg(test)]
+fn guards_shared() -> TestGuardsGuard {
+    TestGuardsGuard {
+        _locks: GUARD_LOCKS.read_mask(u64::MAX),
+    }
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -5290,9 +5833,14 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
-    let g = guards_shared();
-    (at / BLOCK..=(at + len - 1) / BLOCK)
-        .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
+    let first = at / BLOCK;
+    let last = at.saturating_add(len - 1) / BLOCK + 1;
+    let _locks = GUARD_LOCKS.read_mask(guard_shards_of(first, last));
+    (first..last).all(|b| {
+        !GUARDS_STATE.clean.contains(b)
+            && !GUARDS_STATE.absent.contains(b)
+            && !GUARDS_STATE.protected.contains(b)
+    })
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -5310,37 +5858,67 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
-            // (Renderer port #6: shared, a look only.)
-            let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
-            if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
+            let shard = guard_shard_of(first);
+            let _lock = if port_guard() {
+                HeldGuardLocks::OneRead(GUARD_LOCKS.read_one_timed(shard))
+            } else {
+                HeldGuardLocks::OneWrite(GUARD_LOCKS.write_one_timed(shard))
+            };
+            GUARDS_STATE.protected.contains(first) || GUARDS_STATE.absent.contains(first)
         });
     if !known && !is_view(start, end) {
         return None;
+    }
+    if first >= last {
+        return Some(Vec::new());
     }
     install();
     // The holes that an ordinary commit may have filled, with no word of the
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let unsure: Vec<usize> = {
-        let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
-                return None;
+    let unsure: Vec<usize> = if port_guard() {
+        // 逐 16 MiB 条带单分片读检：字级 `clean.all` 替代逐位计数，且同时最多持 1 把分片读锁。
+        let mut all_clean = true;
+        let mut unsure_blocks = Vec::new();
+        let a = first >> GUARD_SHARD_SHIFT;
+        let b = (last - 1) >> GUARD_SHARD_SHIFT;
+        for stripe in a..=b {
+            let s_from = first.max(stripe << GUARD_SHARD_SHIFT);
+            let s_to = last.min((stripe + 1) << GUARD_SHARD_SHIFT);
+            let _lock = GUARD_LOCKS.read_one_timed(guard_shard_of_stripe(stripe));
+            if GUARDS_STATE.clean.0.all(s_from, s_to) && !BESIDE.any(s_from, s_to) {
+                continue;
             }
-            Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
-        };
-        // (Renderer port #6: shared, a look only. A block a fault opens
-        // meanwhile was clean, read-only and unwritten when looked at.)
-        let unsure = if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) };
-        match unsure {
-            Some(unsure) => unsure,
-            None => {
-                // Nothing written, mapped or new since the range was last taken.
-                #[cfg(feature = "diagnostics")]
-                tally(3, 1);
-                return Some(Vec::new());
+            all_clean = false;
+            for word in s_from / 64..s_to.div_ceil(64) {
+                let bits = GUARDS_STATE.absent.word(word)
+                    & !GUARDS_STATE.held.word(word)
+                    & in_word(word * 64, s_from, s_to);
+                unsure_blocks.extend(BitsOf(bits).map(|bit| word * 64 + bit));
             }
         }
+        if all_clean {
+            #[cfg(feature = "diagnostics")]
+            tally(3, 1);
+            return Some(Vec::new());
+        }
+        unsure_blocks
+    } else {
+        let _locks = GUARD_LOCKS.write_mask_timed(guard_shards_of(first, last));
+        if GUARDS_STATE.clean.0.all(first, last) && !BESIDE.any(first, last) {
+            #[cfg(feature = "diagnostics")]
+            tally(3, 1);
+            return Some(Vec::new());
+        }
+        let mut unsure_blocks = Vec::new();
+        for word in first / 64..last.div_ceil(64) {
+            let bits = GUARDS_STATE.absent.word(word)
+                & !GUARDS_STATE.held.word(word)
+                & in_word(word * 64, first, last);
+            unsure_blocks.extend(BitsOf(bits).map(|bit| word * 64 + bit));
+        }
+        unsure_blocks
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
     let mut uncommitted_until = first;
@@ -5365,12 +5943,26 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         return Some(guard_shared(first, last, &came, rest));
     }
-    let mut g = guards_timed();
+    let mut mask = guard_shards_of(first, last);
+    if mask != u64::MAX && view_guard() {
+        for (_, others) in elsewhere(
+            first.saturating_mul(BLOCK),
+            last.saturating_sub(first).saturating_mul(BLOCK),
+        ) {
+            for other in others {
+                mask |= 1u64 << guard_shard_of(other / BLOCK);
+            }
+            if mask == u64::MAX {
+                break;
+            }
+        }
+    }
+    let mut locks = GUARD_LOCKS.write_mask_timed(mask);
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
-        if g.absent.remove(block) && !view {
-            g.foreign.insert(block);
+        if GUARDS_STATE.absent.remove(block) && !view {
+            GUARDS_STATE.foreign.insert(block);
         }
     }
     // The range's blocks that are neither clean nor known to be holes. A
@@ -5378,7 +5970,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // clean.
     let mut written = Vec::new();
     for word in first / 64..last.div_ceil(64) {
-        let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
+        let known = GUARDS_STATE.clean.word(word) & !BESIDE.word(word) | GUARDS_STATE.absent.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
@@ -5386,104 +5978,168 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         if let Some((from, to)) = run
             && to != block
         {
-            protect(&g, from, to);
+            protect(&GUARDS_STATE, from, to, mask);
             run = None;
             // Faults of the title's wait for the lock: each block is done on
             // its own, and looked at anew below.
-            drop(g);
-            g = guards_timed();
+            drop(locks);
+            locks = GUARD_LOCKS.write_mask_timed(mask);
         }
         // Told as written by this, and read by the caller after.
         if BESIDE.take(block) {
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        if g.protected.contains(block) {
+        if GUARDS_STATE.protected.contains(block) {
             // Read-only by way of another view of its page, or not clean
             // because one could not be made so. (Or clean, and bytes were put
             // in beside the guard: it stays.)
             if let Some((from, to)) = run.take() {
-                protect(&g, from, to);
+                protect(&GUARDS_STATE, from, to, mask);
             }
-            if g.clean.contains(block) {
+            if GUARDS_STATE.clean.contains(block) {
                 continue;
             }
-            if cover(&g, block, block + 1, None) {
-                g.clean.insert(block);
+            if cover(&GUARDS_STATE, block, block + 1, mask, None, None) {
+                GUARDS_STATE.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !GUARDS_STATE.foreign.contains(block)
+            && !GUARDS_STATE.left_alone(block)
+            && !GUARDS_STATE.rests(block, rest)
+        {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
-            protect(&g, from, to);
+            protect(&GUARDS_STATE, from, to, mask);
         }
     }
     if let Some((from, to)) = run {
-        protect(&g, from, to);
+        protect(&GUARDS_STATE, from, to, mask);
     }
-    drop(g);
+    drop(locks);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     Some(written)
 }
 
-/// The rest of [`guard`] with renderer port #6: the lock shared, and a
-/// block's claim held while its state changes. What a fault opens meanwhile
-/// is opened before or after the block's state is looked at and changed,
-/// never in between; a block whose claim another holds (a fault, a cover of
-/// another range's) is left as it is, written: told so now, and looked at
-/// again at the next asking.
+/// The rest of [`guard`] with renderer port #6: per-stripe single-shard shared
+/// lock, and a block's claim held while its state changes. Zero exclusive shard
+/// writes even when holes become committed (`came`).
 fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
     if !came.is_empty() {
-        // (Changes no block's protection: the sets of what is where.)
-        let mut g = guards_timed();
+        // 零写锁更新刚提交的空洞块状态：单分片读锁 + 单块 `BUSY` 声明。
+        let mut cached: Option<(usize, std::sync::RwLockReadGuard<'static, ()>)> = None;
         for &(block, view) in came {
-            if g.absent.remove(block) && !view {
-                g.foreign.insert(block);
+            let shard = guard_shard_of(block);
+            if cached.as_ref().is_none_or(|(s, _)| *s != shard) {
+                drop(cached.take());
+                cached = Some((shard, GUARD_LOCKS.read_one_timed(shard)));
+            }
+            let _claim = Claims::wait_one(block);
+            if GUARDS_STATE.absent.remove(block) && !view {
+                GUARDS_STATE.foreign.insert(block);
             }
         }
     }
     port6_count(P6_GUARDS, 1);
-    let g = guards_timed_shared();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     let mut written = Vec::new();
-    for word in first / 64..last.div_ceil(64) {
-        let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
-        written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
-    }
-    let mut run: Option<(usize, usize)> = None;
-    for &block in &written {
-        if let Some((from, to)) = run
-            && to != block
-        {
-            protect_claimed(&g, from, to);
-            run = None;
-        }
-        // Told as written by this, and read by the caller after.
-        if BESIDE.take(block) {
-            put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
-        }
-        if g.protected.contains(block) {
-            if let Some((from, to)) = run.take() {
-                protect_claimed(&g, from, to);
+    let mut retry_cover: Vec<(usize, u64)> = Vec::new();
+    if first < last {
+        let a = first >> GUARD_SHARD_SHIFT;
+        let b = (last - 1) >> GUARD_SHARD_SHIFT;
+        let mut stripe_dirty = Vec::new();
+        for stripe in a..=b {
+            let s_from = first.max(stripe << GUARD_SHARD_SHIFT);
+            let s_to = last.min((stripe + 1) << GUARD_SHARD_SHIFT);
+            // 无锁快筛整 16 MiB 条带（至多 4 个 u64 字），干净/空洞条带零锁跳过。
+            let mut any_dirty = false;
+            for word in s_from / 64..s_to.div_ceil(64) {
+                let mask = in_word(word * 64, s_from, s_to);
+                let known = GUARDS_STATE.clean.word(word) & !BESIDE.word(word) | GUARDS_STATE.absent.word(word);
+                if (!known & mask) != 0 {
+                    any_dirty = true;
+                    break;
+                }
             }
-            if g.clean.contains(block) {
+            if !any_dirty {
                 continue;
             }
-            // (No other claim is held here.)
-            let mut claims = Claims::wait_for(&[block]);
-            if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
-                g.clean.insert(block);
+            let shard = guard_shard_of_stripe(stripe);
+            let held_mask = 1u64 << shard;
+            let _lock = GUARD_LOCKS.read_one_timed(shard);
+            stripe_dirty.clear();
+            for word in s_from / 64..s_to.div_ceil(64) {
+                let mask = in_word(word * 64, s_from, s_to);
+                let known = GUARDS_STATE.clean.word(word) & !BESIDE.word(word) | GUARDS_STATE.absent.word(word);
+                stripe_dirty.extend(BitsOf(!known & mask).map(|bit| word * 64 + bit));
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
-            run = Some((run.map_or(block, |r| r.0), block + 1));
-        } else if let Some((from, to)) = run.take() {
-            protect_claimed(&g, from, to);
+            written.extend_from_slice(&stripe_dirty);
+            let mut run: Option<(usize, usize)> = None;
+            for &block in &stripe_dirty {
+                if let Some((from, to)) = run
+                    && to != block
+                {
+                    protect_claimed(&GUARDS_STATE, from, to, held_mask, Some(&mut retry_cover));
+                    run = None;
+                }
+                // Told as written by this, and read by the caller after.
+                if BESIDE.take(block) {
+                    put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                if GUARDS_STATE.protected.contains(block) {
+                    if let Some((from, to)) = run.take() {
+                        protect_claimed(&GUARDS_STATE, from, to, held_mask, Some(&mut retry_cover));
+                    }
+                    if GUARDS_STATE.clean.contains(block) {
+                        continue;
+                    }
+                    // (No other claim is held here.)
+                    let mut claims = Claims::wait_one(block);
+                    if GUARDS_STATE.protected.contains(block)
+                        && !GUARDS_STATE.clean.contains(block)
+                        && cover(
+                            &GUARDS_STATE,
+                            block,
+                            block + 1,
+                            held_mask,
+                            Some(&mut claims),
+                            Some(&mut retry_cover),
+                        )
+                    {
+                        GUARDS_STATE.clean.insert(block);
+                    }
+                } else if !GUARDS_STATE.foreign.contains(block)
+                    && !GUARDS_STATE.left_alone(block)
+                    && !GUARDS_STATE.rests(block, rest)
+                {
+                    run = Some((run.map_or(block, |r| r.0), block + 1));
+                } else if let Some((from, to)) = run.take() {
+                    protect_claimed(&GUARDS_STATE, from, to, held_mask, Some(&mut retry_cover));
+                }
+            }
+            if let Some((from, to)) = run {
+                protect_claimed(&GUARDS_STATE, from, to, held_mask, Some(&mut retry_cover));
+            }
         }
     }
-    if let Some((from, to)) = run {
-        protect_claimed(&g, from, to);
+    if !retry_cover.is_empty() {
+        // 跨分片别名 `try_read_shard` 仅在撞上罕见分片写锁时未命中；此时已释放全部单分片锁与声明，
+        // 按升序 `read_mask_timed` 零写锁重补别名覆盖，消除伪 `!clean` 抖动。
+        let mut mask = 0u64;
+        for &(block, alias_shards) in &retry_cover {
+            mask |= (1u64 << guard_shard_of(block)) | alias_shards;
+        }
+        let _locks = GUARD_LOCKS.read_mask_timed(mask);
+        for &(block, _) in &retry_cover {
+            let mut claims = Claims::wait_one(block);
+            if GUARDS_STATE.protected.contains(block)
+                && !GUARDS_STATE.clean.contains(block)
+                && cover(&GUARDS_STATE, block, block + 1, mask, Some(&mut claims), None)
+            {
+                GUARDS_STATE.clean.insert(block);
+            }
+        }
     }
-    drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     written
@@ -5492,7 +6148,13 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
 /// [`protect`] of `[from, to)` with the lock shared: of the blocks whose
 /// claims can be had now, each run, its other views' blocks only where their
 /// claims can be had too.
-fn protect_claimed(g: &Guards, from: usize, to: usize) {
+fn protect_claimed(
+    g: &GuardsState,
+    from: usize,
+    to: usize,
+    held_shards: u64,
+    mut retry_cover: Option<&mut Vec<(usize, u64)>>,
+) {
     let mut claims = Claims::none();
     let mut start = None;
     for block in from..to {
@@ -5501,26 +6163,33 @@ fn protect_claimed(g: &Guards, from: usize, to: usize) {
             // 若并发 `kernel_writing` / `unmapping` 刚登记则立刻撤回 claim 并截断本段。
             if left_alone_block(block) {
                 if let Some(s) = start.take() {
-                    protect_run(g, s, block, &mut claims);
+                    protect_run(g, s, block, held_shards, &mut claims, retry_cover.as_deref_mut());
                 }
                 claims.release_one(block);
                 continue;
             }
             start.get_or_insert(block);
         } else if let Some(s) = start.take() {
-            protect_run(g, s, block, &mut claims);
+            protect_run(g, s, block, held_shards, &mut claims, retry_cover.as_deref_mut());
         }
     }
     if let Some(s) = start {
-        protect_run(g, s, to, &mut claims);
+        protect_run(g, s, to, held_shards, &mut claims, retry_cover);
     }
 }
 
-fn protect_run(g: &Guards, from: usize, to: usize, claims: &mut Claims) {
+fn protect_run(
+    g: &GuardsState,
+    from: usize,
+    to: usize,
+    held_shards: u64,
+    claims: &mut Claims,
+    retry_cover: Option<&mut Vec<(usize, u64)>>,
+) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     protect_here(g, from, to);
-    cover(g, from, to, Some(claims));
+    cover(g, from, to, held_shards, Some(claims), retry_cover);
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -5573,11 +6242,11 @@ fn is_view(start: usize, end: usize) -> bool {
 /// at every other view of them are made read-only too: a write through
 /// one of those is this memory written, and only a fault can say so.
 /// `VICTORY_VIEW_GUARD=0` leaves the other views as they are, as before.
-fn protect(g: &Guards, from: usize, to: usize) {
+fn protect(g: &GuardsState, from: usize, to: usize, held_shards: u64) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     protect_here(g, from, to);
-    cover(g, from, to, None);
+    cover(g, from, to, held_shards, None, None);
 }
 
 /// Views of one page past which its views are not guarded together.
@@ -5605,7 +6274,24 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// With the lock shared (renderer port #6), `claims` holds the claims of
 /// `[from, to)`'s blocks, and gets those of the other views' blocks it can
 /// have now; a view whose block's claim cannot be had is not covered.
-fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
+/// `protect_alias` 对别名块的护栏覆盖结果。
+enum AliasCover {
+    /// 别名块已受保护。
+    Covered,
+    /// 别名块当前不可保护（`LEFT_ALONE` / 冷却期 / `BUSY` 竞争 / 非可写页）。
+    Uncovered,
+    /// 跨分片别名因目标分片正持独占写锁导致 `try_read_shard` 未命中，返回对应分片位。
+    BlockedShard(u64),
+}
+
+fn cover(
+    g: &GuardsState,
+    from: usize,
+    to: usize,
+    held_shards: u64,
+    mut claims: Option<&mut Claims>,
+    mut retry_cover: Option<&mut Vec<(usize, u64)>>,
+) -> bool {
     let mut all = true;
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
@@ -5616,12 +6302,33 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
         ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         g.aliased.insert(block);
         let mut covered = true;
+        let mut hard_uncovered = false;
+        let mut blocked_shards = 0u64;
+        let mut all_alias_shards = 0u64;
         for other in others {
-            covered &= protect_alias(g, other / BLOCK, claims.as_deref_mut());
+            let ob = other / BLOCK;
+            all_alias_shards |= 1u64 << guard_shard_of(ob);
+            match protect_alias(g, ob, held_shards, claims.as_deref_mut()) {
+                AliasCover::Covered => {}
+                AliasCover::Uncovered => {
+                    covered = false;
+                    hard_uncovered = true;
+                }
+                AliasCover::BlockedShard(bit) => {
+                    covered = false;
+                    blocked_shards |= bit;
+                }
+            }
         }
         if !covered {
             all = false;
             g.clean.remove(block);
+            if blocked_shards != 0
+                && !hard_uncovered
+                && let Some(retry) = retry_cover.as_deref_mut()
+            {
+                retry.push((block, all_alias_shards));
+            }
         }
     }
     all
@@ -5633,15 +6340,44 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
 /// page ([`guard`] tells such a block as written, then notes it clean).
 /// One that is clean stays so: had the page been written since its copies
 /// took it, [`open`] would have opened it. Whether it is read-only now.
-fn protect_alias(g: &Guards, block: usize, mut claims: Option<&mut Claims>) -> bool {
+fn protect_alias(
+    g: &GuardsState,
+    block: usize,
+    held_shards: u64,
+    mut claims: Option<&mut Claims>,
+) -> AliasCover {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let shard = guard_shard_of(block);
+    let cross_shard = held_shards & (1u64 << shard) == 0;
+    // 跨分片别名（无论 `port_guard()` 开关与否）：统一非阻塞取目标分片读锁 + 临时 `BUSY` 声明；
+    // 既与目标分片的 `!port_guard()` 写锁互斥，也与 `port_guard()` 共享声明线程按块互斥，且不被无关读锁误拒；
+    // 声明顺序确保 LIFO 析构先清 `BUSY` 再放分片读锁，绝不死锁。
+    let _cross_lock = if cross_shard {
+        debug_assert!(claims.as_deref().is_none_or(|c| !c.holds(block)));
+        match GUARD_LOCKS.try_read_shard(shard) {
+            Some(l) => Some(l),
+            None => return AliasCover::BlockedShard(1u64 << shard),
+        }
+    } else {
+        None
+    };
+    let _cross_claim = if cross_shard {
+        if !BUSY.try_set(block) {
+            port6_count(P6_CLAIMS_MISSED, 1);
+            return AliasCover::Uncovered;
+        }
+        Some(ScopedClaim(block))
+    } else {
+        None
+    };
     let mut claimed_here = false;
-    if let Some(c) = claims.as_deref_mut()
+    if !cross_shard
+        && let Some(c) = claims.as_deref_mut()
         && !c.holds(block)
     {
         if !c.try_one(block) {
             // Another changes it now (a fault opens it): not covered.
-            return false;
+            return AliasCover::Uncovered;
         }
         claimed_here = true;
     }
@@ -5652,14 +6388,14 @@ fn protect_alias(g: &Guards, block: usize, mut claims: Option<&mut Claims>) -> b
         {
             c.release_one(block);
         }
-        return false;
+        return AliasCover::Uncovered;
     }
     g.aliased.insert(block);
     if g.protected.contains(block) {
-        return true;
+        return AliasCover::Covered;
     }
     if g.rests(block, rest()) {
-        return false;
+        return AliasCover::Uncovered;
     }
     // Ahead of the protection.
     PROTECTED.set(block);
@@ -5677,7 +6413,7 @@ fn protect_alias(g: &Guards, block: usize, mut claims: Option<&mut Claims>) -> b
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
-        return true;
+        return AliasCover::Covered;
     }
     if done {
         // Not for us to guard: as it was.
@@ -5685,11 +6421,11 @@ fn protect_alias(g: &Guards, block: usize, mut claims: Option<&mut Claims>) -> b
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
     }
     PROTECTED.clear(block);
-    false
+    AliasCover::Uncovered
 }
 
 /// [`protect`] for one range, without the other views of its pages.
-fn protect_here(g: &Guards, from: usize, to: usize) {
+fn protect_here(g: &GuardsState, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -5718,7 +6454,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         }
         done
     };
-    let note = |g: &Guards, from: usize, to: usize| {
+    let note = |g: &GuardsState, from: usize, to: usize| {
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
     };
@@ -5844,13 +6580,20 @@ fn uncommitted_end(block: usize) -> usize {
 /// or is ours, `crate::host::copy_mapped`, goes through one view): they are
 /// clean no longer, whether they are opened as well ([`open_one_view`]) or
 /// not.
-fn open(g: &Guards, start: usize, end: usize) -> usize {
-    open_given(g, start, end, None)
+fn open(g: &GuardsState, start: usize, end: usize, held_shards: u64) -> usize {
+    open_given(g, start, end, None, held_shards)
 }
 
 /// [`open`]; `given`: the blocks of the page's views, for a fault opening one
 /// block with the lock shared, which holds their claims ([`open_faulted`]).
-fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> usize {
+/// `held_shards` 限定只操作当前已持锁分片内的别名块，杜绝二次查询 `inplace::pages_of` 的 TOCTOU 越片访问。
+fn open_given(
+    g: &GuardsState,
+    start: usize,
+    end: usize,
+    given: Option<&[usize]>,
+    held_shards: u64,
+) -> usize {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
         return 0;
@@ -5867,6 +6610,11 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                 None => crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect(),
             };
             for other in others {
+                // 严格防 TOCTOU：并发新映射到未持锁分片的别名视图会由其自身的 `views_mapped_batch` 立即解护栏，
+                // 此处绝不触碰未持锁分片的元数据或 `VirtualProtect`。
+                if held_shards & (1u64 << guard_shard_of(other)) == 0 {
+                    continue;
+                }
                 // A write through this view also updates any placed texture viewing the
                 // same physical 64 KiB page at an aliased virtual address.
                 crate::descriptor::host::remapped(other * BLOCK, BLOCK);
@@ -5882,6 +6630,54 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                 }
             }
         }
+        if blocks.len() > here {
+            blocks.sort_unstable();
+            blocks.dedup();
+        }
+        #[cfg(feature = "diagnostics")]
+        ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    unguard(g, &blocks);
+    here
+}
+
+/// 仅对已持有升序 `BUSY` 声明的有序去重目标块集合 `targets`（及同样已被 `claims` 声明的别名）执行解护栏，
+/// 严防共享模式下二次查询 `inplace::pages_of` 时误触并发新映射进未声明块或未持锁分片的视图。
+fn open_blocks(g: &GuardsState, targets: &[usize], claims: &Claims) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+    debug_assert!(targets.iter().all(|&b| claims.contains_sorted(b)));
+    let mut blocks: Vec<usize> = targets.iter().copied().filter(|&b| g.protected.contains(b)).collect();
+    let here = blocks.len();
+    let aliased: Vec<usize> = targets.iter().copied().filter(|&b| g.aliased.contains(b)).collect();
+    if !aliased.is_empty() {
+        let one = open_one_view();
+        for block in aliased {
+            g.aliased.remove(block);
+            let others: Vec<usize> = crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect();
+            for other in others {
+                // 严格防 TOCTOU：只允许操作已持有分片读锁与 `BUSY` 声明的别名块；
+                // 并发新映射进 `inplace::VIEWS` 的未声明视图会由其自身的 `views_mapped_batch` 立即解护栏。
+                if !claims.contains_sorted(other) {
+                    continue;
+                }
+                crate::descriptor::host::remapped(other * BLOCK, BLOCK);
+                if one {
+                    g.clean.remove(other);
+                    PUBLISHED.clear(other);
+                    continue;
+                }
+                g.aliased.remove(other);
+                if targets.binary_search(&other).is_err() && g.protected.contains(other) {
+                    blocks.push(other);
+                }
+            }
+        }
+        if blocks.len() > here {
+            blocks.sort_unstable();
+            blocks.dedup();
+        }
         #[cfg(feature = "diagnostics")]
         ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
     }
@@ -5890,7 +6686,7 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
 }
 
 /// Gives write access back to `blocks`, guarded ones.
-fn unguard(g: &Guards, blocks: &[usize]) {
+fn unguard(g: &GuardsState, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
@@ -6004,15 +6800,20 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
+    let first = at / BLOCK;
     let last = at.saturating_add(len).div_ceil(BLOCK);
-    disarm_cold_pages(at / BLOCK, last, true, true, false);
-    if !light() || PROTECTED.any(at / BLOCK, last) {
-        let g = guards_timed();
-        let opened = open(&g, at, at.saturating_add(len));
+    disarm_cold_pages(first, last, true, true, false);
+    if first < last && (!light() || PROTECTED.any(first, last)) {
+        let end = at.saturating_add(len);
+        let opened = with_guards_access(&[(first, last)], SCAN_WRITING, true, true, true, |access| match access {
+            GuardAccess::Shared(targets, claims) => open_blocks(&GUARDS_STATE, &targets, claims),
+            GuardAccess::Exclusive(wmask) => open(&GUARDS_STATE, at, end, wmask),
+        })
+        .unwrap_or(0);
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
-            crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
+            crate::faultbook::note(crate::faultbook::What::Ours, first, last, opened as u64);
         }
         let _ = opened;
     }
@@ -6063,62 +6864,73 @@ pub struct KernelWrite(usize, usize);
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let track_kernel = len != 0 && first < last;
-    // 先写独立叶锁 `LEFT_ALONE` 并立即释锁（绝不持 `LEFT_ALONE` 求 `GUARDS` / `COLD_WATCH`），
-    // 再按顺序执行冷护栏撤防与 `guards_shared()` 预检；无护栏/空洞交集时完全跳过 `GUARDS.write()`。
+    // 先写独立叶锁 `LEFT_ALONE` 并立即释锁（绝不持 `LEFT_ALONE` 求护栏分片锁或 `COLD_WATCH`），
+    // 再按顺序撤除冷护栏并进入受影响分片读锁；`port_guard()` 稳态全程零分片写锁。
     if track_kernel {
         left_alone_push_kernel(first, last);
     }
     let kw = KernelWrite(first, if track_kernel { last } else { first });
     if first < last {
         disarm_cold_pages(first, last, true, true, false);
-        let needs_write = {
-            let g = guards_shared();
-            // `census::disarm` 依赖与 `census_arm`（持 `GUARDS.write()`）的 `GUARDS` 互斥序。
-            crate::census::disarm(at, len);
-            BUSY.any(first, last)
-                || PROTECTED.any(first, last)
-                || g.protected.0.any(first, last)
-                || g.aliased.0.any(first, last)
-                || g.absent.0.any(first, last)
-                || g.held.any(first, last)
-        };
-        if needs_write {
-            #[cfg(test)]
-            TEST_KERNEL_GUARDS_WRITES.with(|c| c.set(c.get() + 1));
-            let g = guards_timed();
-            open(&g, at, at.saturating_add(len));
-            if len != 0 {
-                // Nothing known of them stands while they are left alone.
-                let absent: Vec<usize> = g.absent.range(first..last).collect();
-                for block in absent {
-                    g.absent.remove(block);
-                    if g.held.remove(block) {
-                        PUBLISHED.clear(block);
+        let end = at.saturating_add(len);
+        let _ = with_guards_access_ext(
+            &[(first, last)],
+            SCAN_KERNEL,
+            true,
+            true,
+            true,
+            || {
+                // `census::disarm` 依赖与 `census_arm`（持全部护栏分片写锁）的互斥序。
+                crate::census::disarm(at, len);
+            },
+            |access| match access {
+                GuardAccess::Shared(targets, claims) => {
+                    open_blocks(&GUARDS_STATE, &targets, claims);
+                    if len != 0 {
+                        for block in targets {
+                            GUARDS_STATE.absent.remove(block);
+                            if GUARDS_STATE.held.remove(block) {
+                                PUBLISHED.clear(block);
+                            }
+                        }
                     }
                 }
-                let held: Vec<usize> = g.held.range(first..last).collect();
-                for block in held {
-                    g.held.remove(block);
-                    PUBLISHED.clear(block);
+                GuardAccess::Exclusive(wmask) => {
+                    #[cfg(test)]
+                    TEST_KERNEL_GUARDS_WRITES.with(|c| c.set(c.get() + 1));
+                    open(&GUARDS_STATE, at, end, wmask);
+                    if len != 0 {
+                        // Nothing known of them stands while they are left alone.
+                        let absent: Vec<usize> = GUARDS_STATE.absent.range(first..last).collect();
+                        for block in absent {
+                            GUARDS_STATE.absent.remove(block);
+                            if GUARDS_STATE.held.remove(block) {
+                                PUBLISHED.clear(block);
+                            }
+                        }
+                        let held: Vec<usize> = GUARDS_STATE.held.range(first..last).collect();
+                        for block in held {
+                            GUARDS_STATE.held.remove(block);
+                            PUBLISHED.clear(block);
+                        }
+                    }
                 }
-            }
-        }
+            },
+        );
     }
     crate::descriptor::host::remapped(at, len);
     kw
 }
 
-/// For the census ([`crate::census::arm`]): runs `f` holding the guards
-/// alone, so that no block's protection changes meanwhile; `f` is given
-/// whether the block of an address is ours to leave alone (read-only by our
-/// hand, or about to be, or being written by the kernel for the title).
+/// For the census ([`crate::census::arm`]): runs `f` holding every guard shard
+/// alone (in ascending `0..64` order), so that no block's protection changes meanwhile.
 pub(crate) fn census_arm(f: impl FnOnce(&dyn Fn(usize) -> bool)) {
-    let g = guards();
+    let _locks = GUARD_LOCKS.write_all();
     let busy = |at: usize| {
         let block = at / BLOCK;
         PROTECTED.any(block, block + 1)
             || COLD_ARMED.any(block, block + 1)
-            || g.protected.contains(block)
+            || GUARDS_STATE.protected.contains(block)
             || left_alone_kernel_block(block)
     };
     f(&busy);
@@ -6196,24 +7008,35 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    // Fast path: DirectStorage writes rarely overlap guarded host-copy blocks;
-    // avoid taking the exclusive GUARDS write lock when the lock-free bitmap is empty.
-    if PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK)) {
-        let g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
-        if pages {
-            WRITTEN[2].fetch_add(guarded, Relaxed);
-        }
-        if mode & 1 != 0 && guarded != 0 {
-            open(&g, at, end);
-        }
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    if first < last && PROTECTED.any(first, last) {
+        let _ = with_guards_access(&[(first, last)], SCAN_WRITING, true, true, false, |access| match access {
+            GuardAccess::Shared(targets, claims) => {
+                let guarded = targets.iter().filter(|&&b| GUARDS_STATE.protected.contains(b)).count() as u64;
+                if pages {
+                    WRITTEN[2].fetch_add(guarded, Relaxed);
+                }
+                if mode & 1 != 0 && guarded != 0 {
+                    open_blocks(&GUARDS_STATE, &targets, claims);
+                }
+            }
+            GuardAccess::Exclusive(wmask) => {
+                let guarded = GUARDS_STATE.protected.range(first..last).count() as u64;
+                if pages {
+                    WRITTEN[2].fetch_add(guarded, Relaxed);
+                }
+                if mode & 1 != 0 && guarded != 0 {
+                    open(&GUARDS_STATE, at, end, wmask);
+                }
+            }
+        });
     }
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
 }
 
 /// 批量处理运行时新映射视图（由 `crate::inplace::title_memory_views_batch` 在单次 `VIEWS.write()` 中收集区间后调用）：
-/// 对别名区间通知置放贴图刷新，并仅在命中 `PROTECTED` 块时单次持 `GUARDS.write()` 批量解护栏。
+/// 对别名区间通知置放贴图刷新，并仅在命中 `PROTECTED` 块时批量解护栏（`port_guard()` 稳态走分片读锁 + `BUSY` 声明）。
 pub(crate) fn views_mapped_batch(aliased_ranges: &[(usize, usize)], guard_ranges: &[(usize, usize)]) {
     // If these physical pages are aliased across multiple virtual views, notify
     // placed texture slots at every alias so textures filled via a temporary
@@ -6232,25 +7055,40 @@ pub(crate) fn views_mapped_batch(aliased_ranges: &[(usize, usize)], guard_ranges
     {
         return;
     }
+    let block_runs = byte_runs_to_block_runs(guard_ranges);
+    if block_runs.is_empty() {
+        return;
+    }
     // All of them, once one is guarded: another may have been made clean
     // since that look, relying on those that are opened here. And all
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
-    let g = guards();
-    let mut blocks: Vec<usize> = Vec::new();
-    for &(at, n) in guard_ranges {
-        if n == 0 {
-            continue;
+    let _ = with_guards_access(&block_runs, SCAN_VIEWS_MAPPED, false, true, false, |access| {
+        let mut blocks: Vec<usize> = match access {
+            GuardAccess::Shared(targets, _) => targets
+                .into_iter()
+                .filter(|&b| GUARDS_STATE.protected.contains(b))
+                .collect(),
+            GuardAccess::Exclusive(_) => {
+                let mut out = Vec::new();
+                for &(first, last) in &block_runs {
+                    out.extend(GUARDS_STATE.protected.range(first..last));
+                }
+                if out.len() > 1 {
+                    out.sort_unstable();
+                    out.dedup();
+                }
+                out
+            }
+        };
+        if blocks.len() > 1 {
+            blocks.sort_unstable();
+            blocks.dedup();
         }
-        blocks.extend(g.protected.range(at / BLOCK..at.saturating_add(n).div_ceil(BLOCK)));
-    }
-    if blocks.len() > 1 {
-        blocks.sort_unstable();
-        blocks.dedup();
-    }
-    #[cfg(feature = "diagnostics")]
-    ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    unguard(&g, &blocks);
+        #[cfg(feature = "diagnostics")]
+        ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        unguard(&GUARDS_STATE, &blocks);
+    });
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -6267,16 +7105,48 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         CHANGING.set((true, true));
         left_alone_push_changing_blocks(&others);
     }
-    let g = guards();
+    let first = at / BLOCK;
+    let last = at.saturating_add(len).div_ceil(BLOCK);
+    let other_blocks: Vec<usize> = others.iter().map(|&other| other / BLOCK).collect();
+    let mut wmask = guard_shards_of(first, last) | guard_shards_of_blocks(&other_blocks);
+    let _locks = loop {
+        let locks = GUARD_LOCKS.write_mask(wmask);
+        let mut extra = 0u64;
+        if first < last && GUARDS_STATE.aliased.0.any(first, last) {
+            for b in GUARDS_STATE.aliased.range(first..last) {
+                for p in crate::inplace::pages_of(b * BLOCK) {
+                    let bit = 1u64 << guard_shard_of(p / BLOCK);
+                    if wmask & bit == 0 {
+                        extra |= bit;
+                    }
+                }
+            }
+        }
+        for &ob in &other_blocks {
+            if GUARDS_STATE.aliased.contains(ob) {
+                for p in crate::inplace::pages_of(ob * BLOCK) {
+                    let bit = 1u64 << guard_shard_of(p / BLOCK);
+                    if wmask & bit == 0 {
+                        extra |= bit;
+                    }
+                }
+            }
+        }
+        if extra == 0 {
+            break locks;
+        }
+        drop(locks);
+        wmask |= extra;
+    };
     // (The view itself too: the part that stays is read-only until then. And
     // all of them told as written before the first is writable.)
-    for &other in &others {
-        g.clean.remove(other / BLOCK);
-        PUBLISHED.clear(other / BLOCK);
+    for &ob in &other_blocks {
+        GUARDS_STATE.clean.remove(ob);
+        PUBLISHED.clear(ob);
     }
-    open(&g, at, at.saturating_add(len));
+    open(&GUARDS_STATE, at, at.saturating_add(len), wmask);
     for other in others {
-        open(&g, other, other + BLOCK);
+        open(&GUARDS_STATE, other, other + BLOCK, wmask);
     }
 }
 
@@ -6315,7 +7185,7 @@ static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 
 thread_local! {
     /// This thread holds [`Remapping`]; and put blocks in
-    /// [`Guards::changing`].
+    /// [`LeftAlone::changing`].
     static CHANGING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
 }
 
@@ -6494,7 +7364,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 ///
 /// The view is there before we are told of it, and a copy's refresh on
 /// another thread may have guarded its blocks in between (it finds blocks
-/// it knew absent committed, and holds [`GUARDS`], which we wait for).
+/// it knew absent committed, and holds [`GUARD_LOCKS`], which we wait for).
 /// Forgetting such a block and leaving it read-only would make the title's
 /// next write to it an access violation nobody takes (`on_write` finds it
 /// neither guarded nor writable) and a kernel read into it fail, so the
@@ -6520,7 +7390,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 }
 
 /// 批量通知运行时已完成多段客体内存重映射：整批仅递增一次 `REMAP_EPOCH`、单次扫/锁
-/// `WATCHED_RES` / `HOLES_ASKED` / `inplace::VIEWS`，且无受影响块时完全跳过 `GUARDS.write()`。
+/// `WATCHED_RES` / `HOLES_ASKED` / `inplace::VIEWS`，且在 `port_guard()` 下走分片读锁 + `BUSY` 声明零写锁清理。
 pub fn title_memory_remapped_batch(runs: &[(usize, usize)]) {
     if runs.is_empty() {
         return;
@@ -6535,11 +7405,32 @@ pub fn title_memory_remapped_batch(runs: &[(usize, usize)]) {
     for &(at, len) in runs {
         crate::texback::remapped(at, len);
     }
-    if let Ok(g) = title_memory_changed_batch(runs) {
-        for &(at, len) in runs {
-            open(&g, at, at.saturating_add(len));
-        }
+    notify_title_memory_changed_batch(runs);
+    let block_runs = byte_runs_to_block_runs(runs);
+    if block_runs.is_empty() {
+        return;
     }
+    let _ = with_guards_access(&block_runs, SCAN_CHANGED, false, true, false, |access| match access {
+        GuardAccess::Shared(targets, claims) => {
+            for &block in &targets {
+                GUARDS_STATE.absent.remove(block);
+                if GUARDS_STATE.held.remove(block) {
+                    PUBLISHED.clear(block);
+                }
+                GUARDS_STATE.foreign.remove(block);
+                GUARDS_STATE.aliased.remove(block);
+            }
+            open_blocks(&GUARDS_STATE, &targets, claims);
+        }
+        GuardAccess::Exclusive(wmask) => {
+            #[cfg(test)]
+            TEST_CHANGED_GUARDS_WRITES.with(|c| c.set(c.get() + 1));
+            clear_changed_metadata_runs(&block_runs);
+            for &(at, len) in runs {
+                open(&GUARDS_STATE, at, at.saturating_add(len), wmask);
+            }
+        }
+    });
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -6551,14 +7442,15 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     title_memory_unmapping_batch(&[(at, len)]);
 }
 
-/// 批量通知运行时即将解映射多段客体内存：压缩 `WATCHED_RES` / `HOLES_ASKED` / `inplace::VIEWS`
-/// 及 `GUARDS.write()` 次数至整批至多一次；`CHANGING` 登记迁至独立叶锁 `LEFT_ALONE`，无受影响块时完全跳过 `GUARDS.write()`。
+/// 批量通知运行时即将解映射多段客体内存：压缩 `WATCHED_RES` / `HOLES_ASKED` / `inplace::VIEWS`；
+/// `CHANGING` 激活时先登记独立叶锁 `LEFT_ALONE`，`port_guard()` 下全程分片读锁 + `BUSY` 声明零写锁清理。
 pub fn title_memory_unmapping_batch(runs: &[(usize, usize)]) {
     if runs.is_empty() {
         return;
     }
     // 先写独立叶锁 `LEFT_ALONE.changing` 再立即释锁，与并发 `protect_claimed` / `arm_cold_range` 形成 Dekker 闭环。
-    if CHANGING.get().0 && left_alone_push_changing_runs(runs) {
+    let under_changing = CHANGING.get().0;
+    if under_changing && left_alone_push_changing_runs(runs) {
         CHANGING.set((true, true));
     }
     invalidate_watched_res_batch(runs);
@@ -6572,25 +7464,43 @@ pub fn title_memory_unmapping_batch(runs: &[(usize, usize)]) {
         crate::texback::remapped(at, len);
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     }
-    let cutoff = match title_memory_changed_batch(runs) {
-        Ok(g) => {
-            for &(at, len) in runs {
-                let first = at / BLOCK;
-                let last = at.saturating_add(len).div_ceil(BLOCK);
-                if first >= last {
-                    continue;
+    notify_title_memory_changed_batch(runs);
+    let block_runs = byte_runs_to_block_runs(runs);
+    let cutoff = if block_runs.is_empty() {
+        current_asking()
+    } else {
+        with_guards_access(&block_runs, SCAN_CHANGED, false, under_changing, false, |access| {
+            match access {
+                GuardAccess::Shared(targets, _) => {
+                    for block in targets {
+                        GUARDS_STATE.absent.remove(block);
+                        GUARDS_STATE.held.remove(block);
+                        GUARDS_STATE.foreign.remove(block);
+                        GUARDS_STATE.aliased.remove(block);
+                        GUARDS_STATE.protected.remove(block);
+                        GUARDS_STATE.clean.remove(block);
+                        PUBLISHED.clear(block);
+                        PROTECTED.clear(block);
+                    }
                 }
-                let blocks: Vec<usize> = g.protected.range(first..last).collect();
-                for block in blocks {
-                    g.protected.remove(block);
-                    g.clean.remove(block);
-                    PUBLISHED.clear(block);
-                    PROTECTED.clear(block);
+                GuardAccess::Exclusive(_) => {
+                    #[cfg(test)]
+                    TEST_CHANGED_GUARDS_WRITES.with(|c| c.set(c.get() + 1));
+                    clear_changed_metadata_runs(&block_runs);
+                    for &(first, last) in &block_runs {
+                        let blocks: Vec<usize> = GUARDS_STATE.protected.range(first..last).collect();
+                        for block in blocks {
+                            GUARDS_STATE.protected.remove(block);
+                            GUARDS_STATE.clean.remove(block);
+                            PUBLISHED.clear(block);
+                            PROTECTED.clear(block);
+                        }
+                    }
                 }
             }
             current_asking()
-        }
-        Err(fast_cutoff) => fast_cutoff,
+        })
+        .unwrap_or_else(|fast_cutoff| fast_cutoff)
     };
     forget_notes_runs(runs, cutoff);
 }
@@ -6600,7 +7510,7 @@ pub fn title_memory_unmapping_batch(runs: &[(usize, usize)]) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    // 先在无锁状态下确定真实字节区间 `[at, alloc_end_bytes)`，绝不在 `GUARDS.write()` 内做 `VirtualQuery`。
+    // 先在无锁状态下确定真实字节区间 `[at, alloc_end_bytes)`，绝不在持锁期间做 `VirtualQuery`。
     let alloc_end_bytes = if len != 0 {
         at.saturating_add(len)
     } else {
@@ -6625,57 +7535,59 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     forget_views(first, end);
     forget_holes_batch(&[(at, alloc_end_bytes - at)]);
-    // 共享读锁预检快径：仅扫描有界 `[first, end)`，无受影响状态时完全跳过 `GUARDS.write()`。
-    let fast_cutoff = {
-        let g = guards_shared();
-        let cutoff = current_asking();
-        let needs_write = BUSY.any(first, end)
-            || PROTECTED.any(first, end)
-            || g.protected.0.any(first, end)
-            || g.clean.0.any(first, end)
-            || g.absent.0.any(first, end)
-            || g.held.any(first, end)
-            || g.aliased.0.any(first, end)
-            || g.foreign.range(first..end).next().is_some();
-        (!needs_write).then_some(cutoff)
-    };
-    let cutoff = match fast_cutoff {
-        Some(c) => c,
-        None => {
-            #[cfg(test)]
-            TEST_FREED_GUARDS_WRITES.with(|c| c.set(c.get() + 1));
-            let mut g = guards();
-            let absent: Vec<usize> = g.absent.range(first..end).collect();
-            for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
+    let cutoff = with_guards_access(&[(first, end)], SCAN_CHANGED, true, true, false, |access| {
+        match access {
+            GuardAccess::Shared(targets, claims) => {
+                for &block in &targets {
+                    GUARDS_STATE.absent.remove(block);
+                    if GUARDS_STATE.held.remove(block) {
+                        PUBLISHED.clear(block);
+                    }
+                    GUARDS_STATE.foreign.remove(block);
+                }
+                open_blocks(&GUARDS_STATE, &targets, claims);
+                for block in targets {
+                    GUARDS_STATE.clean.remove(block);
                     PUBLISHED.clear(block);
+                    GUARDS_STATE.aliased.remove(block);
                 }
             }
-            let held: Vec<usize> = g.held.range(first..end).collect();
-            for block in held {
-                g.held.remove(block);
-                PUBLISHED.clear(block);
+            GuardAccess::Exclusive(wmask) => {
+                #[cfg(test)]
+                TEST_FREED_GUARDS_WRITES.with(|c| c.set(c.get() + 1));
+                let absent: Vec<usize> = GUARDS_STATE.absent.range(first..end).collect();
+                for block in absent {
+                    GUARDS_STATE.absent.remove(block);
+                    if GUARDS_STATE.held.remove(block) {
+                        PUBLISHED.clear(block);
+                    }
+                }
+                let held: Vec<usize> = GUARDS_STATE.held.range(first..end).collect();
+                for block in held {
+                    GUARDS_STATE.held.remove(block);
+                    PUBLISHED.clear(block);
+                }
+                let foreign: Vec<usize> = GUARDS_STATE.foreign.range(first..end).collect();
+                for block in foreign {
+                    GUARDS_STATE.foreign.remove(block);
+                }
+                // (Memory that is still a view is not freed by that call, which fails:
+                // it must not stay read-only.)
+                open(&GUARDS_STATE, at, alloc_end_bytes, wmask);
+                let clean: Vec<usize> = GUARDS_STATE.clean.range(first..end).collect();
+                for block in clean {
+                    GUARDS_STATE.clean.remove(block);
+                    PUBLISHED.clear(block);
+                }
+                let aliased: Vec<usize> = GUARDS_STATE.aliased.range(first..end).collect();
+                for block in aliased {
+                    GUARDS_STATE.aliased.remove(block);
+                }
             }
-            let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
-            for block in foreign {
-                g.foreign.remove(&block);
-            }
-            // (Memory that is still a view is not freed by that call, which fails:
-            // it must not stay read-only.)
-            open(&g, at, alloc_end_bytes);
-            let clean: Vec<usize> = g.clean.range(first..end).collect();
-            for block in clean {
-                g.clean.remove(block);
-                PUBLISHED.clear(block);
-            }
-            let aliased: Vec<usize> = g.aliased.range(first..end).collect();
-            for block in aliased {
-                g.aliased.remove(block);
-            }
-            current_asking()
         }
-    };
+        current_asking()
+    })
+    .unwrap_or_else(|fast_cutoff| fast_cutoff);
     forget_notes_pages(first, end, cutoff);
 }
 
@@ -6710,42 +7622,18 @@ fn forget_views(first: usize, last: usize) {
     }
 }
 
-/// 在 `GUARDS` 共享读锁下预检 `runs` 是否存在任何需要独占 `GUARDS.write()` 清理的状态：
-/// 若无需写锁，返回 `Some(fast_cutoff)`（在检查 `BUSY`/`GUARDS` 之前采得的 `current_asking()`）；
-/// 否则返回 `None` 升至独占写锁，绝不漏清。
-fn check_guards_write(runs: &[(usize, usize)]) -> Option<u64> {
-    let g = guards_shared();
-    let cutoff = current_asking();
-    let needs = runs.iter().any(|&(at, len)| {
-        let first = at / BLOCK;
-        let last = at.saturating_add(len).div_ceil(BLOCK);
-        if first >= last {
-            return false;
-        }
-        BUSY.any(first, last)
-            || PROTECTED.any(first, last)
-            || g.protected.0.any(first, last)
-            || g.clean.0.any(first, last)
-            || g.aliased.0.any(first, last)
-            || g.absent.0.any(first, last)
-            || g.held.any(first, last)
-            || g.foreign.range(first..last).next().is_some()
-    });
-    (!needs).then_some(cutoff)
-}
-
 #[cfg(test)]
 fn needs_guards_write(runs: &[(usize, usize)]) -> bool {
-    check_guards_write(runs).is_none()
+    let block_runs = byte_runs_to_block_runs(runs);
+    if block_runs.is_empty() {
+        return false;
+    }
+    let _locks = GUARD_LOCKS.read_mask(guard_shards_of_block_runs(&block_runs));
+    block_runs.iter().any(|&(first, last)| has_any_in_scan(first, last, SCAN_CHANGED))
 }
 
-/// 批量通知贴图/就地视图缓存客体内存映射已变化；若无须变更 `GUARDS` 则跳过独占写锁返回 `Err(fast_cutoff)`。
-fn title_memory_changed_batch(
-    runs: &[(usize, usize)],
-) -> Result<std::sync::RwLockWriteGuard<'static, Guards>, u64> {
-    // A placed texture there arrives, goes or changes with no descriptor
-    // written. Also notify any other virtual views sharing the same physical
-    // pages in the same single-pass `views_gone_batch` removal.
+/// 批量通知贴图/就地视图缓存客体内存映射已变化（在获取任何护栏分片锁前释放 `inplace::VIEWS` 写锁）。
+fn notify_title_memory_changed_batch(runs: &[(usize, usize)]) {
     for &(at, len) in runs {
         crate::descriptor::host::remapped(at, len);
     }
@@ -6753,55 +7641,48 @@ fn title_memory_changed_batch(
     for other in aliases {
         crate::descriptor::host::remapped(other, BLOCK);
     }
-    // And nothing stays in place over it.
     for &(at, len) in runs {
         crate::inplace::title_memory_freeing(at, len);
     }
-    if let Some(fast_cutoff) = check_guards_write(runs) {
-        return Err(fast_cutoff);
-    }
-    #[cfg(test)]
-    TEST_CHANGED_GUARDS_WRITES.with(|c| c.set(c.get() + 1));
-    let mut g = guards();
-    for &(at, len) in runs {
-        let first = at / BLOCK;
-        let last = at.saturating_add(len).div_ceil(BLOCK);
-        if first >= last {
-            continue;
-        }
+}
+
+/// 独占回落路径下批量清除 `block_runs` 覆盖的 `absent`/`held`/`foreign`/`aliased` 状态。
+fn clear_changed_metadata_runs(block_runs: &[(usize, usize)]) {
+    for &(first, last) in block_runs {
         let range = first..last;
-        let absent: Vec<usize> = g.absent.range(range.clone()).collect();
+        let absent: Vec<usize> = GUARDS_STATE.absent.range(range.clone()).collect();
         for block in absent {
-            g.absent.remove(block);
-            if g.held.remove(block) {
+            GUARDS_STATE.absent.remove(block);
+            if GUARDS_STATE.held.remove(block) {
                 PUBLISHED.clear(block);
             }
         }
-        let held: Vec<usize> = g.held.range(range.clone()).collect();
+        let held: Vec<usize> = GUARDS_STATE.held.range(range.clone()).collect();
         for block in held {
-            g.held.remove(block);
+            GUARDS_STATE.held.remove(block);
             PUBLISHED.clear(block);
         }
-        let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
+        let foreign: Vec<usize> = GUARDS_STATE.foreign.range(range.clone()).collect();
         for block in foreign {
-            g.foreign.remove(&block);
+            GUARDS_STATE.foreign.remove(block);
         }
-        let aliased: Vec<usize> = g.aliased.range(range).collect();
+        let aliased: Vec<usize> = GUARDS_STATE.aliased.range(range).collect();
         for block in aliased {
-            g.aliased.remove(block);
+            GUARDS_STATE.aliased.remove(block);
         }
     }
-    Ok(g)
 }
 
 #[cfg(test)]
 thread_local! {
-    /// 单测核验 `title_memory_changed_batch` 实际进入 `GUARDS.write()` 的次数（线程局部，零并行干扰）。
+    /// 单测核验 `title_memory_changed_batch` 实际进入独占分片写锁回落的次数（线程局部，零并行干扰）。
     static TEST_CHANGED_GUARDS_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// 单测核验 `title_memory_freed` 实际进入 `GUARDS.write()` 的次数（线程局部，零并行干扰）。
+    /// 单测核验 `title_memory_freed` 实际进入独占分片写锁回落的次数（线程局部，零并行干扰）。
     static TEST_FREED_GUARDS_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// 单测核验 `kernel_writing` 实际进入 `GUARDS.write()` 的次数（线程局部，零并行干扰）。
+    /// 单测核验 `kernel_writing` 实际进入独占分片写锁回落的次数（线程局部，零并行干扰）。
     static TEST_KERNEL_GUARDS_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// 单测核验任意护栏分片 `RwLock::write()` 的实际调用次数（验证 `VICTORY_PORT_GUARD=1` 稳态零写锁）。
+    static TEST_GUARD_EXCLUSIVE_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// 单测核验 `unguard` 实际触发 `VirtualProtect` 的调用次数（用于验证连续块合并）。
     static TEST_UNGUARD_VP_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -8262,7 +9143,7 @@ mod tests {
     /// The set of blocks against another of the same.
     #[test]
     fn blocks_are_a_set() {
-        let (set, mut other) = (Blocks::new(), BTreeSet::new());
+        let (set, mut other) = (Blocks::new(), std::collections::BTreeSet::new());
         let mut seed = 1u64;
         let mut next = |n: usize| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -8466,7 +9347,7 @@ mod tests {
         title_memory_remapped_batch(&[(abs_blk * BLOCK, BLOCK)]);
         assert_eq!(writes(), w_abs + 1);
         {
-            let g = GUARDS.read().unwrap();
+            let g = guards_shared();
             assert!(!g.absent.contains(abs_blk));
             assert!(!g.held.contains(abs_blk));
             assert!(!PUBLISHED.any(abs_blk, abs_blk + 1));
@@ -8475,14 +9356,14 @@ mod tests {
         // `foreign` 命中时不得跳过写锁，批解映射后须清除。
         let for_blk = 0x6_8200_0000usize / BLOCK;
         {
-            let mut g = guards();
+            let g = guards();
             g.foreign.insert(for_blk);
         }
         assert!(needs_guards_write(&[(for_blk * BLOCK, BLOCK)]));
         let w_for = writes();
         title_memory_unmapping_batch(&[(for_blk * BLOCK, BLOCK)]);
         assert_eq!(writes(), w_for + 1);
-        assert!(!GUARDS.read().unwrap().foreign.contains(&for_blk));
+        assert!(!guards_shared().foreign.contains(for_blk));
 
         // 真实受护栏视图命中 `protected` 时不得跳过写锁，2 段区间仅取 1 次写锁并全部恢复可写。
         let (section, one, two) = two_views(2 * BLOCK);
@@ -8586,7 +9467,7 @@ mod tests {
             let _kw = kernel_writing(v3_a + BLOCK, BLOCK);
             {
                 let g = guards_shared();
-                protect_claimed(&g, b0, b0 + 3);
+                protect_claimed(&g, b0, b0 + 3, u64::MAX, None);
             }
             assert!(!writable(v3_a) && !writable(v3_a + 2 * BLOCK));
             assert!(writable(v3_a + BLOCK), "LEFT_ALONE 中间块不得被 protect_claimed 设只读");
@@ -10477,6 +11358,594 @@ mod wave7_tests {
             UnmapViewOfFile(view);
             CloseHandle(section);
             VirtualFree(priv_p as *mut _, 0, MEM_RELEASE);
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave9_tests {
+    use super::*;
+    use std::io::{Read, Seek, Write};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+        MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+        MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFile3, PAGE_EXECUTE_READ,
+        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile, UnmapViewOfFile2,
+        VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    struct PortGuardScope(bool);
+
+    impl PortGuardScope {
+        fn set(on: bool) -> Self {
+            let prev = PORT_GUARD_IN_TEST.replace(on);
+            Self(prev)
+        }
+    }
+
+    impl Drop for PortGuardScope {
+        fn drop(&mut self) {
+            PORT_GUARD_IN_TEST.set(self.0);
+        }
+    }
+
+    fn query_protect(at: usize) -> u32 {
+        // SAFETY: 纯只读查询虚拟内存页属性。
+        unsafe {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            let n = VirtualQuery(at as *const _, &mut info, size_of_val(&info));
+            assert_ne!(n, 0);
+            info.Protect
+        }
+    }
+
+    #[test]
+    fn guard_shards_anti_alias_and_range_mask() {
+        assert_eq!(GUARD_SHARD_SHIFT, 8);
+        assert_eq!(GUARD_SHARDS, 64);
+        assert_eq!(1usize << GUARD_SHARD_SHIFT, (16 << 20) / BLOCK);
+
+        // 空区间、单块、跨 16 MiB 条带边界与全覆盖上限校验。
+        assert_eq!(guard_shards_of(0, 0), 0);
+        assert_eq!(guard_shards_of(5, 5), 0);
+        assert_eq!(guard_shards_of(0, 1), 1u64 << guard_shard_of(0));
+        let cross = guard_shards_of(255, 257);
+        assert_eq!(cross.count_ones(), 2);
+        assert_eq!(cross, (1u64 << guard_shard_of(255)) | (1u64 << guard_shard_of(256)));
+        assert_eq!(guard_shards_of(0, 128 << GUARD_SHARD_SHIFT), u64::MAX);
+        assert_eq!(guard_shards_of(5, usize::MAX), u64::MAX);
+
+        // 三个 4 GiB 对齐主域（0x1_0000_0000 / 0x5_0000_0000 / 0x9_0000_0000）必须落入互异分片，杜绝同偏移撞片。
+        let s1 = guard_shard_of(0x1_0000_0000usize / BLOCK);
+        let s5 = guard_shard_of(0x5_0000_0000usize / BLOCK);
+        let s9 = guard_shard_of(0x9_0000_0000usize / BLOCK);
+        assert_ne!(s1, s5, "0x1_0000_0000 与 0x5_0000_0000 不得撞入同一分片");
+        assert_ne!(s1, s9, "0x1_0000_0000 与 0x9_0000_0000 不得撞入同一分片");
+        assert_ne!(s5, s9, "0x5_0000_0000 与 0x9_0000_0000 不得撞入同一分片");
+
+        // 与逐块暴力并集完全一致（含跨 64 条带高域翻转点）。
+        let cases = [
+            (0usize, 1usize),
+            (250, 520),
+            ((63 << GUARD_SHARD_SHIFT) + 200, (66 << GUARD_SHARD_SHIFT) + 10),
+            ((0x5_0000_0000usize / BLOCK) - 5, (0x5_0000_0000usize / BLOCK) + 600),
+            (100, 100 + (90 << GUARD_SHARD_SHIFT)),
+        ];
+        for (first, last) in cases {
+            let mut brute = 0u64;
+            let mut b = first;
+            while b < last {
+                brute |= 1u64 << guard_shard_of(b);
+                b = ((b >> GUARD_SHARD_SHIFT) + 1) << GUARD_SHARD_SHIFT;
+            }
+            assert_eq!(guard_shards_of(first, last), brute, "range {first}..{last}");
+        }
+    }
+
+    #[test]
+    fn port6_writers_take_zero_exclusive_shard_locks() {
+        let _pg = PortGuardScope::set(true);
+        const SIZE: usize = 2 * BLOCK;
+
+        // SAFETY: 独立文件映射节与双别名视图，测试末尾完整释放。
+        let (section, v1_addr, v2_addr) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let v1 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE);
+            let v2 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE);
+            assert!(!v1.Value.is_null() && !v2.Value.is_null());
+            (section, v1, v2)
+        };
+        let v1 = v1_addr.Value as usize;
+        let v2 = v2_addr.Value as usize;
+        crate::inplace::title_memory_view(v1, SIZE, section as usize, 0);
+
+        // 1. 稳态 `guard`/`writing`/`kernel_writing`/`title_memory_written`/`views_mapped_batch`/`remapped`/`unmapping` 均须 0 次分片写锁。
+        TEST_GUARD_EXCLUSIVE_WRITES.with(|c| c.set(0));
+        assert!(writes(v1, v1 + SIZE, true).is_some());
+        assert!(!writable(v1) && !writable(v1 + BLOCK));
+        assert_eq!(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), 0);
+
+        writing(v1, BLOCK);
+        assert!(writable(v1) && !writable(v1 + BLOCK));
+        assert_eq!(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), 0);
+
+        assert!(writes(v1, v1 + SIZE, true).is_some());
+        assert!(!writable(v1));
+        {
+            let _kw = kernel_writing(v1, SIZE);
+            assert!(writable(v1) && writable(v1 + BLOCK));
+        }
+        assert_eq!(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), 0);
+
+        assert!(writes(v1, v1 + SIZE, true).is_some());
+        assert!(!writable(v1));
+        title_memory_written(v1, BLOCK, true);
+        assert!(writable(v1));
+        assert_eq!(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), 0);
+
+        assert!(writes(v1, v1 + SIZE, true).is_some());
+        assert!(!writable(v1) && !writable(v1 + BLOCK));
+        crate::inplace::title_memory_views_batch(&[(v2, SIZE, section as usize, 0)]);
+        assert!(writable(v1) && writable(v1 + BLOCK));
+        assert_eq!(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), 0);
+
+        assert!(writes(v1, v1 + SIZE, true).is_some());
+        assert!(!writable(v1) && !writable(v1 + BLOCK));
+        title_memory_remapped_batch(&[(v1, SIZE)]);
+        assert!(writable(v1) && writable(v1 + BLOCK));
+        assert_eq!(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), 0);
+
+        assert!(writes(v1, v1 + SIZE, true).is_some());
+        assert!(!writable(v1) && !writable(v1 + BLOCK));
+        {
+            let _changing = title_memory_remapping();
+            title_memory_unmapping_batch(&[(v1, SIZE)]);
+        }
+        assert!(!PROTECTED.any(v1 / BLOCK, v1 / BLOCK + 2));
+        assert!(!PUBLISHED.any(v1 / BLOCK, v1 / BLOCK + 2));
+        assert_eq!(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), 0);
+
+        // 2. 占位符 `title_memory_allocated`、普通保留区提交触发 `guard_shared(!came.is_empty())` 与 `title_memory_freed` 均须 0 次分片写锁。
+        // SAFETY: 独立占位符与普通保留区，测试末尾释放。
+        let (ph, plain_res) = unsafe {
+            let ph = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                SIZE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(ph, 0);
+            assert_ne!(VirtualFree(ph as *mut _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+            let plain = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(plain, 0);
+            (ph, plain)
+        };
+        assert!(writes(ph, ph + SIZE, true).is_some());
+        assert!(published(ph, ph + SIZE) || !known_holes());
+        title_memory_allocated(ph, BLOCK);
+        assert!(!GUARDS_STATE.held.contains(ph / BLOCK));
+        assert!(!PUBLISHED.any(ph / BLOCK, ph / BLOCK + 1));
+        assert_eq!(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), 0);
+
+        // 非占位符空洞首次被记入 `absent`，随后提交私有页触发 `guard_shared(!came.is_empty())` 零写锁标记 `foreign`。
+        assert!(guard(plain_res, plain_res + BLOCK).is_some());
+        assert!(GUARDS_STATE.absent.contains(plain_res / BLOCK));
+        // SAFETY: 提交独立保留区。
+        assert!(!unsafe { VirtualAlloc(plain_res as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert!(guard(plain_res, plain_res + BLOCK).is_some());
+        assert!(!GUARDS_STATE.absent.contains(plain_res / BLOCK));
+        assert!(GUARDS_STATE.foreign.contains(plain_res / BLOCK));
+        assert_eq!(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), 0);
+
+        title_memory_freed(ph, BLOCK);
+        title_memory_freed(ph + BLOCK, BLOCK);
+        title_memory_freed(plain_res, 0);
+        assert!(!GUARDS_STATE.foreign.contains(plain_res / BLOCK));
+        assert_eq!(
+            TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get),
+            0,
+            "VICTORY_PORT_GUARD=1 稳态路径不得获取任何护栏分片独占写锁"
+        );
+
+        // 清理全部测试映射。
+        {
+            let _changing = title_memory_remapping();
+            title_memory_unmapping_batch(&[(v2, SIZE)]);
+        }
+        // SAFETY: 释放测试分配与文件映射。
+        unsafe {
+            UnmapViewOfFile(v1_addr);
+            UnmapViewOfFile(v2_addr);
+            CloseHandle(section);
+            VirtualFree(ph as *mut _, 0, MEM_RELEASE);
+            VirtualFree((ph + BLOCK) as *mut _, 0, MEM_RELEASE);
+            VirtualFree(plain_res as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn cross_shard_span_and_cross_shard_alias_stress() {
+        const TOTAL: usize = 48 << 20;
+        const STRIPE_BYTES: usize = 16 << 20;
+        const PAGES: usize = 4;
+        const VIEW_BYTES: usize = PAGES * BLOCK;
+        const THREADS: usize = 8;
+
+        // SAFETY: 预留 48 MiB 占位符并切出跨 16 MiB 边界视图 `view_a` 与异分片别名视图 `view_b`。
+        let (base, view_a, view_b, section, free_segs) = unsafe {
+            let base = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                TOTAL,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert!(base != 0 && base.is_multiple_of(BLOCK));
+            let min_boundary = base + 2 * BLOCK;
+            let boundary = min_boundary.div_ceil(STRIPE_BYTES) * STRIPE_BYTES;
+            let va = boundary - 2 * BLOCK;
+            let vb = boundary + STRIPE_BYTES + BLOCK;
+            assert!(va >= base && vb + VIEW_BYTES <= base + TOTAL);
+
+            let mut segs: Vec<usize> = Vec::new();
+            let mut cur = base;
+            for target in [va, vb] {
+                if target > cur {
+                    assert_ne!(
+                        VirtualFree(cur as *mut _, target - cur, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                        0
+                    );
+                    segs.push(cur);
+                }
+                if target + VIEW_BYTES < base + TOTAL {
+                    assert_ne!(
+                        VirtualFree(target as *mut _, VIEW_BYTES, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                        0
+                    );
+                }
+                segs.push(target);
+                cur = target + VIEW_BYTES;
+            }
+            if cur < base + TOTAL {
+                segs.push(cur);
+            }
+
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                VIEW_BYTES as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let map = |to: usize| {
+                let v = MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    to as *const _,
+                    0,
+                    VIEW_BYTES,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(v.Value as usize, to);
+            };
+            map(va);
+            map(vb);
+            (base, va, vb, section as usize, segs)
+        };
+        let _ = base;
+
+        // 确认 `view_a` 自身横跨两个 16 MiB 分片，且 `view_b` 位于第三个独立分片。
+        let sa0 = guard_shard_of(view_a / BLOCK);
+        let sa1 = guard_shard_of((view_a + 3 * BLOCK) / BLOCK);
+        let sb0 = guard_shard_of(view_b / BLOCK);
+        assert_ne!(sa0, sa1, "view_a 必须跨越 16 MiB 分片边界");
+        assert_ne!(sb0, sa0, "view_b 必须与 view_a 首块位于不同分片");
+        assert_ne!(sb0, sa1, "view_b 必须与 view_a 尾块位于不同分片");
+
+        title_memory_remapped(view_a, VIEW_BYTES);
+        title_memory_remapped(view_b, VIEW_BYTES);
+        crate::inplace::title_memory_view(view_a, VIEW_BYTES, section, 0);
+        crate::inplace::title_memory_view(view_b, VIEW_BYTES, section, 0);
+
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mode in [1u8, 2u8] {
+                std::thread::scope(|s| {
+                    for t in 0..THREADS {
+                        s.spawn(move || {
+                            let _pg = PortGuardScope::set(mode == 1 || t % 2 == 1);
+                            let mut last = [[0u64; PAGES]; 2];
+                            let mut seed = (t as u64 + 1) * 13_107 + u64::from(mode) * 97;
+                            let mut next = |n: usize| {
+                                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                (seed >> 33) as usize % n
+                            };
+                            let views = [view_a, view_b];
+                            for round in 0..400u64 {
+                                let page = next(PAGES);
+                                let through_idx = next(2);
+                                let ask_idx = next(2);
+                                let through = views[through_idx];
+                                let ask = views[ask_idx];
+                                let word = through + page * BLOCK + t * 8;
+                                match next(5) {
+                                    0 => {
+                                        let _kw = kernel_writing(through + page * BLOCK, BLOCK);
+                                        // SAFETY: 已打开并登记 `LEFT_ALONE` 的有效映射视图。
+                                        unsafe { (word as *mut u64).write_volatile(round) };
+                                    }
+                                    1 => {
+                                        writing(word, 8);
+                                        // SAFETY: 已打开的有效映射视图。
+                                        unsafe { (word as *mut u64).write_volatile(round) };
+                                    }
+                                    _ => {
+                                        // SAFETY: 触发 VEH 跨分片别名写故障并透明恢复可写。
+                                        unsafe { (word as *mut u64).write_volatile(round) };
+                                    }
+                                }
+                                let (now, written) = writes(ask, ask + VIEW_BYTES, true).expect("cross-shard view");
+                                let number = written.iter().find(|w| w.0 == ask / PAGE + page).map_or(0, |w| w.1);
+                                assert!(
+                                    number > last[ask_idx][page],
+                                    "mode {mode} page {page}: {number} <= {}",
+                                    last[ask_idx][page]
+                                );
+                                for slot in &mut last[ask_idx] {
+                                    *slot = now;
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            done.send(()).unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("跨分片跨别名并发压测超时或死锁");
+
+        {
+            let _changing = title_memory_remapping();
+            title_memory_unmapping_batch(&[(view_a, VIEW_BYTES), (view_b, VIEW_BYTES)]);
+        }
+        // SAFETY: 卸载两个占位符视图并释放所有切分占位符段与节句柄。
+        unsafe {
+            assert_ne!(
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS { Value: view_a as *mut _ },
+                    MEM_PRESERVE_PLACEHOLDER,
+                ),
+                0
+            );
+            assert_ne!(
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS { Value: view_b as *mut _ },
+                    MEM_PRESERVE_PLACEHOLDER,
+                ),
+                0
+            );
+            for seg in free_segs {
+                VirtualFree(seg as *mut _, 0, MEM_RELEASE);
+            }
+            CloseHandle(section as *mut std::ffi::c_void);
+        }
+    }
+
+    #[test]
+    fn cross_shard_unguard_preserves_mixed_ro_rx_ro_protection() {
+        let _pg = PortGuardScope::set(true);
+        const TOTAL: usize = 32 << 20;
+        const STRIPE_BYTES: usize = 16 << 20;
+
+        // SAFETY: 独立预留 32 MiB 私有区，测试末尾完整释放。
+        let base = unsafe { VirtualAlloc(std::ptr::null(), TOTAL, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert!(base != 0 && base.is_multiple_of(BLOCK));
+        let boundary = (base + 2 * BLOCK).div_ceil(STRIPE_BYTES) * STRIPE_BYTES;
+        let start = boundary - 2 * BLOCK;
+        assert!(start >= base && start + 4 * BLOCK <= base + TOTAL);
+
+        // SAFETY: 在跨 16 MiB 分片边界处提交 4 个连续块并配置 `[RO, RX, RX, RO]` 混合保护。
+        unsafe {
+            let committed = VirtualAlloc(start as *const _, 4 * BLOCK, MEM_COMMIT, PAGE_READWRITE);
+            assert_eq!(committed as usize, start);
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(start as *const _, BLOCK, PAGE_READONLY, &mut old), 0);
+            assert_ne!(
+                VirtualProtect((start + BLOCK) as *const _, 2 * BLOCK, PAGE_EXECUTE_READ, &mut old),
+                0
+            );
+            assert_ne!(
+                VirtualProtect((start + 3 * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old),
+                0
+            );
+        }
+
+        let b0 = start / BLOCK;
+        assert_ne!(
+            guard_shard_of(b0 + 1),
+            guard_shard_of(b0 + 2),
+            "测试区间必须横跨两个 16 MiB 护栏分片"
+        );
+        for k in 0..4 {
+            GUARDS_STATE.protected.insert(b0 + k);
+            PROTECTED.set(b0 + k);
+        }
+
+        TEST_GUARD_EXCLUSIVE_WRITES.with(|c| c.set(0));
+        TEST_UNGUARD_VP_CALLS.with(|c| c.set(0));
+        writing(start, 4 * BLOCK);
+
+        assert_eq!(
+            TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get),
+            0,
+            "跨分片共享模式 writing/unguard 不得获取独占分片写锁"
+        );
+        assert_eq!(
+            TEST_UNGUARD_VP_CALLS.with(std::cell::Cell::get),
+            2,
+            "中间两块跨分片代码页必须零 VirtualProtect 跳过，仅两端只读块各调 1 次"
+        );
+        assert_eq!(query_protect(start), PAGE_READWRITE);
+        assert_eq!(query_protect(start + BLOCK), PAGE_EXECUTE_READ);
+        assert_eq!(query_protect(start + 2 * BLOCK), PAGE_EXECUTE_READ);
+        assert_eq!(query_protect(start + 3 * BLOCK), PAGE_READWRITE);
+        assert!(!PROTECTED.any(b0, b0 + 4));
+        assert!(!GUARDS_STATE.protected.0.any(b0, b0 + 4));
+
+        // SAFETY: 释放测试保留区。
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn fault_vs_guard_shared_no_out_of_order_virtualprotect() {
+        const PAGES: usize = 4;
+        const SIZE: usize = PAGES * BLOCK;
+
+        // SAFETY: 独立 4 块文件映射视图，测试末尾完整释放。
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE);
+            assert!(!view.Value.is_null());
+            (section, view)
+        };
+        let v = view.Value as usize;
+        let b0 = v / BLOCK;
+        title_memory_remapped(v, SIZE);
+
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let exclusive_writes = AtomicU64::new(0);
+            std::thread::scope(|s| {
+                // 2 条刷新线程持续触发 `guard_shared` -> `VirtualProtect(PAGE_READONLY)`。
+                for _ in 0..2 {
+                    let stop = &stop;
+                    let exclusive_writes = &exclusive_writes;
+                    s.spawn(move || {
+                        let _pg = PortGuardScope::set(true);
+                        TEST_GUARD_EXCLUSIVE_WRITES.with(|c| c.set(0));
+                        while !stop.load(Ordering::Relaxed) {
+                            assert!(writes(v, v + SIZE, true).is_some());
+                        }
+                        exclusive_writes.fetch_add(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), Ordering::Relaxed);
+                    });
+                }
+
+                // 2 条写入线程高频触发 VEH `open_faulted` -> `VirtualProtect(PAGE_READWRITE)` 并校验零漏写。
+                let writers: Vec<_> = (0..2usize)
+                    .map(|t| {
+                        let exclusive_writes = &exclusive_writes;
+                        s.spawn(move || {
+                            let _pg = PortGuardScope::set(true);
+                            TEST_GUARD_EXCLUSIVE_WRITES.with(|c| c.set(0));
+                            let mut last = [0u64; PAGES];
+                            for round in 0..500u64 {
+                                let page = (round as usize + t) % PAGES;
+                                let word = v + page * BLOCK + t * 16;
+                                // SAFETY: 视图内有效偏移；若只读则由 VEH 透明放开。
+                                unsafe { (word as *mut u64).write_volatile(round + 1) };
+                                let (now, written) = writes(v, v + SIZE, true).expect("view");
+                                let number = written.iter().find(|w| w.0 == b0 + page).map_or(0, |w| w.1);
+                                assert!(number > last[page], "page {page} round {round}: {number} <= {}", last[page]);
+                                for l in &mut last {
+                                    *l = now;
+                                }
+                            }
+                            exclusive_writes.fetch_add(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), Ordering::Relaxed);
+                        })
+                    })
+                    .collect();
+
+                // 1 条内核 I/O 线程持续执行 `kernel_writing` + 真实 `ReadFile`：
+                // 任何乱序延迟落地的 `VirtualProtect(PAGE_READONLY)` 都会立即导致内核读返回 `ERROR_NOACCESS`。
+                let io_thread = {
+                    let exclusive_writes = &exclusive_writes;
+                    s.spawn(move || {
+                        let _pg = PortGuardScope::set(true);
+                        TEST_GUARD_EXCLUSIVE_WRITES.with(|c| c.set(0));
+                        let mut file = tempfile::tempfile().unwrap();
+                        let payload = b"wave9-kernel-read-no-ooo-vp-check-64bytes-payload-ok!!";
+                        file.write_all(payload).unwrap();
+                        for round in 0..300usize {
+                            let page = round % PAGES;
+                            let dst = v + page * BLOCK + 512;
+                            let _kw = kernel_writing(dst, payload.len());
+                            file.rewind().unwrap();
+                            // SAFETY: 目标字节落于独立偏移 `512..512+len`，与写入线程 `0..32` 互不重叠。
+                            let buf = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, payload.len()) };
+                            let n = file.read(buf).expect("并发 guard_shared 不得导致内核读遭遇 ERROR_NOACCESS");
+                            assert_eq!(n, payload.len());
+                            assert_eq!(buf, payload);
+                        }
+                        exclusive_writes.fetch_add(TEST_GUARD_EXCLUSIVE_WRITES.with(std::cell::Cell::get), Ordering::Relaxed);
+                    })
+                };
+
+                for w in writers {
+                    w.join().unwrap();
+                }
+                io_thread.join().unwrap();
+                stop.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(
+                exclusive_writes.load(Ordering::Relaxed),
+                0,
+                "并发故障/刷新/内核写稳态全程不得获取分片独占写锁"
+            );
+            done.send(()).unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("fault vs guard_shared 并发压测超时或死锁");
+
+        // 稳态核验：绝不允许存在元数据未保护但系统页仍卡死 `PAGE_READONLY` 的孤儿状态。
+        for page in 0..PAGES {
+            if !GUARDS_STATE.protected.contains(b0 + page) {
+                assert!(
+                    writable(v + page * BLOCK),
+                    "块 {page} 元数据未保护但 OS 页保护卡在只读（乱序 VirtualProtect 缺陷）"
+                );
+            }
+        }
+
+        {
+            let _changing = title_memory_remapping();
+            title_memory_unmapping_batch(&[(v, SIZE)]);
+        }
+        // SAFETY: 释放测试视图与节句柄。
+        unsafe {
+            UnmapViewOfFile(view);
+            CloseHandle(section);
         }
     }
 }

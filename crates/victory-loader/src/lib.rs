@@ -26,6 +26,7 @@ mod console_insn;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+pub mod fence_wait;
 pub mod frame_rate;
 pub mod prepare;
 pub(crate) mod publish;

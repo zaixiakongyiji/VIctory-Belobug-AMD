@@ -3,7 +3,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
@@ -71,6 +71,110 @@ fn set_event(event: usize) {
     let _ = event;
 }
 
+#[cfg(windows)]
+type WakeAddressFn = unsafe extern "system" fn(*const c_void);
+#[cfg(windows)]
+type WaitAddressFn = unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32;
+
+#[cfg(windows)]
+struct AddressWaitApi {
+    wake: Option<WakeAddressFn>,
+    wait: Option<WaitAddressFn>,
+}
+
+/// 动态解析 `api-ms-win-core-synch-l1-2-0.dll` 中的 `WakeByAddressAll` 与 `WaitOnAddress`，
+/// 无需引入额外导入库或修改 `Cargo.toml`。
+#[cfg(windows)]
+fn address_wait_api() -> &'static AddressWaitApi {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleA, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+    };
+
+    static API: OnceLock<AddressWaitApi> = OnceLock::new();
+    API.get_or_init(|| {
+        let dll = c"api-ms-win-core-synch-l1-2-0.dll";
+        // SAFETY: 传入以 NUL 结尾的系统 API Set 名称与导出符号名；已加载的系统模块在进程期内持续有效。
+        unsafe {
+            let mut module = GetModuleHandleA(dll.as_ptr().cast());
+            if module.is_null() {
+                module = LoadLibraryExA(
+                    dll.as_ptr().cast(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+            }
+            if module.is_null() {
+                return AddressWaitApi {
+                    wake: None,
+                    wait: None,
+                };
+            }
+            type RawProc = unsafe extern "system" fn() -> isize;
+            AddressWaitApi {
+                wake: GetProcAddress(module, c"WakeByAddressAll".as_ptr().cast())
+                    .map(|p| std::mem::transmute::<RawProc, WakeAddressFn>(p)),
+                wait: GetProcAddress(module, c"WaitOnAddress".as_ptr().cast())
+                    .map(|p| std::mem::transmute::<RawProc, WaitAddressFn>(p)),
+            }
+        }
+    })
+}
+
+/// 唤醒所有在 `addr` 上调用 `WaitOnAddress` 阻塞等待的线程。
+pub(crate) fn wake_address(addr: *const c_void) {
+    #[cfg(windows)]
+    if let Some(wake) = address_wait_api().wake {
+        // SAFETY: `addr` 为有效围栏值地址，仅作为内核等待键用于唤醒等待线程。
+        unsafe { wake(addr) };
+    }
+    #[cfg(not(windows))]
+    let _ = addr;
+}
+
+/// 等待 `address` 处 `size` 字节的值偏离 `*compare`，或在 `timeout_ms` 毫秒后超时返回。
+/// 若宿主不支持 `WaitOnAddress`，安全退化为短休眠并返回 `false`。
+///
+/// # Safety
+/// `address` 与 `compare` 在调用期间必须有效可读且满足 `size` 字节对齐，`size` 须为 1、2、4 或 8。
+pub unsafe fn wait_on_address(
+    address: *const c_void,
+    compare: *const c_void,
+    size: usize,
+    timeout_ms: u32,
+) -> bool {
+    #[cfg(windows)]
+    if let Some(wait) = address_wait_api().wait {
+        // SAFETY: 调用方保证 `address` 与 `compare` 在调用期间有效、对齐且长度为 `size`。
+        return unsafe { wait(address, compare, size, timeout_ms) != 0 };
+    }
+    #[cfg(not(windows))]
+    let _ = (address, compare, size);
+    std::thread::sleep(std::time::Duration::from_millis(u64::from(
+        timeout_ms.max(1),
+    )));
+    false
+}
+
+/// 解析 `VICTORY_FENCE_WAIT` 开关：默认开启，仅 `"0"` / `"false"` / `"off"`（忽略大小写与首尾空白）关闭。
+fn parse_fence_wait_enabled(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off"
+    )
+}
+
+/// 是否启用主程序围栏忙等 `WaitOnAddress` 拦截（`VICTORY_FENCE_WAIT=0` 可关闭）。
+pub fn fence_wait_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("VICTORY_FENCE_WAIT").ok();
+        parse_fence_wait_enabled(val.as_deref())
+    })
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         FENCE,
@@ -133,6 +237,7 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    wake_address((&raw const fence.value).cast());
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -251,5 +356,66 @@ mod tests {
         assert_eq!(slot::<Flags>(queried, 0x58)(queried), 0x2);
         assert_eq!(slot::<Release>(queried, 0x10)(queried), 1);
         assert_eq!(slot::<Release>(f, 0x10)(f), 0);
+    }
+
+    #[test]
+    fn fence_wait_switch_defaults_on_and_disables_explicitly() {
+        assert!(parse_fence_wait_enabled(None));
+        assert!(parse_fence_wait_enabled(Some("")));
+        assert!(parse_fence_wait_enabled(Some("1")));
+        assert!(parse_fence_wait_enabled(Some("true")));
+        assert!(!parse_fence_wait_enabled(Some("0")));
+        assert!(!parse_fence_wait_enabled(Some(" 0 ")));
+        assert!(!parse_fence_wait_enabled(Some("false")));
+        assert!(!parse_fence_wait_enabled(Some("FALSE")));
+        assert!(!parse_fence_wait_enabled(Some("off")));
+        assert!(!parse_fence_wait_enabled(Some("Off")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn signal_wakes_thread_blocked_on_wait_on_address() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let addr = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
+        let signal_fn = slot::<extern "system" fn(This, u64) -> HRESULT>(f, 0x50);
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_bg = entered.clone();
+
+        let waiter = std::thread::spawn(move || {
+            let expected = 1u64;
+            // SAFETY: `addr` 指向活体 `Fence.value`（8 字节对齐），在 join 前保持有效。
+            let atomic = unsafe { &*(addr as *const AtomicU64) };
+            entered_bg.store(true, Ordering::Release);
+            let mut woken_by_address = false;
+            while atomic.load(Ordering::Acquire) < 2 {
+                // SAFETY: `addr` 与 `expected` 均为 8 字节对齐可读地址。
+                if unsafe {
+                    wait_on_address(
+                        addr as *const c_void,
+                        (&raw const expected).cast(),
+                        size_of::<u64>(),
+                        200,
+                    )
+                } {
+                    woken_by_address = true;
+                }
+            }
+            (atomic.load(Ordering::Acquire), woken_by_address)
+        });
+
+        while !entered.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(signal_fn(f, 2), S_OK);
+
+        let (final_val, woken) = waiter.join().unwrap();
+        assert_eq!(final_val, 2);
+        assert!(woken, "fence::signal 必须通过 WakeByAddressAll 及时唤醒 WaitOnAddress");
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 }

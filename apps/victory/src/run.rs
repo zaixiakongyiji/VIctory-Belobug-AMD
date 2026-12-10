@@ -403,6 +403,23 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
     }
+    // 主程序 1.0.2.1 围栏忙等（+0x4FB0AD0）改写为短自旋 + WaitOnAddress 唤醒，
+    // `VICTORY_FENCE_WAIT=0` 可跳过安装。
+    #[cfg(windows)]
+    if execute
+        && victory_hle::fence_wait_enabled()
+        && victory_game::identify(&hash).is_some_and(|b| b.label == "1.0.2.1")
+    {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: 镜像保持映射且尚未启动主程序线程，回调在进程期内持续有效。
+        unsafe {
+            victory_loader::fence_wait::apply(
+                image.base(),
+                size,
+                victory_hle::wait_on_address,
+            );
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

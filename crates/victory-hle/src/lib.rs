@@ -36,6 +36,7 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 pub use victory_gpu::port_descriptors;
 #[cfg(windows)]
 pub use victory_gpu::world_entered;
+pub use victory_gpu::fence::{fence_wait_enabled, wait_on_address};
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

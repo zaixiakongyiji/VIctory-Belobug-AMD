@@ -3053,7 +3053,7 @@ const STALE_CHECKS: usize = 128;
 const SWEEP_SCAN_BUDGET_US: u64 = 1_500;
 /// 单次 `let_go_idle` 阶段二（真正执行驱逐 / 非压力清扫）的独立软时间预算（微秒），避免低优扫描线程长时间持锁。
 #[cfg(windows)]
-const SWEEP_LOCK_BUDGET_US: u64 = 4_000;
+const SWEEP_LOCK_BUDGET_US: u64 = 2_000;
 
 /// 判断单阶段扫描或驱逐是否已用尽软时间预算（紧急显存压力下绝不因软预算提前截断）。
 #[cfg(windows)]
@@ -3205,11 +3205,11 @@ fn can_evict_host_copy(
         && com_refs == 1
 }
 
-/// 外部钉住纹理（仅因 `Arc::strong_count > 1 || com_refs > 1` 不可驱逐）的短跳过冷却窗口（ms）。
+/// 外部钉住纹理（仅因 `Arc::strong_count > 1 || com_refs > 1` 不可驱逐）的跳过冷却窗口（ms）。
 /// 避免每拍重复对外部仍钉住的纹理执行 `try_lock(made)` 与 COM `AddRef`/`Release` 探测，
-/// 同时保证外部解钉后短窗口内即可重新纳入驱逐。
+/// 同时保证外部解钉后冷却届满即可重新纳入驱逐。
 #[cfg(windows)]
-const PINNED_SWEEP_COOLDOWN_MS: u64 = 8_000;
+const PINNED_SWEEP_COOLDOWN_MS: u64 = 30_000;
 
 /// 判断纹理是否已过外部钉住跳过冷却期（返回 `true` 表示本拍允许参与巡检）。
 /// 紧急压力（`emergency == true`）下始终绕过冷却。
@@ -3217,6 +3217,75 @@ const PINNED_SWEEP_COOLDOWN_MS: u64 = 8_000;
 #[inline]
 fn pinned_sweep_cooled_down(now_ms: u64, skip_until_ms: u64, emergency: bool) -> bool {
     emergency || skip_until_ms == 0 || now_ms >= skip_until_ms
+}
+
+/// 大小双池已钉死块（含外部长期持有 bindless/COM 引用的纹理）的无锁冷却表槽位数。
+#[cfg(windows)]
+const PINNED_BLOCK_COOLDOWN_SLOTS: usize = 512;
+/// 64 MiB 大纹理池各块命中外部钉住纹理后的降权冷却截止时间（ms，0 表示无冷却）。
+#[cfg(windows)]
+static PINNED_LARGE_BLOCK_UNTIL_MS: [std::sync::atomic::AtomicU64; PINNED_BLOCK_COOLDOWN_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PINNED_BLOCK_COOLDOWN_SLOTS];
+/// 16 MiB 小纹理池各块命中外部钉住纹理后的降权冷却截止时间（ms，0 表示无冷却）。
+#[cfg(windows)]
+static PINNED_SMALL_BLOCK_UNTIL_MS: [std::sync::atomic::AtomicU64; PINNED_BLOCK_COOLDOWN_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PINNED_BLOCK_COOLDOWN_SLOTS];
+
+/// 记录指定纹理池块在阶段二命中了不可驱逐的外部钉住纹理：
+/// 冷却窗内（`PINNED_SWEEP_COOLDOWN_MS = 30 s`）将该块从尾块优先层降权，避免 `let_go_idle`
+/// 反复空转高空闲但不可排空的钉死块而挤占其他可整块排空块的锁预算。
+#[cfg(windows)]
+#[inline]
+fn note_pinned_pool_block(encoded_block: u32, now_ms: u64) {
+    let Some((is_small, idx)) = crate::pool::decode_pool_block(encoded_block) else {
+        return;
+    };
+    if idx >= PINNED_BLOCK_COOLDOWN_SLOTS {
+        return;
+    }
+    let table = if is_small {
+        &PINNED_SMALL_BLOCK_UNTIL_MS
+    } else {
+        &PINNED_LARGE_BLOCK_UNTIL_MS
+    };
+    table[idx].store(
+        now_ms.saturating_add(PINNED_SWEEP_COOLDOWN_MS),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// 查询指定纹理池块当前是否处于钉死降权冷却期内（紧急压力下始终绕过降权）。
+#[cfg(windows)]
+#[inline]
+fn is_pool_block_pinned_cooldown(encoded_block: u32, now_ms: u64, emergency: bool) -> bool {
+    if emergency {
+        return false;
+    }
+    let Some((is_small, idx)) = crate::pool::decode_pool_block(encoded_block) else {
+        return false;
+    };
+    if idx >= PINNED_BLOCK_COOLDOWN_SLOTS {
+        return false;
+    }
+    let table = if is_small {
+        &PINNED_SMALL_BLOCK_UNTIL_MS
+    } else {
+        &PINNED_LARGE_BLOCK_UNTIL_MS
+    };
+    let until = table[idx].load(std::sync::atomic::Ordering::Relaxed);
+    until != 0 && now_ms < until
+}
+
+/// 对处于钉死冷却期内的尾块（Tier 0/1）执行降权：将其下放至 `(2, u64::MAX, used)`，
+/// 严格排在所有可排空尾块（Tier 0/1）与未降权 Tier 2 块之后、非饥饿满载 Tier 3 块之前。
+#[cfg(windows)]
+#[inline]
+fn demote_pinned_block_sort_key(key: (u8, u64, u32), block_pinned: bool) -> (u8, u64, u32) {
+    if block_pinned && key.0 < 2 {
+        (2, u64::MAX, key.2)
+    } else {
+        key
+    }
 }
 
 /// 计算大小双池驱逐阶段一的排序键 `(尾块优先级, 反转空闲指标, 最久未用时间戳)`：
@@ -3470,7 +3539,16 @@ pub(crate) fn let_go_idle() {
                 };
             if long_idle || stale {
                 let blk = r.host.pool_block.load(Relaxed);
-                let key = eviction_sort_key_for_pool_directed(blk, &block_free, (used & 0xffff_ffff) as u32, starved);
+                let base_key = eviction_sort_key_for_pool_directed(
+                    blk,
+                    &block_free,
+                    (used & 0xffff_ffff) as u32,
+                    starved,
+                );
+                let key = demote_pinned_block_sort_key(
+                    base_key,
+                    is_pool_block_pinned_cooldown(blk, now, emergency),
+                );
                 candidates.push((key, at, stale));
             }
         }
@@ -3582,6 +3660,7 @@ pub(crate) fn let_go_idle() {
                         r.host
                             .pin_skip_until_ms
                             .store(now.saturating_add(PINNED_SWEEP_COOLDOWN_MS), Relaxed);
+                        note_pinned_pool_block(r.host.pool_block.load(Relaxed), now);
                     } else {
                         r.host.pin_skip_until_ms.store(0, Relaxed);
                     }
@@ -7913,5 +7992,88 @@ float4 lit() : SV_Target { return 1.0; }
         // 冷却期届满后立即重新放行，保证外部解钉后可及时回收。
         assert!(pinned_sweep_cooled_down(skip_until, skip_until, false));
         assert!(pinned_sweep_cooled_down(skip_until + 1, skip_until, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_block_cooldown_demotes_tail_block_for_30s_and_bypasses_on_emergency() {
+        const MIB: u64 = 1 << 20;
+        assert!(!sweep_phase_budget_exceeded(1_999, SWEEP_LOCK_BUDGET_US, false));
+        assert!(sweep_phase_budget_exceeded(2_000, SWEEP_LOCK_BUDGET_US, false));
+        assert!(!sweep_phase_budget_exceeded(2_000, SWEEP_LOCK_BUDGET_US, true));
+
+        // 使用高索引槽位避免干扰其他并发单测，并在末尾归零。
+        const SLOT_PINNED: usize = 500;
+        const SLOT_EMPTYABLE: usize = 501;
+        let s_pinned = crate::pool::encode_pool_block(SLOT_PINNED, true);
+        let s_emptyable = crate::pool::encode_pool_block(SLOT_EMPTYABLE, true);
+        let s_dense = crate::pool::encode_pool_block(2, true);
+        let l_dense = crate::pool::encode_pool_block(2, false);
+
+        let mut small_free = vec![0u64; SLOT_EMPTYABLE + 1];
+        small_free[2] = 2 * MIB; // 未降权饥饿稠密小块（< 25% 空闲 -> Tier 2）
+        small_free[SLOT_PINNED] = 14 * MIB; // 90% 空闲但含钉死 bindless 纹理
+        small_free[SLOT_EMPTYABLE] = 10 * MIB; // 可整块排空的小池尾块
+        let snap = crate::pool::BlockFreeSnapshot {
+            large: vec![0, 0, 0],
+            small: small_free,
+        };
+
+        let now = 500_000u64;
+        assert_eq!(now.saturating_add(PINNED_SWEEP_COOLDOWN_MS), now + 30_000);
+        PINNED_SMALL_BLOCK_UNTIL_MS[SLOT_PINNED].store(0, std::sync::atomic::Ordering::Relaxed);
+        PINNED_SMALL_BLOCK_UNTIL_MS[SLOT_EMPTYABLE].store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(!is_pool_block_pinned_cooldown(s_pinned, now, false));
+
+        // 命中钉住纹理前，90% 空闲块排在 62.5% 空闲块之前。
+        let raw_pinned = eviction_sort_key_for_pool_directed(s_pinned, &snap, 100, StarvedPool::Small);
+        let raw_emptyable = eviction_sort_key_for_pool_directed(s_emptyable, &snap, 900, StarvedPool::Small);
+        let raw_s_dense = eviction_sort_key_for_pool_directed(s_dense, &snap, 500, StarvedPool::Small);
+        let raw_l_dense = eviction_sort_key_for_pool_directed(l_dense, &snap, 1, StarvedPool::Small);
+        assert!(raw_pinned < raw_emptyable);
+
+        // 记录块级 30s 钉死冷却后：非紧急态下 `s_pinned` 降权至 `(2, u64::MAX, used)`，
+        // 排在可排空尾块 `s_emptyable` 与未降权饥饿稠密小块之后、非饥饿大块（Tier 3）之前。
+        note_pinned_pool_block(s_pinned, now);
+        assert!(is_pool_block_pinned_cooldown(s_pinned, now, false));
+        assert!(is_pool_block_pinned_cooldown(s_pinned, now + PINNED_SWEEP_COOLDOWN_MS - 1, false));
+        assert!(!is_pool_block_pinned_cooldown(s_pinned, now + PINNED_SWEEP_COOLDOWN_MS, false));
+        // 紧急压力立即绕过降权。
+        assert!(!is_pool_block_pinned_cooldown(s_pinned, now, true));
+
+        let demoted = demote_pinned_block_sort_key(
+            raw_pinned,
+            is_pool_block_pinned_cooldown(s_pinned, now, false),
+        );
+        assert_eq!(demoted, (2, u64::MAX, 100));
+        assert!(raw_emptyable < demoted);
+        assert!(raw_s_dense < demoted);
+        assert!(demoted < raw_l_dense);
+
+        // 无失衡场景下，降权尾块亦严格排在普通未降权稠密块 `(2, 0, used)` 之后。
+        let raw_none_pinned = eviction_sort_key_for_pool_directed(s_pinned, &snap, 100, StarvedPool::None);
+        let raw_none_dense = eviction_sort_key_for_pool_directed(s_dense, &snap, 500, StarvedPool::None);
+        let demoted_none = demote_pinned_block_sort_key(
+            raw_none_pinned,
+            is_pool_block_pinned_cooldown(s_pinned, now, false),
+        );
+        assert_eq!(demoted_none, (2, u64::MAX, 100));
+        assert!(raw_none_dense < demoted_none);
+
+        // 紧急压力与冷却届满后均恢复原 Tier 0 排序键。
+        assert_eq!(
+            demote_pinned_block_sort_key(raw_pinned, is_pool_block_pinned_cooldown(s_pinned, now, true)),
+            raw_pinned
+        );
+        assert_eq!(
+            demote_pinned_block_sort_key(
+                raw_pinned,
+                is_pool_block_pinned_cooldown(s_pinned, now + PINNED_SWEEP_COOLDOWN_MS, false)
+            ),
+            raw_pinned
+        );
+
+        PINNED_SMALL_BLOCK_UNTIL_MS[SLOT_PINNED].store(0, std::sync::atomic::Ordering::Relaxed);
+        PINNED_SMALL_BLOCK_UNTIL_MS[SLOT_EMPTYABLE].store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }

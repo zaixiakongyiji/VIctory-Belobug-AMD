@@ -1758,7 +1758,7 @@ impl Staging {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                crate::host::copy_mapped_sparse(read.as_mut_ptr(), self.memory, size);
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }

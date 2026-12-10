@@ -213,6 +213,9 @@ pub(crate) struct Shadow {
     /// 而不可驱逐，记录短跳过冷却截止时间（`now_ms + SHADOW_PIN_COOLDOWN_MS`）；
     /// 内存吃紧 / 显存高压 / 紧急压力（`urgent`）下始终绕过冷却，解钉后自动恢复驱逐并归还 `shared_pool`。
     pin_skip_until_ms: AtomicU64,
+    /// 该 `Shadow` 是否已由 `let_go_idle` 经宿主 `RETIRED` 队列完成 `bury_lag` GPU 退役。
+    /// 为 `true` 时在 `Shadow::drop` 中经 `return_shared_buffer_ready` 直接归还 `ready` 桶，避免二次 `bury_lag`。
+    retired_for_gpu: std::sync::atomic::AtomicBool,
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM.
@@ -3255,7 +3258,7 @@ unsafe fn direct_word_runs_put(at: usize, held: &mut [u8], title: &mut Vec<u8>) 
 /// 是否允许启用本模块 VEH 保护的 AVX2 直读/直拷快径（依赖 `safecopy::on()` 安装 VEH、默认拷贝模式与 AVX2）。
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn can_direct_avx2() -> bool {
+pub(crate) fn can_direct_avx2() -> bool {
     if !crate::safecopy::on() {
         return false;
     }
@@ -3273,6 +3276,22 @@ thread_local! {
     static TEST_DIRECT_HOLE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// 供单测统计本线程 `handle_direct_copy_read_fault` 回退至 `copy_mapped` 的次数（纯空洞场景应为 0）。
     static TEST_DIRECT_CMAP_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(target_arch = "x86_64", test))]
+pub(crate) fn reset_test_direct_counters() {
+    TEST_DIRECT_HOLE_SKIPS.with(|c| c.set(0));
+    TEST_DIRECT_HOLE_BYTES.with(|c| c.set(0));
+    TEST_DIRECT_CMAP_FALLBACKS.with(|c| c.set(0));
+}
+
+#[cfg(all(target_arch = "x86_64", test))]
+pub(crate) fn test_direct_counters() -> (u64, u64, u64) {
+    (
+        TEST_DIRECT_HOLE_SKIPS.with(std::cell::Cell::get),
+        TEST_DIRECT_HOLE_BYTES.with(std::cell::Cell::get),
+        TEST_DIRECT_CMAP_FALLBACKS.with(std::cell::Cell::get),
+    )
 }
 
 /// 在 `direct_copy_into_slice` 触发源读故障时，通过单次 `VirtualQuery` 跳过整段连续未提交/无读权限空洞：
@@ -3378,7 +3397,7 @@ unsafe fn handle_direct_copy_read_fault(
 /// 调用方须保证已检测 `can_direct_avx2()`（确保 VEH 已安装且 AVX2 可用），
 /// 且 `dst` 指向至少 `len` 字节、与客体区间 `[src, src + len)` 互不重叠的独占可写宿主内存。
 #[cfg(target_arch = "x86_64")]
-unsafe fn direct_copy_into_slice(dst: *mut u8, src: usize, len: usize) {
+pub(crate) unsafe fn direct_copy_into_slice(dst: *mut u8, src: usize, len: usize) {
     let mut off = 0usize;
     while off < len {
         let rem = len - off;
@@ -3805,12 +3824,18 @@ impl Drop for Shadow {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
             // 若卡侧副本持有池化分配的 CPU 共享暂存缓冲，析构时独占则立即归还，仍有外部引用则延迟尝试回池。
+            // 若该 `Shadow` 已随 `let_go_idle -> host::retire` 完成 `bury_lag`，独占时直接走 `return_shared_buffer_ready`。
+            let gpu_retired = self.retired_for_gpu.load(Ordering::Acquire);
             if card.cpu_shared_alloc > 0
                 && !self.data.is_null()
                 && let CardCpu::Gpu(ref cpu_buf) = card.cpu
             {
                 if crate::host::references(cpu_buf) == 1 {
-                    crate::host::return_shared_buffer(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
+                    if gpu_retired {
+                        crate::host::return_shared_buffer_ready(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
+                    } else {
+                        crate::host::return_shared_buffer(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
+                    }
                 } else {
                     crate::host::defer_return_shared_buffer(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
                 }
@@ -3824,7 +3849,11 @@ impl Drop for Shadow {
             && !self.data.is_null()
         {
             if crate::host::references(&self.buffer) == 1 {
-                crate::host::return_shared_buffer(self.buffer.clone(), self.data, self.shared_alloc_size);
+                if self.retired_for_gpu.load(Ordering::Acquire) {
+                    crate::host::return_shared_buffer_ready(self.buffer.clone(), self.data, self.shared_alloc_size);
+                } else {
+                    crate::host::return_shared_buffer(self.buffer.clone(), self.data, self.shared_alloc_size);
+                }
             } else {
                 crate::host::defer_return_shared_buffer(self.buffer.clone(), self.data, self.shared_alloc_size);
             }
@@ -4435,6 +4464,8 @@ pub(crate) fn let_go_idle() {
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
+        // 标记已进入宿主 `RETIRED` 队列走完 `bury_lag`，待最终析构独占时直入 `shared_pool::ready` 免二次 fence 等待。
+        shadow.retired_for_gpu.store(true, Ordering::Release);
         crate::host::retire(shadow);
     }
 }
@@ -4687,6 +4718,7 @@ impl Shadow {
             shared_alloc_size: 0,
             invalidated: std::sync::atomic::AtomicBool::new(false),
             pin_skip_until_ms: AtomicU64::new(0),
+            retired_for_gpu: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -10067,6 +10099,21 @@ mod sharded_buffer_tests {
             shadow.pin_skip_until_ms.load(Ordering::Relaxed),
             false
         ));
+    }
+
+    #[test]
+    fn shadow_retired_for_gpu_defaults_false_and_sets_for_ready_return() {
+        let mut backing = [0u8; 64];
+        let shadow = super::Shadow::unbacked(0x2000, backing.as_mut_ptr(), 64, false);
+        assert!(
+            !shadow.retired_for_gpu.load(Ordering::Acquire),
+            "新建 Shadow 默认不得跳过 shared_pool fence 退役保护"
+        );
+        shadow.retired_for_gpu.store(true, Ordering::Release);
+        assert!(
+            shadow.retired_for_gpu.load(Ordering::Acquire),
+            "经 let_go_idle 标记后应直达 return_shared_buffer_ready 避免二次 bury_lag"
+        );
     }
 }
 

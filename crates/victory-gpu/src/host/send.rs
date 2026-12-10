@@ -257,7 +257,23 @@ impl<T> Kept<T> {
 
     /// 按空闲水位淘汰自上次 trim 以来未被使用的缓冲；当 `max_warm_bytes > 0` 时，
     /// 保留 1 块体积不超过 `max_warm_bytes` 的最大温热缓冲，防止切场景大上传缓冲被周期性误杀重建。
+    #[cfg(test)]
     fn trim_preserving_warm(&mut self, max_warm_bytes: u64) -> Vec<(T, u64)> {
+        self.trim_preserving_warm_with_small(max_warm_bytes, 0, 0)
+    }
+
+    /// 按空闲水位淘汰自上次 trim 以来未被使用的缓冲：
+    /// - 当 `max_warm_bytes > 0` 时，保留 1 块体积不超过 `max_warm_bytes` 的最大温热缓冲；
+    /// - 当 `small_max_size > 0 && small_budget > 0` 时，额外保留总计不超过 `small_budget`
+    ///   且单块不超过 `small_max_size` 的小号温热上传缓冲（避免长停顿/菜单回归后重建小上传缓冲）。
+    ///
+    /// 受限内存（16 GB RAM）、BAR 或任何内存/显存压力态下调用方传入 `(0, 0, 0)`，维持全量淘汰不变。
+    fn trim_preserving_warm_with_small(
+        &mut self,
+        max_warm_bytes: u64,
+        small_max_size: u64,
+        small_budget: u64,
+    ) -> Vec<(T, u64)> {
         let warm_size = if max_warm_bytes > 0 {
             self.things
                 .iter()
@@ -267,13 +283,27 @@ impl<T> Kept<T> {
         } else {
             None
         };
+        let mut small_rem = small_budget;
         let mut out = Vec::new();
         for (size, idle) in std::mem::take(&mut self.low) {
-            let mut drop_n = idle;
+            let count = self.things.iter().filter(|(_, s)| *s == size).count();
+            let base_keep = count.saturating_sub(idle);
+            let mut keep = base_keep;
             if warm_size == Some(size) {
-                let count = self.things.iter().filter(|(_, s)| *s == size).count();
-                drop_n = drop_n.min(count.saturating_sub(1));
+                keep = keep.max(1).min(count);
+                if small_max_size > 0 && size <= small_max_size && keep > base_keep {
+                    small_rem = small_rem.saturating_sub(size);
+                }
             }
+            if small_max_size > 0 && size > 0 && size <= small_max_size && small_rem >= size {
+                let extra_avail = count.saturating_sub(keep);
+                if extra_avail > 0 {
+                    let can_keep = ((small_rem / size) as usize).min(extra_avail);
+                    keep += can_keep;
+                    small_rem -= (can_keep as u64) * size;
+                }
+            }
+            let drop_n = count.saturating_sub(keep);
             for _ in 0..drop_n {
                 let Some(at) = self.things.iter().position(|(_, s)| *s == size) else {
                     break;
@@ -297,6 +327,9 @@ const TRIM_EVERY: u64 = 10_000;
 const TRIM_EVERY_ABUNDANT: u64 = 60_000;
 /// 充裕内存主机在常规周期回收中保留的单块最大温热上传缓冲上限（256 MiB）。
 const WARM_LARGE_KEEP_MAX: u64 = 256 << 20;
+/// 充裕内存主机在常规周期回收中额外保活的小号上传缓冲单块上限（4 MiB）与总预算（16 MiB）。
+const WARM_SMALL_KEEP_MAX: u64 = 4 << 20;
+const WARM_SMALL_KEEP_TOTAL: u64 = 16 << 20;
 
 /// 按内存规模与是否走 BAR 解析空闲回收周期（16 GB RAM 基线维持 10 s 不变）。
 #[inline]
@@ -439,7 +472,12 @@ pub(super) fn give_back(memory: Memory) {
                 emergency_pressure(),
                 is_shared_tight(),
             );
-            let idle = spare.trim_preserving_warm(warm_max);
+            let (small_max, small_budget) = if warm_max > 0 {
+                (WARM_SMALL_KEEP_MAX, WARM_SMALL_KEEP_TOTAL)
+            } else {
+                (0, 0)
+            };
+            let idle = spare.trim_preserving_warm_with_small(warm_max, small_max, small_budget);
             COUNTS[TRIMMED].fetch_add(idle.len() as u64, Ordering::Relaxed);
             gone.extend(idle);
         }
@@ -538,6 +576,24 @@ fn plan_copy<'a>(
     Copy { runs, pairs }
 }
 
+/// 从客体内存直拷 `[src, src + len)` 到本提交独占可写的上传缓冲/栈缓冲 `dst`：
+/// 在 `x86_64` 且 VEH + AVX2 就绪时直走 `shadow::direct_copy_into_slice`（0 次 `ReadProcessMemory`、
+/// 未映射空洞经单次 `VirtualQuery` 整洞填零且 0 次 `CMAP_FALLBACK`），否则安全回退 `copy_mapped`。
+#[inline]
+fn copy_direct_title_slice(dst: *mut u8, src: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::shadow::can_direct_avx2() {
+        // SAFETY: `dst` 指向本提交独占可写的上传/栈缓冲 `[0, len)`，与客体内存 `[src, src + len)` 互不重叠；
+        // `can_direct_avx2()` 已确保 VEH 与 AVX2 就绪。
+        unsafe { crate::shadow::direct_copy_into_slice(dst, src, len) };
+        return;
+    }
+    crate::host::copy_mapped(dst, src as *const u8, len, false);
+}
+
 /// Takes what `dirty` sends up out of the CPU sides (or safely from title
 /// memory for zero-staging direct VRAM windows).
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -578,7 +634,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
             if direct {
                 let len = b - a;
-                crate::host::copy_mapped(scratch.as_mut_ptr(), (from + a) as *const u8, len, false);
+                copy_direct_title_slice(scratch.as_mut_ptr(), from + a, len);
                 for (k, chunk) in scratch[..len].chunks_exact(4).enumerate() {
                     let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     // SAFETY: inside `memory`, room reserved by `plan_copy`.
@@ -632,14 +688,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             if parts.len() > 1 {
                 crate::land::each_under(parts.len(), &|i| {
                     let (src, dst, len) = parts[i];
-                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    copy_direct_title_slice(dst as *mut u8, src, len);
                 });
             } else if let Some(&(src, dst, len)) = parts.first() {
-                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                copy_direct_title_slice(dst as *mut u8, src, len);
             }
         } else {
             for (src, dst, len) in direct_moves {
-                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                copy_direct_title_slice(dst as *mut u8, src, len);
             }
         }
     }
@@ -990,5 +1046,124 @@ mod tests {
         let emergency_dropped = kept.drain_all();
         assert_eq!(sizes(&emergency_dropped), [256 * MIB]);
         assert_eq!(kept.bytes(), 0);
+    }
+
+    #[test]
+    fn warm_small_upload_floor_keeps_up_to_16mib_on_abundant_and_zero_on_limited_or_pressure() {
+        const MIB: u64 = 1 << 20;
+        let mut kept = Kept::new();
+        kept.give("m1_a", MIB, u64::MAX);
+        kept.give("m1_b", MIB, u64::MAX);
+        kept.give("m4_a", 4 * MIB, u64::MAX);
+        kept.give("m4_b", 4 * MIB, u64::MAX);
+        kept.give("m4_c", 4 * MIB, u64::MAX);
+        kept.give("m4_d", 4 * MIB, u64::MAX);
+        kept.give("m4_e", 4 * MIB, u64::MAX);
+        kept.give("m256", 256 * MIB, u64::MAX);
+        kept.give("m512", 512 * MIB, u64::MAX);
+
+        // 首轮建立低水位基线。
+        assert!(
+            kept.trim_preserving_warm_with_small(
+                WARM_LARGE_KEEP_MAX,
+                WARM_SMALL_KEEP_MAX,
+                WARM_SMALL_KEEP_TOTAL,
+            )
+            .is_empty()
+        );
+        // 第二轮全闲置：保留 2x1 MiB + 3x4 MiB (=14 MiB <= 16 MiB) + 1x256 MiB，淘汰 2x4 MiB 与 1x512 MiB。
+        let dropped = kept.trim_preserving_warm_with_small(
+            WARM_LARGE_KEEP_MAX,
+            WARM_SMALL_KEEP_MAX,
+            WARM_SMALL_KEEP_TOTAL,
+        );
+        assert_eq!(sizes(&dropped), [4 * MIB, 4 * MIB, 512 * MIB]);
+        assert_eq!(
+            sizes(&kept.things),
+            [MIB, MIB, 4 * MIB, 4 * MIB, 4 * MIB, 256 * MIB]
+        );
+
+        // 压力/受限态下传入 `(0, 0, 0)`：全部清空，0 保活。
+        let pressure_dropped = kept.trim_preserving_warm_with_small(0, 0, 0);
+        assert_eq!(
+            sizes(&pressure_dropped),
+            [MIB, MIB, 4 * MIB, 4 * MIB, 4 * MIB, 256 * MIB]
+        );
+        assert_eq!(kept.bytes(), 0);
+
+        // 无大缓冲仅有 5 块 4 MiB 时，`warm_size` 与小缓冲共享 16 MiB 严格总额（保留 4 块 = 16 MiB）。
+        for tag in ["s0", "s1", "s2", "s3", "s4"] {
+            kept.give(tag, 4 * MIB, u64::MAX);
+        }
+        assert!(
+            kept.trim_preserving_warm_with_small(
+                WARM_LARGE_KEEP_MAX,
+                WARM_SMALL_KEEP_MAX,
+                WARM_SMALL_KEEP_TOTAL,
+            )
+            .is_empty()
+        );
+        let dropped_only_small = kept.trim_preserving_warm_with_small(
+            WARM_LARGE_KEEP_MAX,
+            WARM_SMALL_KEEP_MAX,
+            WARM_SMALL_KEEP_TOTAL,
+        );
+        assert_eq!(sizes(&dropped_only_small), [4 * MIB]);
+        assert_eq!(kept.bytes(), WARM_SMALL_KEEP_TOTAL);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn send_direct_copies_across_unmapped_hole_with_zero_cmap_fallback() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        const TOTAL: usize = 16 * PAGE;
+
+        // SAFETY: 独立测试保留 64 KiB 虚拟地址空间并在末尾释放。
+        let region = unsafe {
+            VirtualAlloc(std::ptr::null(), TOTAL, MEM_RESERVE, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(region, 0);
+
+        // 提交前 2 页（填 0xA5）与后 2 页（填 0x5A），中间 12 页（48 KiB）保留为空洞。
+        // SAFETY: 在本测试保留区内提交前后各 2 页并写入测试字节。
+        unsafe {
+            assert!(!VirtualAlloc(region as *const _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert!(
+                !VirtualAlloc(
+                    (region + 14 * PAGE) as *const _,
+                    2 * PAGE,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .is_null()
+            );
+            (region as *mut u8).write_bytes(0xA5, 2 * PAGE);
+            ((region + 14 * PAGE) as *mut u8).write_bytes(0x5A, 2 * PAGE);
+        }
+
+        let mut dst = vec![0xCCu8; TOTAL];
+        crate::shadow::reset_test_direct_counters();
+        copy_direct_title_slice(dst.as_mut_ptr(), region, TOTAL);
+
+        assert!(dst[..2 * PAGE].iter().all(|&b| b == 0xA5));
+        assert!(dst[2 * PAGE..14 * PAGE].iter().all(|&b| b == 0x00));
+        assert!(dst[14 * PAGE..].iter().all(|&b| b == 0x5A));
+        if crate::shadow::can_direct_avx2() {
+            let (skips, hole_bytes, cmap_fallbacks) = crate::shadow::test_direct_counters();
+            assert!(skips >= 1, "应经 VirtualQuery 整洞跳过空洞");
+            assert_eq!(hole_bytes, (12 * PAGE) as u64);
+            assert_eq!(cmap_fallbacks, 0, "SEND_DIRECT 跨纯未映射空洞必须保持 0 次 CMAP_FALLBACK");
+        }
+
+        // 同步验证 `copy_mapped_sparse` 对同一稀疏布局产生一致字节（跳过首轮整段 ReadProcessMemory）。
+        let mut sparse_dst = vec![0xDDu8; TOTAL];
+        crate::host::copy_mapped_sparse(sparse_dst.as_mut_ptr(), region as *const u8, TOTAL);
+        assert_eq!(sparse_dst, dst);
+
+        // SAFETY: 释放测试保留区。
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
     }
 }

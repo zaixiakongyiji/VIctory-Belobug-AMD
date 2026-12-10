@@ -1081,6 +1081,11 @@ pub(crate) fn return_shared_buffer(buffer: ID3D12Resource, data: *mut u8, alloc_
     shared_pool::give(buffer, data, alloc_size);
 }
 
+/// 将已随宿主 `RETIRED` 队列走完 `bury_lag` 的独占共享缓冲直接归还至 `ready` 桶，免二次 fence 等待。
+pub(crate) fn return_shared_buffer_ready(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64) {
+    shared_pool::give_ready(buffer, data, alloc_size);
+}
+
 /// `references > 1` 时挂入 `RETIRED` 尾分片，待 `bury_lag` 后独占再经 `give_ready` 回池。
 pub(crate) fn defer_return_shared_buffer(buffer: ID3D12Resource, data: *mut u8, alloc_size: u64) {
     let Some(deferred) = shared_pool::DeferredSharedReturn::new(buffer, data, alloc_size) else {
@@ -10128,6 +10133,32 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     } else {
         read_pieces(src, dst, len);
     }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+}
+
+/// 已通过 `!committed()` 确认源区间存在未映射页时的稀疏拷贝直通入口：
+/// 跳过必败的整段 `ReadProcessMemory` 与误计 `CMAP_FALLBACK`，直接走 `read_sparse`。
+pub(crate) fn copy_mapped_sparse(dst: *mut u8, src: *const u8, len: usize) {
+    let _census = crate::census::tag();
+    #[cfg(feature = "diagnostics")]
+    match crate::copystat::mode() {
+        1 => {
+            // SAFETY: timing only: the caller vouches for the source.
+            unsafe { std::ptr::copy(src, dst, len) };
+            return;
+        }
+        2 => return,
+        _ => {}
+    }
+    if len == 0 {
+        return;
+    }
+    crate::phase2_prof::inc(crate::phase2_prof::c::CMAP_CALLS);
+    crate::phase2_prof::inc_by(crate::phase2_prof::c::CMAP_BYTES, len as u64);
+    #[cfg(feature = "diagnostics")]
+    let sparse = std::time::Instant::now();
+    read_sparse(src, dst, len);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
 }

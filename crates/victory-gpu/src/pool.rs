@@ -965,7 +965,13 @@ pub(crate) fn try_release_empty_blocks_from(release_small: bool) -> u64 {
         record_large_tex_room(w, f);
         res
     };
-    drop(released);
+    if !released.is_empty() {
+        if crate::host::emergency_pressure() {
+            drop(released);
+        } else {
+            crate::host::retire(released);
+        }
+    }
     freed
 }
 

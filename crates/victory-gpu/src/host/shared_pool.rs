@@ -48,6 +48,29 @@ const HUGE_CAP_ABUNDANT: u64 = 256 << 20;
 const TRIM_EVERY_MS: u64 = 10_000;
 /// 充裕内存主机周期性空闲水位淘汰间隔（毫秒，180 s 跨越常见过场/菜单避免回归大世界时误清零温热缓冲池）。
 const TRIM_EVERY_MS_ABUNDANT: u64 = 180_000;
+/// 充裕内存无压力态允许维持 `4/8 MiB` 热点分桶温热下限的最低池预算门槛（256 MiB）。
+const WARM_FLOOR_BUDGET_MIN: u64 = 256 << 20;
+/// 充裕内存无压力态 `4 MiB` 分桶跨越空闲水位清扫时保活的最大温热数量（64 MiB）。
+const WARM_FLOOR_4M_SIZE: u64 = 4 << 20;
+const WARM_FLOOR_4M_KEEP: usize = 16;
+/// 充裕内存无压力态 `8 MiB` 分桶跨越空闲水位清扫时保活的最大温热数量（32 MiB）。
+const WARM_FLOOR_8M_SIZE: u64 = 8 << 20;
+const WARM_FLOOR_8M_KEEP: usize = 4;
+
+/// 返回指定分桶在周期空闲水位清扫中允许保活的最小就绪数量：
+/// - 16 GB RAM 受限主机（`limited_host_ram == true`）或压力预算 `< 256 MiB` 时恒为 `0`（完全保持原有全量清扫）；
+/// - 充裕内存无压力态保留 `4 MiB <= 16`（64 MiB）与 `8 MiB <= 4`（32 MiB），防止菜单/暂停回归后突发重建。
+#[inline]
+const fn warm_floor_for_bucket(bucket: usize, limited_host_ram: bool, budget: u64) -> usize {
+    if limited_host_ram || budget < WARM_FLOOR_BUDGET_MIN {
+        return 0;
+    }
+    match MIN_BUCKET << bucket {
+        WARM_FLOOR_4M_SIZE => WARM_FLOOR_4M_KEEP,
+        WARM_FLOOR_8M_SIZE => WARM_FLOOR_8M_KEEP,
+        _ => 0,
+    }
+}
 
 /// 按主机内存规模返回允许入池的最大分桶字节数（16 GB RAM 基线维持 16 MiB，充裕内存扩至 32 MiB）。
 #[inline]
@@ -569,7 +592,8 @@ impl<T> PoolCore<T> {
         self.enforce_budget(budget, dropped);
     }
 
-    /// 每秒清扫钩子：推进 fence 晋升、执行压力预算，并按 `trim_every_ms` 淘汰整窗未被取用的空闲水位。
+    /// 每秒清扫钩子（默认按受限主机语义，无温热下限；供既有单测沿用）。
+    #[cfg(test)]
     fn tick(
         &mut self,
         now: u64,
@@ -577,6 +601,23 @@ impl<T> PoolCore<T> {
         budget: u64,
         small_max: usize,
         trim_every_ms: u64,
+        dropped: &mut Vec<T>,
+    ) {
+        self.tick_with_warm(now, finished, budget, small_max, trim_every_ms, true, dropped);
+    }
+
+    /// 每秒清扫钩子：推进 fence 晋升、执行压力预算，并按 `trim_every_ms` 淘汰整窗未被取用的空闲水位。
+    /// 当 `!limited_host_ram && budget >= WARM_FLOOR_BUDGET_MIN` 时，为 `4 MiB`/`8 MiB` 热点分桶维持温热下限；
+    /// 一旦进入受限内存或压力收缩态，立即按 0 下限与 `enforce_budget` 全量排空。
+    #[allow(clippy::too_many_arguments)]
+    fn tick_with_warm(
+        &mut self,
+        now: u64,
+        finished: u64,
+        budget: u64,
+        small_max: usize,
+        trim_every_ms: u64,
+        limited_host_ram: bool,
         dropped: &mut Vec<T>,
     ) {
         self.promote(finished, budget, small_max, dropped);
@@ -590,7 +631,9 @@ impl<T> PoolCore<T> {
         }
         self.last_trim_ms = now;
         for b in 0..BUCKETS {
-            let idle = self.low[b].min(self.ready[b].len());
+            let floor = warm_floor_for_bucket(b, limited_host_ram, budget);
+            let max_drop = self.ready[b].len().saturating_sub(floor);
+            let idle = self.low[b].min(max_drop);
             for _ in 0..idle {
                 if let Some(old) = self.pop_ready_oldest(b) {
                     dropped.push(old);
@@ -768,7 +811,7 @@ pub(super) fn tick() {
     let mut dropped = Vec::new();
     {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.tick(now, finished, budget, small_max, interval, &mut dropped);
+        pool.tick_with_warm(now, finished, budget, small_max, interval, limited, &mut dropped);
     }
     drop(dropped);
     tick_uav(now, finished);
@@ -1643,5 +1686,123 @@ mod tests {
             );
         }
         drop(ext2);
+    }
+
+    #[test]
+    fn abundant_warm_floor_preserves_4m_and_8m_and_drains_on_limited_ram_or_pressure() {
+        let mut pool = PoolCore::<u32>::new();
+        let mut dropped = Vec::new();
+        let b_4m = bucket_idx_for(WARM_FLOOR_4M_SIZE, MAX_BUCKET_ABUNDANT).unwrap();
+        let b_8m = bucket_idx_for(WARM_FLOOR_8M_SIZE, MAX_BUCKET_ABUNDANT).unwrap();
+        let b_16m = bucket_idx_for(16 << 20, MAX_BUCKET_ABUNDANT).unwrap();
+
+        // 填入 20 个 4 MiB、6 个 8 MiB、2 个 16 MiB 就绪缓冲。
+        for id in 0..20u32 {
+            pool.give_ready(
+                id,
+                WARM_FLOOR_4M_SIZE,
+                10,
+                BUDGET_ABUNDANT,
+                SMALL_BUCKET_MAX_ABUNDANT,
+                MAX_BUCKET_ABUNDANT,
+                &mut dropped,
+            );
+        }
+        for id in 100..106u32 {
+            pool.give_ready(
+                id,
+                WARM_FLOOR_8M_SIZE,
+                10,
+                BUDGET_ABUNDANT,
+                SMALL_BUCKET_MAX_ABUNDANT,
+                MAX_BUCKET_ABUNDANT,
+                &mut dropped,
+            );
+        }
+        for id in 200..202u32 {
+            pool.give_ready(
+                id,
+                16 << 20,
+                10,
+                BUDGET_ABUNDANT,
+                SMALL_BUCKET_MAX_ABUNDANT,
+                MAX_BUCKET_ABUNDANT,
+                &mut dropped,
+            );
+        }
+        assert!(dropped.is_empty());
+
+        // 1. 充裕内存无压力态：经过 2 轮 180s 全闲置清扫，4 MiB 保留 16 个、8 MiB 保留 4 个、16 MiB 清零。
+        pool.tick_with_warm(
+            TRIM_EVERY_MS_ABUNDANT,
+            10,
+            BUDGET_ABUNDANT,
+            SMALL_BUCKET_MAX_ABUNDANT,
+            TRIM_EVERY_MS_ABUNDANT,
+            false,
+            &mut dropped,
+        );
+        pool.tick_with_warm(
+            TRIM_EVERY_MS_ABUNDANT * 2,
+            10,
+            BUDGET_ABUNDANT,
+            SMALL_BUCKET_MAX_ABUNDANT,
+            TRIM_EVERY_MS_ABUNDANT,
+            false,
+            &mut dropped,
+        );
+        assert_eq!(pool.ready[b_4m].len(), WARM_FLOOR_4M_KEEP);
+        assert_eq!(pool.ready[b_8m].len(), WARM_FLOOR_8M_KEEP);
+        assert_eq!(pool.ready[b_16m].len(), 0);
+        assert_eq!(dropped.len(), (20 - WARM_FLOOR_4M_KEEP) + (6 - WARM_FLOOR_8M_KEEP) + 2);
+        dropped.clear();
+
+        // 2. 再次全闲置清扫仍稳稳保活 16 x 4 MiB + 4 x 8 MiB（96 MiB）。
+        pool.tick_with_warm(
+            TRIM_EVERY_MS_ABUNDANT * 3,
+            10,
+            BUDGET_ABUNDANT,
+            SMALL_BUCKET_MAX_ABUNDANT,
+            TRIM_EVERY_MS_ABUNDANT,
+            false,
+            &mut dropped,
+        );
+        assert!(dropped.is_empty());
+        assert_eq!(pool.ready[b_4m].len(), WARM_FLOOR_4M_KEEP);
+        assert_eq!(pool.ready[b_8m].len(), WARM_FLOOR_8M_KEEP);
+
+        // 3. 16 GB RAM 受限主机（`limited_host_ram = true`）：温热下限恒为 0，全量清空。
+        let mut limited_pool = PoolCore::<u32>::new();
+        for id in 0..4u32 {
+            limited_pool.give_ready(
+                id,
+                WARM_FLOOR_4M_SIZE,
+                10,
+                BUDGET_ABUNDANT,
+                SMALL_BUCKET_MAX_COUNT,
+                MAX_BUCKET_LIMITED,
+                &mut dropped,
+            );
+        }
+        limited_pool.tick_with_warm(TRIM_EVERY_MS, 10, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_COUNT, TRIM_EVERY_MS, true, &mut dropped);
+        limited_pool.tick_with_warm(TRIM_EVERY_MS * 2, 10, BUDGET_ABUNDANT, SMALL_BUCKET_MAX_COUNT, TRIM_EVERY_MS, true, &mut dropped);
+        assert_eq!(limited_pool.ready[b_4m].len(), 0);
+        assert_eq!(limited_pool.ready_bytes, 0);
+        dropped.clear();
+
+        // 4. 压力收缩态（预算降为 0）：不等待周期，单拍立即全量排空温热下限。
+        pool.tick_with_warm(
+            TRIM_EVERY_MS_ABUNDANT * 3 + 1_000,
+            10,
+            0,
+            SMALL_BUCKET_MAX_ABUNDANT,
+            TRIM_EVERY_MS_ABUNDANT,
+            false,
+            &mut dropped,
+        );
+        assert_eq!(pool.ready[b_4m].len(), 0);
+        assert_eq!(pool.ready[b_8m].len(), 0);
+        assert_eq!(pool.ready_bytes, 0);
+        assert_eq!(dropped.len(), WARM_FLOOR_4M_KEEP + WARM_FLOOR_8M_KEEP);
     }
 }

@@ -594,6 +594,54 @@ fn copy_direct_title_slice(dst: *mut u8, src: usize, len: usize) {
     crate::host::copy_mapped(dst, src as *const u8, len, false);
 }
 
+/// 线程局部复用的拷贝切片与屏障暂存区，压降 `send::take` 与 `Own::record` 每提交堆分配。
+#[derive(Default)]
+struct SendScratch {
+    direct_moves: Vec<(usize, usize, usize)>,
+    parts: Vec<(usize, usize, usize)>,
+    first_barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    last_barriers: Vec<D3D12_RESOURCE_BARRIER>,
+}
+
+const SEND_SCRATCH_CAP_LIMIT: usize = 4096;
+
+impl SendScratch {
+    fn clear_moves(&mut self) {
+        self.direct_moves.clear();
+        self.parts.clear();
+        if self.direct_moves.capacity() > SEND_SCRATCH_CAP_LIMIT {
+            self.direct_moves = Vec::new();
+        }
+        if self.parts.capacity() > SEND_SCRATCH_CAP_LIMIT {
+            self.parts = Vec::new();
+        }
+    }
+
+    fn clear_barriers(&mut self) {
+        self.first_barriers.clear();
+        self.last_barriers.clear();
+        if self.first_barriers.capacity() > SEND_SCRATCH_CAP_LIMIT {
+            self.first_barriers = Vec::new();
+        }
+        if self.last_barriers.capacity() > SEND_SCRATCH_CAP_LIMIT {
+            self.last_barriers = Vec::new();
+        }
+    }
+}
+
+thread_local! {
+    static SEND_SCRATCH: std::cell::RefCell<SendScratch> = std::cell::RefCell::new(SendScratch::default());
+}
+
+/// 离开作用域时强制清空 TLS 屏障暂存区，杜绝借用 D3D12 资源指针跨调用残留。
+struct ClearBarriersOnDrop<'a>(&'a mut SendScratch);
+
+impl Drop for ClearBarriersOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.clear_barriers();
+    }
+}
+
 /// Takes what `dirty` sends up out of the CPU sides (or safely from title
 /// memory for zero-staging direct VRAM windows).
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -617,93 +665,103 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         memory(host, at)?
     };
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut direct_moves: Vec<(usize, usize, usize)> = Vec::new();
-    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
-        if shadow.card_direct() {
-            let from = shadow.span().0 as usize;
-            direct_moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        } else {
-            let from = shadow.card_data() as usize;
-            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+    SEND_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear_moves();
+        for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+            if shadow.card_direct() {
+                let from = shadow.span().0 as usize;
+                scratch
+                    .direct_moves
+                    .extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+            } else {
+                let from = shadow.card_data() as usize;
+                moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+            }
         }
-    }
-    let one = |i: usize| {
-        let (from, ranges, to, direct) = work[i];
-        let mut to = (memory.data + to as usize) as *mut [u32; 2];
-        let mut scratch = [0u8; SHORT];
-        for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
-            if direct {
-                let len = b - a;
-                copy_direct_title_slice(scratch.as_mut_ptr(), from + a, len);
-                for (k, chunk) in scratch[..len].chunks_exact(4).enumerate() {
-                    let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    // SAFETY: inside `memory`, room reserved by `plan_copy`.
-                    unsafe {
-                        to.write([(a + k * 4) as u32, word]);
-                        to = to.add(1);
+        let one = |i: usize| {
+            let (from, ranges, to, direct) = work[i];
+            let mut to = (memory.data + to as usize) as *mut [u32; 2];
+            let mut scratch_short = [0u8; SHORT];
+            for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
+                if direct {
+                    let len = b - a;
+                    copy_direct_title_slice(scratch_short.as_mut_ptr(), from + a, len);
+                    for (k, chunk) in scratch_short[..len].chunks_exact(4).enumerate() {
+                        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        // SAFETY: inside `memory`, room reserved by `plan_copy`.
+                        unsafe {
+                            to.write([(a + k * 4) as u32, word]);
+                            to = to.add(1);
+                        }
                     }
+                } else {
+                    for offset in (a..b).step_by(4) {
+                        // SAFETY: inside the copy's mapping (its CPU side, which
+                        // the thread that asked, and waits, alone writes in these
+                        // ranges) and inside the memory, which has room for every
+                        // pair, a piece of work's behind the last one's.
+                        unsafe {
+                            let word = ((from + offset) as *const u32).read_unaligned();
+                            to.write([offset as u32, word]);
+                            to = to.add(1);
+                        }
+                    }
+                }
+            }
+        };
+        if work.len() == 1 {
+            let _p2_sp = crate::phase2_prof::span(crate::phase2_prof::t::SEND_PAIRS);
+            one(0);
+        } else if !work.is_empty() {
+            let _p2_sp = crate::phase2_prof::span(crate::phase2_prof::t::SEND_PAIRS);
+            crate::land::each_under(work.len(), &one);
+        }
+        let direct_total: u64 = scratch.direct_moves.iter().map(|m| m.2 as u64).sum();
+        let total_moved: u64 = moves.iter().map(|m| m.2 as u64).sum::<u64>() + direct_total;
+        STATS[0].fetch_add(total_moved, Ordering::Relaxed);
+        STATS[1].fetch_add((moves.len() + scratch.direct_moves.len()) as u64, Ordering::Relaxed);
+        STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+        if !moves.is_empty() {
+            let _p2_ca = crate::phase2_prof::span(crate::phase2_prof::t::CB_SEND_COPY_ALL);
+            crate::shadow::copy_all(moves);
+        }
+        if !scratch.direct_moves.is_empty() {
+            let _p2_sd = crate::phase2_prof::span(crate::phase2_prof::t::SEND_DIRECT);
+            const CHUNK: usize = 64 << 10;
+            let direct_bytes = direct_total as usize;
+            if direct_bytes >= CHUNK || scratch.direct_moves.len() >= 16 {
+                let SendScratch { direct_moves, parts, .. } = &mut *scratch;
+                parts.clear();
+                for &(src, dst, len) in direct_moves.iter() {
+                    let mut off = 0;
+                    while off < len {
+                        let n = (len - off).min(CHUNK);
+                        parts.push((src + off, dst + off, n));
+                        off += n;
+                    }
+                }
+                if parts.len() > 1 {
+                    crate::land::each_under(parts.len(), &|i| {
+                        let (src, dst, len) = parts[i];
+                        copy_direct_title_slice(dst as *mut u8, src, len);
+                    });
+                } else if let Some(&(src, dst, len)) = parts.first() {
+                    copy_direct_title_slice(dst as *mut u8, src, len);
                 }
             } else {
-                for offset in (a..b).step_by(4) {
-                    // SAFETY: inside the copy's mapping (its CPU side, which
-                    // the thread that asked, and waits, alone writes in these
-                    // ranges) and inside the memory, which has room for every
-                    // pair, a piece of work's behind the last one's.
-                    unsafe {
-                        let word = ((from + offset) as *const u32).read_unaligned();
-                        to.write([offset as u32, word]);
-                        to = to.add(1);
-                    }
-                }
-            }
-        }
-    };
-    if !work.is_empty() {
-        let _p2_sp = crate::phase2_prof::span(crate::phase2_prof::t::SEND_PAIRS);
-        crate::land::each_under(work.len(), &one);
-    }
-    let total_moved: u64 = moves.iter().chain(&direct_moves).map(|m| m.2 as u64).sum();
-    STATS[0].fetch_add(total_moved, Ordering::Relaxed);
-    STATS[1].fetch_add((moves.len() + direct_moves.len()) as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    if !moves.is_empty() {
-        let _p2_ca = crate::phase2_prof::span(crate::phase2_prof::t::CB_SEND_COPY_ALL);
-        crate::shadow::copy_all(moves);
-    }
-    let direct_total: u64 = direct_moves.iter().map(|m| m.2 as u64).sum();
-    if !direct_moves.is_empty() {
-        let _p2_sd = crate::phase2_prof::span(crate::phase2_prof::t::SEND_DIRECT);
-        const CHUNK: usize = 64 << 10;
-        let direct_bytes = direct_total as usize;
-        if direct_bytes >= CHUNK || direct_moves.len() >= 16 {
-            let mut parts: Vec<(usize, usize, usize)> = Vec::with_capacity(direct_moves.len() + direct_bytes / CHUNK);
-            for (src, dst, len) in direct_moves {
-                let mut off = 0;
-                while off < len {
-                    let n = (len - off).min(CHUNK);
-                    parts.push((src + off, dst + off, n));
-                    off += n;
-                }
-            }
-            if parts.len() > 1 {
-                crate::land::each_under(parts.len(), &|i| {
-                    let (src, dst, len) = parts[i];
+                for &(src, dst, len) in &scratch.direct_moves {
                     copy_direct_title_slice(dst as *mut u8, src, len);
-                });
-            } else if let Some(&(src, dst, len)) = parts.first() {
-                copy_direct_title_slice(dst as *mut u8, src, len);
-            }
-        } else {
-            for (src, dst, len) in direct_moves {
-                copy_direct_title_slice(dst as *mut u8, src, len);
+                }
             }
         }
-    }
-    let elapsed_us = began.elapsed().as_micros() as u64;
-    STATS[3].fetch_add(elapsed_us, Ordering::Relaxed);
-    DIRECT_STATS[0].fetch_add(direct_total, Ordering::Relaxed);
-    DIRECT_STATS[1].fetch_add(total_moved, Ordering::Relaxed);
-    DIRECT_STATS[2].fetch_add(elapsed_us, Ordering::Relaxed);
+        scratch.clear_moves();
+        let elapsed_us = began.elapsed().as_micros() as u64;
+        STATS[3].fetch_add(elapsed_us, Ordering::Relaxed);
+        DIRECT_STATS[0].fetch_add(direct_total, Ordering::Relaxed);
+        DIRECT_STATS[1].fetch_add(total_moved, Ordering::Relaxed);
+        DIRECT_STATS[2].fetch_add(elapsed_us, Ordering::Relaxed);
+    });
     static LAST_SEND_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = crate::host::now_ms();
     let prev = LAST_SEND_LOG.load(Ordering::Relaxed);
@@ -746,56 +804,65 @@ impl Own {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
-        let (mut first, mut last) = (Vec::new(), Vec::new());
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
-                // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
-            }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
-                if let Some(was) = state {
-                    first.push(transition(&shadow.buffer, was, write));
+        SEND_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.clear_barriers();
+            let guard = ClearBarriersOnDrop(&mut scratch);
+            let SendScratch {
+                first_barriers: first,
+                last_barriers: last,
+                ..
+            } = &mut *guard.0;
+            for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+                for &(a, from, n) in &copy.runs {
+                    // SAFETY: the caller's; live buffers, ranges inside them.
+                    unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
                 }
-                state = Some(write);
+                let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
+                if copy.pairs.1 > 0 {
+                    if let Some(was) = state {
+                        first.push(transition(&shadow.buffer, was, write));
+                    }
+                    state = Some(write);
+                }
+                let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+                if let Some(was) = state
+                    && hashed
+                    && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+                {
+                    last.push(transition(&shadow.buffer, was, read));
+                }
             }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            if let Some(was) = state
-                && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
-            {
-                last.push(transition(&shadow.buffer, was, read));
-            }
-        }
-        // SAFETY: the caller's; live objects.
-        unsafe {
-            if !first.is_empty() {
-                list.ResourceBarrier(&first);
-            }
-            if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
-            {
-                list.SetComputeRootSignature(&pass.root);
-                list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
-                    const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                    let (at, words) = copy.pairs;
-                    let mut done = 0;
-                    while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
-                        done += n;
+            // SAFETY: the caller's; live objects.
+            unsafe {
+                if !first.is_empty() {
+                    list.ResourceBarrier(first);
+                }
+                if let Some(pass) = pass(host)
+                    && self.copies.iter().any(|c| c.pairs.1 > 0)
+                {
+                    list.SetComputeRootSignature(&pass.root);
+                    list.SetPipelineState(&pass.pso);
+                    list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+                    for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                        list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                        const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                        let (at, words) = copy.pairs;
+                        let mut done = 0;
+                        while done < words {
+                            let n = (words - done).min(MOST);
+                            let constants = [at as u32 + done * 8, n];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n.div_ceil(64), 1, 1);
+                            done += n;
+                        }
                     }
                 }
+                if !last.is_empty() {
+                    list.ResourceBarrier(last);
+                }
             }
-            if !last.is_empty() {
-                list.ResourceBarrier(&last);
-            }
-        }
+        });
     }
 
     /// The memory and the bytes of it used.

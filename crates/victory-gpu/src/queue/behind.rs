@@ -57,6 +57,10 @@ pub(super) trait Work: Send {
     /// What has to be met before it goes.
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
+    /// 轻量判空：是否存在待满足前置条件，避免为判空而克隆 `Recordings` `Arc` 切片或增加围栏引用计数。
+    fn has_ask(&self) -> bool {
+        self.ask().is_some()
+    }
     fn met(ask: &Self::Ask) -> bool;
     /// Lock-free readiness check safe to run under `Lane`'s mutex.
     /// `None` defers to `ask()` + `met()` outside the lock.
@@ -220,9 +224,12 @@ impl<W: Work> Lane<W> {
         let mark = if what.runs() { W::mark_now() } else { 0 };
         let mut state = self.lock();
         Self::put(&mut state, queue, what, mark);
+        let wake = state.asked == state.served;
         state.asked += 1;
         drop(state);
-        self.work.notify_one();
+        if wake {
+            self.work.notify_one();
+        }
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -233,24 +240,47 @@ impl<W: Work> Lane<W> {
         for what in what {
             Self::put(&mut state, queue, what, mark);
         }
+        let wake = state.asked == state.served;
         state.asked += 1;
         drop(state);
-        self.work.notify_one();
+        if wake {
+            self.work.notify_one();
+        }
+    }
+
+    /// 若 `queue` 在队列中或正在执行（或 `always` 为真），惰性构造 `what()` 并入队；
+    /// 否则直接同步执行 `now()`（跳过无谓的围栏引用计数增减）。
+    /// 仅在 `state.asked == state.served` 空转非空转换时调用 `notify_one()`，减少唤醒抖动且零丢唤醒。
+    pub(super) fn push_behind_lazy(
+        &self,
+        queue: usize,
+        always: bool,
+        what: impl FnOnce() -> W,
+        now: impl FnOnce(),
+    ) {
+        let mut state = self.lock();
+        if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
+            Self::put(&mut state, queue, what(), 0);
+        } else {
+            now();
+            if state.items.is_empty() {
+                return;
+            }
+        }
+        let wake = state.asked == state.served;
+        state.asked += 1;
+        drop(state);
+        if wake {
+            self.work.notify_one();
+        }
     }
 
     /// Adds `what` if `queue` has anything in the line or being done (or
     /// `always`); else does `now`, with nothing of the queue's able to come
     /// in between.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
-        let mut state = self.lock();
-        if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
-            Self::put(&mut state, queue, what, 0);
-        } else {
-            now();
-        }
-        state.asked += 1;
-        drop(state);
-        self.work.notify_one();
+        self.push_behind_lazy(queue, always, || what, now);
     }
 
     /// Has the line looked at: something an entry stands at may have moved.
@@ -261,9 +291,12 @@ impl<W: Work> Lane<W> {
             if state.items.is_empty() {
                 return;
             }
+            let wake = state.asked == state.served;
             state.asked += 1;
             drop(state);
-            self.work.notify_one();
+            if wake {
+                self.work.notify_one();
+            }
         }
     }
 
@@ -468,7 +501,7 @@ impl<W: Work> Lane<W> {
                 (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
             let mut parts = entry.what.unfold();
             let new_runs = parts.iter().filter(|p| p.runs()).count();
-            if parts.len() == 1 && !parts[0].folded() && parts[0].ask().is_none() {
+            if parts.len() == 1 && !parts[0].folded() && !parts[0].has_ask() {
                 let what = parts.pop().unwrap();
                 let mut state = self.lock();
                 state.runs = state.runs - old_runs + new_runs;
@@ -493,7 +526,7 @@ impl<W: Work> Lane<W> {
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         let mut units = 0;
         let mut mark = entry.mark;
-        if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
+        if entry.what.has_ask() && !entry.what.folded() && entry.what.raises() {
             let later = W::mark_later();
             if later != 0 {
                 self.lock().raise(entry.queue, later);
@@ -534,7 +567,7 @@ impl<W: Work> Lane<W> {
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
-            let waits = what.ask().is_some() && what.raises();
+            let waits = what.has_ask() && what.raises();
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
@@ -579,8 +612,8 @@ type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>
 
 /// What the title's queues put in the line.
 enum Job {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// 队列等待围栏达到目标值（持 `FenceRef` 保活防提前释放 UAF）。
+    Wait(crate::fence::FenceRef, u64),
     /// A part of a submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
@@ -591,9 +624,9 @@ enum Job {
     Lists(usize, Recordings),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
-    /// A signal of the queue's.
-    Signal(usize, u64),
+    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(crate::fence::FenceRef, u64)>),
+    /// 队列围栏发信（持 `FenceRef` 保活防提前释放 UAF）。
+    Signal(crate::fence::FenceRef, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -608,7 +641,7 @@ enum Job {
 unsafe impl Send for Job {}
 
 enum Ask {
-    Wait(usize, u64),
+    Wait(crate::fence::FenceRef, u64),
     Value(crate::list::ValueWait),
     Lists(Recordings),
 }
@@ -618,11 +651,15 @@ impl Work for Job {
 
     fn ask(&self) -> Option<Ask> {
         match self {
-            &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
+            Job::Wait(fence, value) => Some(Ask::Wait(fence.clone(), *value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
+    }
+
+    fn has_ask(&self) -> bool {
+        matches!(self, Job::Wait(..) | Job::Value(..) | Job::Lists(..))
     }
 
     fn folded(&self) -> bool {
@@ -693,7 +730,7 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            Ask::Wait(fence, value) => fence.completed() >= *value,
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -701,7 +738,7 @@ impl Work for Job {
 
     fn met_fast(&self) -> Option<bool> {
         match self {
-            &Job::Wait(fence, value) => Some(crate::fence::completed(fence as This) >= value),
+            Job::Wait(fence, value) => Some(fence.completed() >= *value),
             Job::Lists(_, recordings) => Some(recordings.iter().all(|r| r.done())),
             Job::Value(wait) => wait.met().then_some(true),
             _ => Some(true),
@@ -747,8 +784,8 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+            Job::Wait(fence, value) => {
+                if fence.completed() < *value && !signals.iter().any(|(f, v)| f == fence && *v >= *value) {
                     return Err(next);
                 }
             }
@@ -764,7 +801,8 @@ impl Work for Job {
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
         }
-        let taken = std::mem::replace(self, Job::Wait(0, 0));
+        // 使用无副作用空 `Run` 占位替换，避免构造伪 `FenceRef`。
+        let taken = std::mem::replace(self, Job::Run(0, Vec::new(), Vec::new()));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
             Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
@@ -832,14 +870,14 @@ impl Work for Job {
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
-                    if !crate::host::late_signal(fence, value) {
-                        crate::fence::set(fence as This, value);
+                    if let Err(fence) = crate::host::late_signal_ref(fence, value) {
+                        fence.set(value);
                     }
                 }
             }
             Job::Signal(fence, value) => {
-                if !crate::host::late_signal(fence, value) {
-                    crate::fence::set(fence as This, value);
+                if let Err(fence) = crate::host::late_signal_ref(fence, value) {
+                    fence.set(value);
                 }
             }
             Job::Present(texture, overlay, shown) => {
@@ -1081,19 +1119,42 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 /// A signal of queue `this`: behind what it has in the line; if that is
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
-    let fence = fence as usize;
-    LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
-        if !crate::host::late_signal(fence, value) {
-            crate::fence::set(fence as This, value);
-        }
-    });
+    if fence.is_null() {
+        return;
+    }
+    LANE.push_behind_lazy(
+        this as usize,
+        false,
+        || {
+            // SAFETY: 客体队列调用期间 `fence` 存活，入队时增加引用计数保活至发信完成。
+            let kept = unsafe { crate::fence::FenceRef::retain(fence) }.expect("non-null fence");
+            Job::Signal(kept, value)
+        },
+        || {
+            if !crate::host::late_signal_borrowed(fence, value) {
+                crate::fence::set(fence, value);
+            }
+        },
+    );
 }
 
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
+    if fence.is_null() {
+        return;
+    }
     let always = crate::fence::completed(fence) < value;
-    LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
+    LANE.push_behind_lazy(
+        this as usize,
+        always,
+        || {
+            // SAFETY: 客体队列调用期间 `fence` 存活，入队时增加引用计数保活至等待满足。
+            let kept = unsafe { crate::fence::FenceRef::retain(fence) }.expect("non-null fence");
+            Job::Wait(kept, value)
+        },
+        || {},
+    );
 }
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so
@@ -1660,5 +1721,95 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn push_behind_lazy_skips_builder_when_running_inline_and_never_loses_wakeup() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let log: Log = Default::default();
+        let f = fence();
+
+        // 队列为空且 `always=false` 时直接走 `now()`，绝不调用惰性构造闭包。
+        let mut inline_ran = false;
+        lane.push_behind_lazy(
+            1,
+            false,
+            || panic!("空队列内联路径不应构造入队项"),
+            || {
+                inline_ran = true;
+            },
+        );
+        assert!(inline_ran);
+
+        // 并发高频推入 + 惰性信号与等待，验证 `state.asked == state.served` 条件唤醒零丢唤醒。
+        const ROUNDS: u64 = 128;
+        for r in 1..=ROUNDS {
+            lane.push_one(1, T::Run("r", log.clone()));
+            let log_sig = log.clone();
+            lane.push_behind_lazy(
+                1,
+                false,
+                || T::Signal(f, r, log_sig),
+                || crate::fence::set(f as This, r),
+            );
+            lane.push_behind_lazy(
+                2,
+                value(f) < r,
+                || T::Wait(f, r),
+                || {},
+            );
+            lane.push_one(2, T::Run("w", log.clone()));
+        }
+        lane.drain();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while value(f) < ROUNDS || log.lock().unwrap().len() < (ROUNDS as usize) * 2 {
+            assert!(Instant::now() < deadline, "条件唤醒发生丢唤醒：fence={}", value(f));
+            std::thread::yield_now();
+        }
+        assert_eq!(value(f), ROUNDS);
+    }
+
+    #[test]
+    fn has_ask_avoids_cloning_ask_payload() {
+        struct CountingAsk {
+            waits: bool,
+            ask_calls: Arc<AtomicU64>,
+        }
+        impl Work for CountingAsk {
+            type Ask = ();
+            fn ask(&self) -> Option<()> {
+                self.ask_calls.fetch_add(1, Relaxed);
+                self.waits.then_some(())
+            }
+            fn has_ask(&self) -> bool {
+                self.waits
+            }
+            fn met(_: &()) -> bool {
+                true
+            }
+            fn met_fast(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn shows(&self) -> bool {
+                false
+            }
+            fn runs(&self) -> bool {
+                !self.waits
+            }
+            fn go(self, _: bool) {}
+        }
+        let calls = Arc::new(AtomicU64::new(0));
+        let lane: Lane<CountingAsk> = Lane::new();
+        lane.push(
+            1,
+            [
+                CountingAsk { waits: true, ask_calls: calls.clone() },
+                CountingAsk { waits: false, ask_calls: calls.clone() },
+            ],
+        );
+        let limit = lane.lock().next;
+        lane.look(limit);
+        assert_eq!(calls.load(Relaxed), 0, "met_fast + has_ask 应完全避免调用 ask()");
     }
 }

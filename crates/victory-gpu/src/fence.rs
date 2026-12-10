@@ -186,6 +186,59 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// 持有一次 COM 引用计数的轻量围栏保活句柄，防止异步队列等待/发信期间围栏被客体提前释放引发 UAF。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FenceRef(usize);
+
+impl FenceRef {
+    /// 增加 `this` 引用计数并返回保活句柄；空指针返回 `None`。
+    ///
+    /// # Safety
+    /// 非空时 `this` 必须指向当前存活的 `Fence` 对象。
+    #[inline]
+    pub(crate) unsafe fn retain(this: This) -> Option<Self> {
+        if this.is_null() {
+            return None;
+        }
+        object::add_ref(this);
+        Some(Self(this as usize))
+    }
+
+    #[inline]
+    fn as_this(&self) -> This {
+        self.0 as This
+    }
+
+    #[inline]
+    pub(crate) fn completed(&self) -> u64 {
+        completed(self.as_this())
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, value: u64) {
+        set(self.as_this(), value);
+    }
+}
+
+impl Clone for FenceRef {
+    #[inline]
+    fn clone(&self) -> Self {
+        object::add_ref(self.as_this());
+        Self(self.0)
+    }
+}
+
+impl Drop for FenceRef {
+    #[inline]
+    fn drop(&mut self) {
+        release(self.as_this());
+    }
+}
+
+// SAFETY: `Fence` 内部状态均为原子计数或互斥锁保护，COM 引用计数操作线程安全。
+unsafe impl Send for FenceRef {}
+unsafe impl Sync for FenceRef {}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
@@ -417,5 +470,28 @@ mod tests {
         assert_eq!(final_val, 2);
         assert!(woken, "fence::signal 必须通过 WakeByAddressAll 及时唤醒 WaitOnAddress");
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[test]
+    fn fence_ref_keeps_fence_alive_after_title_release() {
+        type Release = extern "system" fn(This) -> u32;
+        // 空指针安全返回 None。
+        // SAFETY: 空指针分支直接返回 None。
+        assert!(unsafe { FenceRef::retain(std::ptr::null()) }.is_none());
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 3, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        // SAFETY: `f` 为刚创建的存活围栏。
+        let kept = unsafe { FenceRef::retain(f) }.expect("valid fence");
+        let kept2 = kept.clone();
+        assert_eq!(kept, kept2);
+        // 客体释放其引用后，围栏仍由两个 FenceRef 保活（剩余计数 2）。
+        assert_eq!(slot::<Release>(f, 0x10)(f), 2);
+        assert_eq!(kept.completed(), 3);
+        kept.set(11);
+        assert_eq!(kept2.completed(), 11);
+        drop(kept);
+        assert_eq!(kept2.completed(), 11);
+        drop(kept2);
     }
 }

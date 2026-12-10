@@ -25,6 +25,8 @@ const ALLOCS_MOST: (usize, usize) = (128, 32);
 const LISTS_MOST: (usize, usize) = (512, 128);
 /// 暂存容器回池时的最大保留容量，避免偶发大提交长期占用堆内存。
 const MAX_SCRATCH_CAP: usize = 512;
+/// 每次从 `PRELUDE_POOL` 批量预取的空闲 prelude 列表上限，压降单帧锁获取次数。
+const PRELUDE_LIST_BATCH: usize = 8;
 /// `E_INVALIDARG` 现场快照日志限频间隔（前 5 次立即输出，之后每 5 s 最多 1 次）。
 const SNAPSHOT_INTERVAL_MS: u64 = 5_000;
 /// 单次现场快照最多展开的过渡屏障条目数，防止日志刷屏。
@@ -92,8 +94,31 @@ impl<A, L> PoolCore<A, L> {
         self.allocs.pop()
     }
 
-    fn pop_list(&mut self) -> Option<L> {
-        self.lists.pop()
+    /// 单锁批量弹出至多 `want_lists` 个空闲列表，避免同批内逐列表重复争抢池锁。
+    fn pop_lists(&mut self, want_lists: usize, out_lists: &mut Vec<L>) {
+        let take = want_lists.min(self.lists.len());
+        let split = self.lists.len() - take;
+        out_lists.extend(self.lists.drain(split..));
+    }
+
+    /// 单锁同时取出 1 个分配器与一批空闲列表，将首次 prelude 录制从两次加锁合并为一次。
+    fn pop_alloc_and_lists(&mut self, want_lists: usize, out_lists: &mut Vec<L>) -> Option<A> {
+        let alloc = self.pop_alloc();
+        if want_lists > 0 {
+            self.pop_lists(want_lists, out_lists);
+        }
+        alloc
+    }
+
+    /// 归还未曾使用的预取列表至空闲池（超上限部分写入 `overflow_lists` 由调用方锁外释放）。
+    fn give_lists(&mut self, lists: impl IntoIterator<Item = L>, overflow_lists: &mut Vec<L>) {
+        for l in lists {
+            if self.lists.len() < self.lists_cap {
+                self.lists.push(l);
+            } else {
+                overflow_lists.push(l);
+            }
+        }
     }
 
     fn give_batch(
@@ -111,13 +136,10 @@ impl<A, L> PoolCore<A, L> {
         }
         // 发生过失败隔离的毒化分配器仅保活至 GPU 完成，绝不重新放回空闲池。
         overflow_allocs.extend(batch.retired_allocators);
-        for l in batch.lists {
-            if self.lists.len() < self.lists_cap {
-                self.lists.push(l);
-            } else {
-                overflow_lists.push(l);
-            }
-        }
+        self.give_lists(
+            batch.lists.into_iter().chain(batch.spare_lists),
+            overflow_lists,
+        );
     }
 
     fn trim_to(
@@ -142,6 +164,10 @@ struct BatchCore<A, L> {
     /// 挂着未成功 `Close()` 列表的毒化分配器：若批内已有已录列表则保活至 GPU 完成，随后直接销毁绝不复用。
     retired_allocators: Vec<A>,
     lists: Vec<L>,
+    /// 从 `PRELUDE_POOL` 批量预取、尚未用于录制的空闲列表缓存；批结束时即时还池，不随飞行提交滞留。
+    spare_lists: Vec<L>,
+    /// 每次批量向池预取的列表数上限（由本提交列表总数裁剪至 `1..=PRELUDE_LIST_BATCH`）。
+    batch_want: usize,
 }
 
 impl<A, L> Default for BatchCore<A, L> {
@@ -151,16 +177,26 @@ impl<A, L> Default for BatchCore<A, L> {
             extra_allocators: Vec::new(),
             retired_allocators: Vec::new(),
             lists: Vec::new(),
+            spare_lists: Vec::new(),
+            batch_want: PRELUDE_LIST_BATCH,
         }
     }
 }
 
 impl<A, L> BatchCore<A, L> {
+    fn with_hint(runs_len: usize) -> Self {
+        Self {
+            batch_want: runs_len.clamp(1, PRELUDE_LIST_BATCH),
+            ..Self::default()
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.allocator.is_none()
             && self.extra_allocators.is_empty()
             && self.retired_allocators.is_empty()
             && self.lists.is_empty()
+            && self.spare_lists.is_empty()
     }
 
     /// 切换掉当前分配器以准备 OOM 重试：若已有已录列表则保留旧分配器至 GPU 完成，否则直接丢弃。
@@ -356,8 +392,23 @@ pub(super) struct PreludeBatch {
 unsafe impl Send for PreludeBatch {}
 
 impl PreludeBatch {
-    /// 若本提交未录制任何 prelude 则返回 `None`，避免空提交触碰回池锁。
-    pub(super) fn into_option(self) -> Option<Self> {
+    /// 按本提交列表数量构造批状态，裁剪每次预取上限，避免小提交多取空退。
+    pub(super) fn with_hint(runs_len: usize) -> Self {
+        Self {
+            core: BatchCore::with_hint(runs_len),
+        }
+    }
+
+    /// 结束本次提交的 prelude 录制：先将未用完的预取列表立刻归还空闲池，再决定是否需随飞行提交保活。
+    pub(super) fn into_option(mut self) -> Option<Self> {
+        if !self.core.spare_lists.is_empty() {
+            let mut overflow_lists = Vec::new();
+            {
+                let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool.give_lists(self.core.spare_lists.drain(..), &mut overflow_lists);
+            }
+            drop(overflow_lists);
+        }
         (!self.core.is_empty()).then_some(self)
     }
 
@@ -472,11 +523,17 @@ impl PreludeBatch {
         host: &Host,
         record: &impl Fn(&ID3D12GraphicsCommandList),
     ) -> Result<ID3D12CommandList, PreludeError> {
+        let want = self.core.batch_want.clamp(1, PRELUDE_LIST_BATCH);
         if self.core.allocator.is_none() {
-            let idle = PRELUDE_POOL
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pop_alloc();
+            let idle = {
+                let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let want_lists = if self.core.spare_lists.is_empty() {
+                    want
+                } else {
+                    0
+                };
+                pool.pop_alloc_and_lists(want_lists, &mut self.core.spare_lists)
+            };
             let alloc = match idle {
                 Some(IdleAlloc(a)) => {
                     let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::PREL_RESET);
@@ -502,10 +559,11 @@ impl PreludeBatch {
         }
 
         let allocator = &self.core.allocator.as_ref().expect("allocator initialized").0;
-        let idle_list = PRELUDE_POOL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_list();
+        let idle_list = self.core.spare_lists.pop().or_else(|| {
+            let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop_lists(want, &mut self.core.spare_lists);
+            self.core.spare_lists.pop()
+        });
         let list = match idle_list {
             Some(IdleList(l)) => {
                 let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::PREL_RESET);
@@ -561,6 +619,23 @@ pub(super) fn give_batch(batch: PreludeBatch) {
     {
         let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.give_batch(batch.core, &mut overflow_allocs, &mut overflow_lists);
+    }
+    drop(overflow_lists);
+    drop(overflow_allocs);
+}
+
+/// 单锁批量归还多个已落地提交的 prelude 批，减少 `relay_land` 批量收口时的锁争用。
+pub(super) fn give_batches(batches: Vec<PreludeBatch>) {
+    if batches.is_empty() {
+        return;
+    }
+    let mut overflow_allocs = Vec::new();
+    let mut overflow_lists = Vec::new();
+    {
+        let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for batch in batches {
+            pool.give_batch(batch.core, &mut overflow_allocs, &mut overflow_lists);
+        }
     }
     drop(overflow_lists);
     drop(overflow_allocs);
@@ -710,6 +785,20 @@ impl PreludeScratch {
             barrier_state_before,
             barrier_set_after,
         );
+    }
+
+    /// 零哈希快径：调用方已确保资源指针去重（如 `!has_twins && uploads.is_empty()` 线性遍历 `self.states`），
+    /// 跳过 `barriers_index` 哈希重建直接写入过渡屏障。
+    #[inline]
+    pub(super) fn push_barrier_unchecked(&mut self, resource: &ID3D12Resource, before: u32, after: u32) {
+        if before == after {
+            return;
+        }
+        self.barriers.push(transition(
+            resource,
+            D3D12_RESOURCE_STATES(before as i32),
+            D3D12_RESOURCE_STATES(after as i32),
+        ));
     }
 
     /// 输出限频的 `E_INVALIDARG` 现场快照，包含精确子步骤、各集合数量与过渡屏障明细。
@@ -1043,5 +1132,39 @@ mod tests {
 
         scratch.clear_and_shrink();
         assert_eq!(scratch.copying.capacity(), 0);
+    }
+
+    #[test]
+    fn pool_batch_pop_and_spare_return_preserve_caps_without_leaks() {
+        let mut pool: PoolCore<u32, u32> = PoolCore::new(4, 10);
+        pool.allocs.extend([100, 101]);
+        pool.lists.extend(1..=10);
+
+        let mut batch: BatchCore<u32, u32> = BatchCore::with_hint(12);
+        assert_eq!(batch.batch_want, PRELUDE_LIST_BATCH);
+
+        // 单锁同时取出 1 个分配器与 8 个列表。
+        let alloc = pool.pop_alloc_and_lists(batch.batch_want, &mut batch.spare_lists);
+        assert_eq!(alloc, Some(101));
+        assert_eq!(batch.spare_lists.len(), 8);
+        assert_eq!(pool.lists.len(), 2);
+
+        // 仅消费其中 3 个列表，剩余 5 个未用列表直接还池。
+        batch.allocator = alloc;
+        for _ in 0..3 {
+            batch.lists.push(batch.spare_lists.pop().unwrap());
+        }
+        let mut ov_l = Vec::new();
+        pool.give_lists(batch.spare_lists.drain(..), &mut ov_l);
+        assert!(ov_l.is_empty());
+        assert_eq!(pool.lists.len(), 7);
+        assert!(batch.spare_lists.is_empty());
+
+        // 批内已录列表完成后再归还整批，池数量完整恢复且无泄露。
+        let mut ov_a = Vec::new();
+        pool.give_batch(batch, &mut ov_a, &mut ov_l);
+        assert!(ov_a.is_empty() && ov_l.is_empty());
+        assert_eq!(pool.allocs.len(), 2);
+        assert_eq!(pool.lists.len(), 10);
     }
 }

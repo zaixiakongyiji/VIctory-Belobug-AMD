@@ -44,8 +44,18 @@ pub(super) fn on() -> bool {
 /// The most bytes one submission sends this way; more go as before.
 const MOST: u64 = 512 << 20;
 
+/// 启用 copy queue 双队列中转的最小字节门槛（256 KiB）：
+/// `<= 256 KiB` 小包绕过 copy queue 录制与跨队列围栏同步，直接由绘制队列 `sync` 列表上传。
+const UPQ_MIN_BYTES: u64 = 256 << 10;
+
 /// Our buffers are made in sizes of powers of two from this on.
 const LEAST: u64 = 4 << 20;
+
+/// 判断本次上传字节量是否值得经 copy queue 双队列 bounce。
+#[inline]
+fn should_use_copy_queue(total: u64) -> bool {
+    total > UPQ_MIN_BYTES && total <= MOST
+}
 
 /// The size of a new buffer for `total` bytes, or `None` if the one we
 /// have (`have` bytes) holds them.
@@ -164,7 +174,7 @@ pub(super) unsafe fn send(
 ) -> Option<Slot> {
     let began = std::time::Instant::now();
     let total: u64 = ranges.iter().map(|r| r.3.next_multiple_of(256)).sum();
-    if total == 0 || total > MOST {
+    if !should_use_copy_queue(total) {
         STATS[3].fetch_add(1, Relaxed);
         return None;
     }
@@ -305,5 +315,15 @@ mod tests {
         assert_eq!(bounce_size(Some(64 << 20), 5 << 20), None);
         assert_eq!(bounce_size(None, (5 << 20) + 1), Some(8 << 20));
         assert_eq!(bounce_size(None, MOST), Some(MOST));
+    }
+
+    #[test]
+    fn small_and_oversized_batches_bypass_copy_queue() {
+        assert!(!should_use_copy_queue(0));
+        assert!(!should_use_copy_queue(256));
+        assert!(!should_use_copy_queue(UPQ_MIN_BYTES));
+        assert!(should_use_copy_queue(UPQ_MIN_BYTES + 256));
+        assert!(should_use_copy_queue(MOST));
+        assert!(!should_use_copy_queue(MOST + 256));
     }
 }

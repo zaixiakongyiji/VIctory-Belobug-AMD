@@ -1636,9 +1636,9 @@ const COLD_STREAK_THRESHOLD: u16 = 8;
 const COLD_MAX_PAGES: usize = (128 << 20) / PAGE;
 /// 合并批（`pieces.len() >= 2`）及局部脏区间干净切片的冷追踪最小页数（256 KiB），避免动态热邻区碎片抖动。
 const COLD_MULTI_MIN_PAGES: usize = 4;
-/// 中段冷洞切分最小连续 `COLD_CLEAN` 页数（256 KiB = 4 个 64 KiB 页）：
-/// 两端仍按 1 页起裁剪，内部仅对连续 `>= 4` 页的冷中段切开跳过。
-const COLD_SPLIT_MIN_GAP: usize = 4;
+/// 中段冷洞切分最小连续 `COLD_CLEAN` 页数（8 MiB = 128 个 64 KiB 页，与 `AHEAD_GAP` 对齐）：
+/// 两端仍按 1 页起裁剪，内部仅对连续 `>= 128` 页的大冷洞切开跳过，避免小冷洞切碎同保留区 `GetWriteWatch`。
+const COLD_SPLIT_MIN_GAP: usize = 128;
 /// 单块允许由写故障或写通知唤醒的最大次数；达到上限后暂退冷护栏，须经静默期衰减后才恢复资格（杜绝热块故障风暴）。
 const COLD_MAX_WAKES: u8 = 4;
 /// 单次 `ask_once` 最多晋升的冷区间数，加快关卡加载后静态大缓冲的冷护栏覆盖速度。
@@ -2081,7 +2081,7 @@ fn cold_clean_range(first: usize, last: usize) -> bool {
 
 /// 按 64 位字步长过滤 `[first, last)` 中已处于 `COLD_CLEAN` 的冷页：
 /// - 两端前缀/后缀凡处于 `COLD_CLEAN` 均按 1 页起裁去（整段皆冷则不推入任何子段）；
-/// - 内部若存在连续 `>= COLD_SPLIT_MIN_GAP`（4 个 64 KiB 页）处于 `COLD_CLEAN`，将区间切开跳过冷中段，
+/// - 内部若存在连续 `>= COLD_SPLIT_MIN_GAP`（128 个 64 KiB 页，8 MiB）处于 `COLD_CLEAN`，将区间切开跳过冷中段，
 ///   仅把活跃子段推入 `out`；返回总共跳过的冷页数。
 fn split_cold_clean_gaps(first: usize, last: usize, out: &mut Vec<(usize, usize)>) -> usize {
     split_cold_clean_gaps_in(&COLD_CLEAN, first, last, COLD_SPLIT_MIN_GAP, out)
@@ -10642,6 +10642,7 @@ mod port7_tests {
         });
         assert!(PORT7[P7_SHARED_NOTES].load(Relaxed) > shared_before, "the shared notings ran");
         assert!(PORT7[P7_SKIPPED].load(Relaxed) > skipped_before, "needless takings alone were left out");
+        title_memory_freed(at, 0);
         // SAFETY: the reservation made above.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
@@ -10960,7 +10961,7 @@ mod rearm_tests {
         );
         assert_eq!(hole_info.State, MEM_RESERVE);
 
-        // 1. 整段查询应裁去前后共 8 页 `COLD_CLEAN`（中间 `[6..8)` 仅 2 页 `< 4` 不切开），且 `asked`/`writes` 无缝覆盖整段。
+        // 1. 整段查询应裁去前后共 8 页 `COLD_CLEAN`（中间 `[6..8)` 仅 2 页 `< COLD_SPLIT_MIN_GAP` 不切开），且 `asked`/`writes` 无缝覆盖整段。
         TEST_COLD_TRIMMED_PAGES.with(|c| c.set(0));
         TEST_COLD_HITS.with(|c| c.set(0));
         ask_once(&[(base, base + 14 * PAGE)]);
@@ -12316,7 +12317,9 @@ mod wave10_tests {
     fn cold_watch_split_cold_clean_gaps_skips_middle_and_catches_mid_submit_write() {
         let _serial = TEST_ASK_ONCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        // 1. 位图级 `split_cold_clean_gaps_in` 边界与跨 64 位字验证。
+        // 1. 位图级 `split_cold_clean_gaps_in` 边界与跨 64 位字验证（门槛锁定 8 MiB = 128 页，与 `AHEAD_GAP` 对齐）。
+        assert_eq!(COLD_SPLIT_MIN_GAP, AHEAD_GAP);
+        assert_eq!(COLD_SPLIT_MIN_GAP * PAGE, 8 << 20);
         let bits = Bits::new();
         // 全冷 -> 空输出。
         bits.set_range(10, 20);
@@ -12324,93 +12327,125 @@ mod wave10_tests {
         assert_eq!(split_cold_clean_gaps_in(&bits, 10, 20, COLD_SPLIT_MIN_GAP, &mut out), 10);
         assert!(out.is_empty());
 
-        // 内部仅 3 页冷洞（< 4）不切分。
-        bits.clear_range(10, 20);
-        bits.set_range(12, 15);
+        // 内部仅 127 页冷洞（< COLD_SPLIT_MIN_GAP）不切分。
+        bits.clear_range(10, 150);
+        bits.set_range(12, 139);
         out.clear();
-        assert_eq!(split_cold_clean_gaps_in(&bits, 10, 20, COLD_SPLIT_MIN_GAP, &mut out), 0);
-        assert_eq!(out, vec![(10, 20)]);
+        assert_eq!(split_cold_clean_gaps_in(&bits, 10, 150, COLD_SPLIT_MIN_GAP, &mut out), 0);
+        assert_eq!(out, vec![(10, 150)]);
 
-        // 内部 4 页冷洞（== 4）+ 两端冷页（各 1 页）精准裁切。
+        // 内部 128 页冷洞（== COLD_SPLIT_MIN_GAP）+ 两端冷页（各 1 页）精准裁切。
+        bits.clear_range(10, 150);
         bits.set(10);
-        bits.set_range(12, 16);
-        bits.set(19);
+        bits.set_range(12, 140);
+        bits.set(141);
         out.clear();
-        assert_eq!(split_cold_clean_gaps_in(&bits, 10, 20, COLD_SPLIT_MIN_GAP, &mut out), 6);
-        assert_eq!(out, vec![(11, 12), (16, 19)]);
+        assert_eq!(split_cold_clean_gaps_in(&bits, 10, 142, COLD_SPLIT_MIN_GAP, &mut out), 130);
+        assert_eq!(out, vec![(11, 12), (140, 141)]);
 
-        // 跨 64 位字边界（62..66，恰好 4 页）与跨多个完整 64 位字（70..210，140 页）同时切分。
+        // 同区间内 4 页小冷洞（62..66，`< 128`）保持合拢不切碎，仅切开跨多个 64 位字的大冷洞（70..210，140 页）。
+        bits.clear_range(0, 256);
         bits.set_range(62, 66);
         bits.set_range(70, 210);
         out.clear();
-        assert_eq!(split_cold_clean_gaps_in(&bits, 60, 215, COLD_SPLIT_MIN_GAP, &mut out), 144);
-        assert_eq!(out, vec![(60, 62), (66, 70), (210, 215)]);
+        assert_eq!(split_cold_clean_gaps_in(&bits, 60, 215, COLD_SPLIT_MIN_GAP, &mut out), 140);
+        assert_eq!(out, vec![(60, 70), (210, 215)]);
+
+        // 跨 3 个 64 位字边界的恰好 128 页冷洞（62..190）精准切分。
+        bits.clear_range(0, 256);
+        bits.set_range(62, 190);
+        out.clear();
+        assert_eq!(split_cold_clean_gaps_in(&bits, 60, 200, COLD_SPLIT_MIN_GAP, &mut out), 128);
+        assert_eq!(out, vec![(60, 62), (190, 200)]);
 
         // 重叠原始区间切分后的乱序/包含子段由 `normalize_page_spans` 原地归一。
         let mut messy = vec![(0, 4), (10, 12), (2, 4), (10, 20)];
         normalize_page_spans(&mut messy);
         assert_eq!(messy, vec![(0, 4), (10, 20)]);
 
-        // 2. 端到端真实 `MEM_WRITE_WATCH` 16 页缓冲：两端活跃、中间 14 页 `COLD_CLEAN`，
-        //    `ask_once` 切开并仅把两端写入 `j.ahead`，跳过中段冷洞，且提交中写冷中段仍零漏报。
+        // 2. 端到端真实 `MEM_WRITE_WATCH` 130 页（8.125 MiB）缓冲：两端活跃、中间 128 页 `COLD_CLEAN`，
+        //    `ask_once` 仅在大冷洞（>= 8 MiB）处切开并跳过冷中段，且提交中写冷中段仍零漏报；
+        //    当冷中段被单块写入拆为两段 `< 8 MiB` 小冷洞后，下次 `ask_once` 不再切碎 `GetWriteWatch`。
+        const TOTAL_PAGES: usize = COLD_SPLIT_MIN_GAP + 2;
         // SAFETY: 独立测试分配并在末尾释放。
         let base = unsafe {
             VirtualAlloc(
                 std::ptr::null(),
-                16 * PAGE,
+                TOTAL_PAGES * PAGE,
                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                 PAGE_READWRITE,
             )
         } as usize;
         assert!(base != 0 && base.is_multiple_of(PAGE));
+        // 清理可能由先前未调 `title_memory_freed` 的旧单测遗留于复用虚址上的冷追踪状态。
+        title_memory_freed(base, TOTAL_PAGES * PAGE);
         // SAFETY: 已提交内存。
-        unsafe { std::ptr::write_bytes(base as *mut u8, 0x5C, 16 * PAGE) };
-        ask_once(&[(base, base + 16 * PAGE)]);
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0x5C, TOTAL_PAGES * PAGE) };
+        ask_once(&[(base, base + TOTAL_PAGES * PAGE)]);
         ask_once_end();
         for _ in 0..COLD_STREAK_THRESHOLD {
-            ask_once(&[(base, base + 16 * PAGE)]);
+            ask_once(&[(base, base + TOTAL_PAGES * PAGE)]);
             ask_once_end();
         }
         let b0 = base / PAGE;
-        assert!(COLD_CLEAN.all(b0, b0 + 16));
+        assert!(COLD_CLEAN.all(b0, b0 + TOTAL_PAGES));
 
-        // 仅写入两端 `b0` 与 `b0 + 15`，使中间 `[b0 + 1, b0 + 15)`（14 页 >= 4）继续保持 `COLD_CLEAN`。
+        // 仅写入两端 `b0` 与 `b0 + 129`，使中间 `[b0 + 1, b0 + 129)`（128 页 == COLD_SPLIT_MIN_GAP）继续保持 `COLD_CLEAN`。
         // SAFETY: 已提交内存。
         unsafe {
             ((base + 32) as *mut u32).write_volatile(0xAA01);
-            ((base + 15 * PAGE + 32) as *mut u32).write_volatile(0xAA02);
+            ((base + (TOTAL_PAGES - 1) * PAGE + 32) as *mut u32).write_volatile(0xAA02);
         }
-        assert!(!COLD_ARMED.any(b0, b0 + 1) && !COLD_ARMED.any(b0 + 15, b0 + 16));
-        assert!(COLD_CLEAN.all(b0 + 1, b0 + 15));
+        assert!(!COLD_ARMED.any(b0, b0 + 1) && !COLD_ARMED.any(b0 + TOTAL_PAGES - 1, b0 + TOTAL_PAGES));
+        assert!(COLD_CLEAN.all(b0 + 1, b0 + TOTAL_PAGES - 1));
 
         TEST_COLD_TRIMMED_PAGES.with(|c| c.set(0));
-        ask_once(&[(base, base + 16 * PAGE)]);
+        ask_once(&[(base, base + TOTAL_PAGES * PAGE)]);
         assert_eq!(
             TEST_COLD_TRIMMED_PAGES.with(std::cell::Cell::get),
-            14,
-            "中段 14 页 COLD_CLEAN 必须被 O(1) 跳过"
+            COLD_SPLIT_MIN_GAP as u64,
+            "中段 128 页（8 MiB）COLD_CLEAN 大冷洞必须被 O(1) 跳过"
         );
         {
             let j = journal();
             assert_eq!(
                 j.ahead.ranges,
-                vec![(b0, b0 + 1), (b0 + 15, b0 + 16)],
-                "plan_watched_runs 不得跨中段冷洞重新合并回整段 GetWriteWatch"
+                vec![(b0, b0 + 1), (b0 + TOTAL_PAGES - 1, b0 + TOTAL_PAGES)],
+                "plan_watched_runs 不得跨 >= 8 MiB 中段冷洞重新合并回整段 GetWriteWatch"
             );
         }
-        assert!(asked(base, base + 16 * PAGE).is_some());
-        let (before_mid, _) = writes(base, base + 16 * PAGE, false).expect("split ahead+cold covered");
+        assert!(asked(base, base + TOTAL_PAGES * PAGE).is_some());
+        let (before_mid, _) = writes(base, base + TOTAL_PAGES * PAGE, false).expect("split ahead+cold covered");
 
-        // 提交进行中写入中段冷页 `b0 + 7`：单块裂变解封且 `writes` 立刻捕获，不漏写。
+        // 提交进行中写入中段冷页 `b0 + 64`：单块裂变解封且 `writes` 立刻捕获，不漏写。
         // SAFETY: 已提交内存。
-        unsafe { ((base + 7 * PAGE + 128) as *mut u32).write_volatile(0x7777_8888) };
-        assert!(!COLD_ARMED.any(b0 + 7, b0 + 8));
-        assert!(COLD_CLEAN.all(b0 + 1, b0 + 7) && COLD_CLEAN.all(b0 + 8, b0 + 15));
-        let (_, written) = writes(base, base + 16 * PAGE, false).expect("mid-submit middle wake");
+        unsafe { ((base + 64 * PAGE + 128) as *mut u32).write_volatile(0x7777_8888) };
+        assert!(!COLD_ARMED.any(b0 + 64, b0 + 65));
+        assert!(COLD_CLEAN.all(b0 + 1, b0 + 64) && COLD_CLEAN.all(b0 + 65, b0 + TOTAL_PAGES - 1));
+        let (_, written) = writes(base, base + TOTAL_PAGES * PAGE, false).expect("mid-submit middle wake");
         assert!(
-            written.iter().any(|&(p, stamp)| p == b0 + 7 && stamp > before_mid),
+            written.iter().any(|&(p, stamp)| p == b0 + 64 && stamp > before_mid),
             "中段冷洞内提交期写入必须立即可见，零漏写"
         );
+        ask_once_end();
+
+        // 此时内部两个冷洞 `[1..64)`（63 页）与 `[65..129)`（64 页）均 `< COLD_SPLIT_MIN_GAP`，
+        // 下次整段 `ask_once` 不得切碎为多次 `GetWriteWatch`。
+        TEST_COLD_TRIMMED_PAGES.with(|c| c.set(0));
+        ask_once(&[(base, base + TOTAL_PAGES * PAGE)]);
+        assert_eq!(
+            TEST_COLD_TRIMMED_PAGES.with(std::cell::Cell::get),
+            0,
+            "小于 8 MiB 的中段冷洞不应被切分"
+        );
+        {
+            let j = journal();
+            assert_eq!(
+                j.ahead.ranges,
+                vec![(b0, b0 + TOTAL_PAGES)],
+                "小于 8 MiB 的中段冷洞应保留单一 GetWriteWatch 区间"
+            );
+        }
         ask_once_end();
 
         title_memory_freed(base, 0);

@@ -8514,23 +8514,14 @@ impl HostList {
             return;
         }
         let plan_front = closed_plan() && refresh_front();
-        match coming {
-            Some((at, coming)) => {
-                // 等待 `aside` 前先对已有 `deferred.copies` 前缀与纹理做 `list_front` 预热；
-                // `aside` 返回空集合时直接复用 `pre_front`，非空时拼接全部步骤后重建完整 `closed_front`。
-                let pre_front = if plan_front {
-                    let deferred = self.deferred();
-                    Some(list_front(&deferred.copies, wide_textures()))
-                } else {
-                    None
-                };
-                let found = {
-                    let _p2_aw = crate::phase2_prof::span(crate::phase2_prof::t::HB_ASIDE_WAIT);
-                    coming.wait()
-                };
+        if let Some((at, coming)) = coming {
+            let found = {
+                let _p2_aw = crate::phase2_prof::span(crate::phase2_prof::t::HB_ASIDE_WAIT);
+                coming.wait()
+            };
+            if !found.is_empty() || plan_front {
                 let mut deferred = self.deferred();
-                let had_found = !found.is_empty();
-                if had_found {
+                if !found.is_empty() {
                     let at = at.min(deferred.copies.len());
                     deferred.copies.splice(
                         at..at,
@@ -8539,21 +8530,14 @@ impl HostList {
                             .map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)),
                     );
                 }
+                // 待 `aside` 完成并拼接全部步骤后仅构建唯一一遍 `closed_front`，避免重复全量扫描 `deferred.copies`。
                 if plan_front {
-                    let front = if !had_found {
-                        pre_front.expect("pre_front initialized when plan_front")
-                    } else {
-                        list_front(&deferred.copies, wide_textures())
-                    };
-                    deferred.closed_front = Some(std::sync::Arc::new(front));
-                }
-            }
-            None => {
-                if plan_front {
-                    let mut deferred = self.deferred();
                     deferred.closed_front = Some(std::sync::Arc::new(list_front(&deferred.copies, wide_textures())));
                 }
             }
+        } else if plan_front {
+            let mut deferred = self.deferred();
+            deferred.closed_front = Some(std::sync::Arc::new(list_front(&deferred.copies, wide_textures())));
         }
     }
 

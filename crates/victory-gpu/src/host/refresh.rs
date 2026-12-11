@@ -24,6 +24,17 @@ fn wide_refresh() -> bool {
     })
 }
 
+/// 阶段 A 单遍融合规划启用 `wide_each` 并行调度的门槛（微批直接内联执行，免除自旋线程唤醒争核）。
+const PARALLEL_PLAN_MIN_GROUPS: usize = 12;
+const PARALLEL_PLAN_MIN_SPANS: usize = 96;
+
+#[inline]
+fn should_parallel_plan(wide_on: bool, group_count: usize, total_spans: usize) -> bool {
+    wide_on
+        && group_count >= 2
+        && (group_count >= PARALLEL_PLAN_MIN_GROUPS || total_spans >= PARALLEL_PLAN_MIN_SPANS)
+}
+
 fn wide_refresh_enabled(setting: Option<&str>, logical_cpus: Option<usize>) -> bool {
     match setting {
         Some("1") => true,
@@ -1698,9 +1709,9 @@ impl Batch {
             planned
         };
 
-        // 降低并行门槛：`front_groups >= 4` 或 `total_spans >= 16`（且至少 2 个副本）即启用并行单遍规划。
-        let parallel_plan =
-            wide_refresh() && front_groups.len() >= 2 && (front_groups.len() >= 4 || total_spans >= 16);
+        // 仅当副本数 `>= 12` 或总区间数 `>= 96`（且至少 2 个副本）时启用 `wide_each` 并行单遍规划；
+        // 小批直接在提交线程内联完成，避免微批频繁唤醒自旋工作线程与录制线程争核。
+        let parallel_plan = should_parallel_plan(wide_refresh(), front_groups.len(), total_spans);
         let planned_list: Vec<crate::shadow::PlannedRefresh> = if parallel_plan {
             let slots: Vec<SyncSlot<crate::shadow::PlannedRefresh>> = (0..front_groups.len())
                 .map(|_| SyncSlot(std::cell::UnsafeCell::new(None)))
@@ -3453,13 +3464,22 @@ mod batch_tests {
     /// 并验证融合单遍 `refresh_spans_grouped` 在二次调用时跳过全部干净副本、局部写后仅刷新脏副本。
     #[test]
     fn fused_refresh_spans_grouped_skips_clean_and_refreshes_dirty_single_pass() {
-        use super::{PlanScratch, Step, list_front_inner, merge_sorted_spans};
+        use super::{PlanScratch, Step, list_front_inner, merge_sorted_spans, should_parallel_plan};
         use crate::shadow::Shadow;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const BLOCK: usize = crate::watch::PAGE;
+        const GROUPS: usize = 12;
+
+        // 核验微批内联与并行规划门槛（`front_groups >= 12 || total_spans >= 96` 且 `>= 2` 副本）。
+        assert!(!should_parallel_plan(false, 12, 96));
+        assert!(!should_parallel_plan(true, 1, 128));
+        assert!(!should_parallel_plan(true, 4, 16));
+        assert!(!should_parallel_plan(true, 11, 95));
+        assert!(should_parallel_plan(true, 12, 12));
+        assert!(should_parallel_plan(true, 2, 96));
 
         // `merge_sorted_spans` 单区间合并与保空洞验证。
         let mut dst = Vec::new();
@@ -3470,8 +3490,8 @@ mod batch_tests {
         merge_sorted_spans(&mut dst, &[(0x10_0000, 0x10_1000)]);
         assert_eq!(dst, vec![(0x1000, 0x3000), (0x10_0000, 0x10_1000)]);
 
-        // SAFETY: 测试用 4 块写监视内存（触达 `front_groups.len() >= 4` 并行融合门槛）。
-        let regs: Vec<usize> = (0..4)
+        // SAFETY: 测试用 12 块写监视内存，同时覆盖小批（4 副本内联）与并行门槛（12 副本 `wide_each`）。
+        let regs: Vec<usize> = (0..GROUPS)
             .map(|_| unsafe {
                 let p = VirtualAlloc(
                     std::ptr::null(),
@@ -3484,8 +3504,8 @@ mod batch_tests {
                 p
             })
             .collect();
-        let mut bufs: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; BLOCK]).collect();
-        let shadows: Vec<Arc<Shadow>> = (0..4)
+        let mut bufs: Vec<Vec<u8>> = (0..GROUPS).map(|_| vec![0u8; BLOCK]).collect();
+        let shadows: Vec<Arc<Shadow>> = (0..GROUPS)
             .map(|i| Shadow::unbacked(regs[i] as u64, bufs[i].as_mut_ptr(), BLOCK as u64, false))
             .collect();
 
@@ -3504,14 +3524,21 @@ mod batch_tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].1, vec![(regs[0], regs[0] + BLOCK)]);
 
-        // 首次单遍融合刷新全部 4 个副本。
-        let mk_groups = || {
-            (0..4)
+        let mk_groups = |n: usize| {
+            (0..n)
                 .map(|i| (shadows[i].clone(), vec![(regs[i], regs[i] + BLOCK)]))
                 .collect::<Vec<_>>()
         };
+
+        // 先测微批内联路径（4 副本 `< 12`），再测并行路径（12 副本 `>= 12`）。
+        let mut batch_small = Batch::default();
+        batch_small.refresh_front_planned(1, mk_groups(4), Vec::new());
+        for buf in &bufs[..4] {
+            assert!(buf.iter().all(|&b| b == 0x33));
+        }
+
         let mut batch = Batch::default();
-        batch.refresh_front_planned(1, mk_groups(), Vec::new());
+        batch.refresh_front_planned(1, mk_groups(GROUPS), Vec::new());
         for buf in &bufs {
             assert!(buf.iter().all(|&b| b == 0x33));
         }
@@ -3521,7 +3548,7 @@ mod batch_tests {
         let mut all_skipped = false;
         for _ in 0..100 {
             crate::watch::ask_once(&ask_ranges);
-            all_skipped = (0..4).all(|i| {
+            all_skipped = (0..GROUPS).all(|i| {
                 let p = shadows[i].plan_refresh_if_changed(&[(regs[i], regs[i] + BLOCK)]);
                 p.skipped_spans == 1 && p.chunks.is_empty()
             });
@@ -3532,19 +3559,26 @@ mod batch_tests {
         }
         assert!(all_skipped, "未改写副本在 `ask_once` 下应全数命中单遍快跳");
 
-        // 未改写时二次 `refresh_front_planned` 保持数据不变。
+        // 未改写时二次 `refresh_front_planned`（12 副本并行路径）保持数据不变。
         let mut batch2 = Batch::default();
-        batch2.refresh_front_planned(1, mk_groups(), Vec::new());
+        batch2.refresh_front_planned(1, mk_groups(GROUPS), Vec::new());
         for buf in &bufs {
             assert!(buf.iter().all(|&b| b == 0x33));
         }
 
-        // 仅改写第 2 号副本的首字节，再走单遍融合刷新，仅第 2 号副本更新。
+        // 仅改写第 2 号（微批内联路径）与第 7 号（并行路径）副本首字节，验证精准刷新且不误伤其余副本。
         // SAFETY: 已提交测试内存。
         unsafe { (regs[2] as *mut u8).write_volatile(0x7E) };
         let mut batch3 = Batch::default();
-        batch3.refresh_front_planned(1, mk_groups(), Vec::new());
+        batch3.refresh_front_planned(1, mk_groups(4), Vec::new());
         assert_eq!(bufs[2][0], 0x7E);
+        assert_eq!(bufs[0][0], 0x33);
+
+        // SAFETY: 已提交测试内存。
+        unsafe { (regs[7] as *mut u8).write_volatile(0x6D) };
+        let mut batch4 = Batch::default();
+        batch4.refresh_front_planned(1, mk_groups(GROUPS), Vec::new());
+        assert_eq!(bufs[7][0], 0x6D);
         assert_eq!(bufs[0][0], 0x33);
 
         for reg in regs {

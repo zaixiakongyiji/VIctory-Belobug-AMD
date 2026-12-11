@@ -91,7 +91,9 @@ if ($Safe) {
     $settings.VICTORY_WC_NO_BACK = '1'; $settings.VICTORY_WC_KEEP_STORES = '1'
     $settings.VICTORY_CLOSED_PLAN = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_UP_QUEUE = '1'; $settings.VICTORY_LAND_SKIP = '1'
-    $settings.VICTORY_THIN = '1'; $settings.VICTORY_THIN_THREADS = '4'; $settings.VICTORY_LAND_THREADS = '2'
+    # >= 16 逻辑线程且 > 32 GiB RAM 主机默认 5 条薄列表翻译线程；6C/12T 或受限内存主机保持 4 条以守住基线余量。
+    $thinThreads = if ([Environment]::ProcessorCount -ge 16 -and -not $limitedHostRam) { '5' } else { '4' }
+    $settings.VICTORY_THIN = '1'; $settings.VICTORY_THIN_THREADS = $thinThreads; $settings.VICTORY_LAND_THREADS = '2'
     $settings.VICTORY_UPLOAD_AHEAD = '1'; $settings.VICTORY_JOIN_PARTS = '4'; $settings.VICTORY_HELPER_PRIORITY = '0'
     # Cap card buffers & loose windows so WDDM ~12.7 GB live budgets still leave ample headroom for the texture pool.
     $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'; $settings.VICTORY_CARD_BUFFERS_MB = '1536'

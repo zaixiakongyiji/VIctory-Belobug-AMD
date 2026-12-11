@@ -998,7 +998,14 @@ fn coalesce_resolve_queries(
     count
 }
 
-/// 释放块级 `List::state` 守卫（自动刷出待合并刷新，必要时使目标缓存失效），防重入死锁。
+/// 冷路径获取块级 `List::state` 守卫，避免热循环中 20 余个分支反复内联加锁与计时代码膨胀 I-cache。
+#[cold]
+#[inline(never)]
+fn acquire_locked<'a>(list: This) -> Option<super::LockedState<'a>> {
+    super::LockedState::acquire(list)
+}
+
+/// 释放块级 `List::state` 守卫（必要时使目标缓存失效），防重入死锁。
 #[inline]
 fn release_locked(locked: &mut Option<super::LockedState<'_>>, invalidate_targets: bool) {
     if let Some(mut guard) = locked.take()
@@ -1013,12 +1020,12 @@ fn release_locked(locked: &mut Option<super::LockedState<'_>>, invalidate_target
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0u64, false);
     let mut skip = left();
-    // 块级持有 `List::state` 互斥锁：连续状态/绘制指令零重复加解锁，切入外部/同步/拷贝/屏障/重置/关闭前释放。
+    // 块级持有 `List::state` 互斥锁：连续状态/绘制指令零重复加解锁，切入需重入 `List::state` 的命令前释放。
     let mut locked: Option<super::LockedState<'_>> = None;
     macro_rules! with_locked {
         (|$host:ident, $state:ident| $body:block) => {{
             if locked.is_none() {
-                locked = super::LockedState::acquire(list);
+                locked = acquire_locked(list);
             }
             if let Some(guard) = locked.as_mut() {
                 let ($host, $state) = guard.parts();
@@ -1141,7 +1148,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 }
                 plain_op::EXECUTE_INDIRECT => {
                     if locked.is_none() {
-                        locked = super::LockedState::acquire(list);
+                        locked = acquire_locked(list);
                     }
                     let parts = locked.as_mut().map(super::LockedState::parts);
                     super::execute_indirect_locked(
@@ -1155,7 +1162,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     );
                 }
                 plain_op::RESOLVE_QUERIES => {
-                    release_locked(&mut locked, false);
+                    // `resolve_queries_resolved` 仅向 `deferred.writes` 登记查询回写，不触碰 `List::state`，保持锁跨过避免锁抖动。
                     let heap = This::unword(arg(w, 0));
                     let kind = u32::unword(arg(w, 1));
                     let first = u32::unword(arg(w, 2));
@@ -1271,7 +1278,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             UPLOAD => {
-                release_locked(&mut locked, false);
+                // `uploads` 与 `List::state` 锁域独立且不重入，无需释放块级状态守卫。
                 // SAFETY: made by `allocate_upload`, named once.
                 let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
                 // SAFETY: a list of ours.
@@ -1353,7 +1360,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 with_locked!(|h, s| { s.set_targets(h, &handles[..n], depth); });
             }
             CLEAR_RTV => {
-                release_locked(&mut locked, true);
+                // `clear_rtv` 不锁 `List::state`，直接就地作废目标态缓存并保持块级锁免重复加解锁与计时。
+                if let Some(guard) = locked.as_mut() {
+                    guard.invalidate_targets();
+                }
                 super::clear_rtv(
                     list,
                     w[1..].as_ptr() as u64,
@@ -1363,7 +1373,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             CLEAR_DSV => {
-                release_locked(&mut locked, true);
+                // `clear_dsv` 不锁 `List::state`，直接就地作废目标态缓存并保持块级锁免重复加解锁与计时。
+                if let Some(guard) = locked.as_mut() {
+                    guard.invalidate_targets();
+                }
                 super::clear_dsv(
                     list,
                     w[3..].as_ptr() as u64,

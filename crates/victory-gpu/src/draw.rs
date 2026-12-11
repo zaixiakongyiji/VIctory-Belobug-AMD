@@ -26,7 +26,7 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
 /// 256 槽紧凑位图（覆盖 `k < 256`，涵盖 `k = 86` 全局大表 0 的静态 SRV/纹理/物化槽位）。
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct SlotMask([u64; 4]);
 
 impl SlotMask {
@@ -753,29 +753,6 @@ impl Drop for DetachedTables {
     }
 }
 
-/// 待合并刷出的连续 `Step::Refresh` 区间项。
-struct PendingRefresh {
-    shadow: std::sync::Arc<crate::shadow::Shadow>,
-    start: u64,
-    end: u64,
-}
-
-#[inline]
-fn flush_pending_refreshes_vec(list: &HostList, key_rec_id: u64, pending: &mut Vec<PendingRefresh>) {
-    if pending.is_empty() {
-        return;
-    }
-    if key_rec_id == list.recording_id() {
-        for item in pending.drain(..) {
-            if item.end > item.start {
-                item.shadow.refresh(list, item.start, item.end - item.start);
-            }
-        }
-    } else {
-        pending.clear();
-    }
-}
-
 /// `TBL_DIRECT` 连续绘制表级快跳键：与 128-bit 客体描述符字指纹联合校验。
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct DirectTableKey {
@@ -860,8 +837,8 @@ impl Default for UavAllowCache {
     }
 }
 
-/// `FreshTable` 哈希键：将 `want_mask` 纳入键中防不同槽子集串表（非子集模式以空掩码区分）。
-type FreshTableKey = (usize, u32, SlotMask, u64, u64);
+/// `FreshTable` 哈希键：按 `(heap_ptr, n, h0, h1)` 跨 PSO 共享同一客体表，配合 `populated_mask` 惰性补槽。
+type FreshTableKey = (usize, u32, u64, u64);
 
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
@@ -878,10 +855,6 @@ pub(crate) struct State {
     heap_buffers_ready: (u64, usize, u64),
     /// `State` 级 `Step::Refresh` 无锁去重表（512 槽），按 `(recording_id, buf_epoch, shadow_ptr, address, clamped_len)` 精确对齐 `Deferred::refreshed`。
     refreshed_seen: Option<Box<[(u64, u64, usize, u64, u64)]>>,
-    /// 待合并连续 `Step::Refresh` 缓存批次键 `(recording_id, buf_epoch, gpu_write_gen)`。
-    pending_refreshes_key: (u64, u64, u64),
-    /// 待合并连续 `Step::Refresh` 区间队列（于 `Copy`/`Fill`/`GpuWrite`/`refreshes_coming`/`close`/块末刷出）。
-    pending_refreshes: Vec<PendingRefresh>,
     /// `prepare_for` 渲染目标与深度资源态跳检缓存 `(recording_id, write_epoch, depth_mode)`（`depth_mode == 0` 表示脏）。
     targets_clean_gen: (u64, u64, u8),
     /// `TBL_DIRECT` 连续绘制表级快跳环（16 槽）。
@@ -962,7 +935,7 @@ pub(crate) struct State {
     host_ib_valid: bool,
     host_heaps: [usize; 2],
     host_heaps_set: bool,
-    /// Tables made afresh in this list: `(heap_ptr, slot_count, want_mask, hash_lo, hash_hi)` → dynamic table cache.
+    /// Tables made afresh in this list: `(heap_ptr, slot_count, hash_lo, hash_hi)` → dynamic table cache.
     fresh_tables: std::collections::HashMap<FreshTableKey, FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Per-list 4 KiB page dedup for direct shadow CBV refreshes (`port_cbv`).
     cbv_refresh_epoch: (u64, u64),
@@ -1010,18 +983,13 @@ impl State {
     const DYNAMIC_KEPT_SEEN_SLOTS: usize = 512;
     const REFRESHED_SEEN_SLOTS: usize = 512;
 
-    /// 刷出 `State` 内已合并的连续 `Step::Refresh` 区间至 `list.defer_refresh`。
-    #[inline]
-    pub(crate) fn flush_pending_refreshes(&mut self, list: &HostList) {
-        flush_pending_refreshes_vec(list, self.pending_refreshes_key.0, &mut self.pending_refreshes);
-    }
+    /// 兼容 `list.rs` 刷新钩子：`refresh_shadow` 已直出 `Step::Refresh`，此处零开销空操作。
+    #[inline(always)]
+    pub(crate) fn flush_pending_refreshes(&mut self, _list: &HostList) {}
 
-    /// 丢弃尚未刷出的待合并刷新（仅在列表 `reset` 前调用）。
-    #[inline]
-    pub(crate) fn discard_pending_refreshes(&mut self) {
-        self.pending_refreshes.clear();
-        self.pending_refreshes_key = (0, 0, 0);
-    }
+    /// 兼容 `list.rs` 重置钩子：`refresh_shadow` 无待刷出缓冲队列，此处零开销空操作。
+    #[inline(always)]
+    pub(crate) fn discard_pending_refreshes(&mut self) {}
 
     /// 使 `prepare_for` 的渲染目标与深度资源态跳检缓存失效。
     #[inline]
@@ -1044,8 +1012,8 @@ impl State {
         allow
     }
 
-    /// 列表级 `Step::Refresh` 无锁去重与同 `(rec_id, buf_epoch, GPU_WRITE_GEN)` 连续区间合并：
-    /// 过滤重复请求并将同 `Shadow` 上相邻/重叠区间（含 4 KiB CBV 碎片页）归并为单段再延迟刷出，
+    /// 列表级 `Step::Refresh` 无锁去重：按 `(recording_id, buf_epoch, shadow_ptr, address, clamped_len)`
+    /// 过滤重复调用并即时写入 `list.defer_refresh`（消除二次缓冲扫描/克隆及 `LockedState::drop` 刷出开销），
     /// 100% 保留首次 `Step::Refresh`（含 `in_place` 副本，确保 `card_steps::copied_read` 行为不变）。
     #[inline]
     fn refresh_shadow(
@@ -1074,53 +1042,7 @@ impl State {
             return;
         }
         *entry = (rec_id, buf_ep, ptr, address, clamped);
-
-        let key = (rec_id, buf_ep, GPU_WRITE_GEN.get());
-        if !self.pending_refreshes.is_empty() && self.pending_refreshes_key != key {
-            self.flush_pending_refreshes(list);
-        }
-        self.pending_refreshes_key = key;
-
-        let mut new_start = address;
-        let mut new_end = address.saturating_add(clamped);
-        let mut merged_idx: Option<usize> = None;
-        let mut i = 0usize;
-        while i < self.pending_refreshes.len() {
-            let (item_ptr, item_start, item_end) = {
-                let item = &self.pending_refreshes[i];
-                (std::sync::Arc::as_ptr(&item.shadow) as usize, item.start, item.end)
-            };
-            if item_ptr == ptr && new_start <= item_end && new_end >= item_start {
-                if let Some(target) = merged_idx {
-                    let t = &mut self.pending_refreshes[target];
-                    t.start = t.start.min(item_start);
-                    t.end = t.end.max(item_end);
-                    new_start = t.start;
-                    new_end = t.end;
-                    self.pending_refreshes.swap_remove(i);
-                    continue;
-                } else {
-                    let item = &mut self.pending_refreshes[i];
-                    item.start = item_start.min(new_start);
-                    item.end = item_end.max(new_end);
-                    new_start = item.start;
-                    new_end = item.end;
-                    merged_idx = Some(i);
-                }
-            }
-            i += 1;
-        }
-        if merged_idx.is_none() {
-            if self.pending_refreshes.len() >= 64 {
-                self.flush_pending_refreshes(list);
-                self.pending_refreshes_key = key;
-            }
-            self.pending_refreshes.push(PendingRefresh {
-                shadow: shadow.clone(),
-                start: new_start,
-                end: new_end,
-            });
-        }
+        shadow.refresh(list, address, clamped);
     }
 
     /// 列表级动态槽 COM 资源去重保活：每列表首次出现的底层 COM 指针克隆一次存入 `dynamic_kept`，
@@ -1210,11 +1132,18 @@ impl State {
         self.fresh_tables.clear();
         self.cbv_pages.clear();
         self.cbv_refresh_epoch = (0, 0);
-        self.pending_refreshes.clear();
-        self.pending_refreshes_key = (0, 0, 0);
         self.targets_clean_gen = (0, 0, 0);
-        self.root_bind_cache = [[RootSlotBindCache::default(); 16]; 2];
-        self.stage_ud_cache = [[StageUserDataCache::default(); 2]; 2];
+        for side in &mut self.root_bind_cache {
+            for entry in side {
+                entry.kind = 0;
+            }
+        }
+        for side in &mut self.stage_ud_cache {
+            for ud in side {
+                ud.valid = false;
+                ud.dirty = u64::MAX;
+            }
+        }
         self.root_arg_dirty = [u64::MAX; 2];
         self.scratch_base = (0, 0);
         self.heap_buffers_ready = (0, 0, 0);
@@ -1256,11 +1185,18 @@ impl State {
         self.fresh_tables.clear();
         self.cbv_pages.clear();
         self.cbv_refresh_epoch = (0, 0);
-        self.pending_refreshes.clear();
-        self.pending_refreshes_key = (0, 0, 0);
         self.targets_clean_gen = (0, 0, 0);
-        self.root_bind_cache = [[RootSlotBindCache::default(); 16]; 2];
-        self.stage_ud_cache = [[StageUserDataCache::default(); 2]; 2];
+        for side in &mut self.root_bind_cache {
+            for entry in side {
+                entry.kind = 0;
+            }
+        }
+        for side in &mut self.stage_ud_cache {
+            for ud in side {
+                ud.valid = false;
+                ud.dirty = u64::MAX;
+            }
+        }
         self.root_arg_dirty = [u64::MAX; 2];
         self.scratch_base = (0, 0);
         self.heap_buffers_ready = (0, 0, 0);
@@ -3320,8 +3256,6 @@ impl State {
             heaps_cached,
             heap_buffers_ready,
             refreshed_seen: _,
-            pending_refreshes_key,
-            pending_refreshes,
             targets_clean_gen,
             direct_ready_ring: _,
             direct_ready_next,
@@ -3383,8 +3317,6 @@ impl State {
         *heaps = [0; 2];
         *heaps_cached = [None; 2];
         *heap_buffers_ready = (0, 0, 0);
-        *pending_refreshes_key = (0, 0, 0);
-        pending_refreshes.clear();
         *targets_clean_gen = (0, 0, 0);
         *direct_ready_next = 0;
         *direct_table_gen = direct_table_gen.wrapping_add(1);
@@ -3480,7 +3412,9 @@ impl State {
                     ud.valid = false;
                     ud.dirty = u64::MAX;
                 }
-                self.root_bind_cache[c] = [RootSlotBindCache::default(); 16];
+                for entry in &mut self.root_bind_cache[c] {
+                    entry.kind = 0;
+                }
             }
             None => {
                 self.host_roots = [0; 2];
@@ -3497,7 +3431,11 @@ impl State {
                         ud.dirty = u64::MAX;
                     }
                 }
-                self.root_bind_cache = [[RootSlotBindCache::default(); 16]; 2];
+                for side in &mut self.root_bind_cache {
+                    for entry in side {
+                        entry.kind = 0;
+                    }
+                }
             }
         }
     }
@@ -4140,7 +4078,6 @@ impl State {
             crate::book::root(gpu, len);
             return Some(gpu);
         }
-        self.flush_pending_refreshes(list);
         list.fill_scratch(address as *const u8, len)
     }
 
@@ -4460,7 +4397,6 @@ impl State {
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
-                self.flush_pending_refreshes(list);
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
@@ -4798,7 +4734,6 @@ impl State {
             let len = s.left(a).min(limit);
             this.refresh_shadow(list, s, a, len);
             if writes {
-                this.flush_pending_refreshes(list);
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline_id);
                 s.gpu_writes(list, a, len);
@@ -5112,7 +5047,6 @@ impl State {
         };
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
-        self.flush_pending_refreshes(list);
         if crate::host::aside::on() {
             Self::kick_heap_buffers_aside(list, heap, host, gpu, frame, per_heap);
         } else {
@@ -5212,7 +5146,6 @@ impl State {
             ) && let Some(pass) = HeapPass::begin(claim_slot, frame)
             {
                 let kick_started = std::time::Instant::now();
-                self.flush_pending_refreshes(list);
                 Self::kick_heap_buffers_aside(list, heap, host, gpu, frame, per_heap);
                 pass.finish();
                 HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -5966,7 +5899,6 @@ impl State {
             #[cfg(feature = "diagnostics")]
             if crate::book::on() && crate::pool::fresh(&texture) {
                 use windows::core::Interface;
-                self.flush_pending_refreshes(list);
                 let raw = texture.as_raw() as usize;
                 let asked = crate::host::submissions();
                 list.defer_host(move || {
@@ -6834,7 +6766,6 @@ impl State {
             return;
         };
         let slot = (heap_ptr, index);
-        self.flush_pending_refreshes(list);
         list.defer_constants(to, address as *const u8, size as usize, slot);
         let raw_ptr = buffer.as_raw() as usize;
         let base = if self.scratch_base.0 == raw_ptr {
@@ -7933,6 +7864,34 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            // 按内容 128 位指纹 `(heap_ptr, n, h0, h1)` 跨 PSO 共享同一客体表；128 槽栈缓存覆盖全局大表 0（`n = 87`）。
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            const CACHED_CAP: usize = 128;
+            let mut cached_words = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; CACHED_CAP];
+            let cached_len = (n as usize).min(CACHED_CAP);
+            let key: FreshTableKey = {
+                let _p2_thash = crate::phase2_prof::span(crate::phase2_prof::t::TBL_HASH);
+                let mut h = RecordHash::default();
+                for k in 0..n {
+                    let at = table + u64::from(k) * 32;
+                    // SAFETY: a descriptor slot in title memory.
+                    let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    if (k as usize) < CACHED_CAP {
+                        cached_words[k as usize].write(w);
+                    }
+                    h.add(w);
+                }
+                (heap_ptr, n, h.0, h.1)
+            };
+            let read_cached = |k: u32, byte_off: u64| -> [u32; 3] {
+                if (k as usize) < cached_len && byte_off == u64::from(k) * 32 {
+                    // SAFETY: 上方哈希循环已完整初始化 `0..cached_len` 的每个槽位。
+                    unsafe { cached_words[k as usize].assume_init() }
+                } else {
+                    // SAFETY: a descriptor slot in title memory.
+                    unsafe { ((table + byte_off) as *const [u32; 3]).read_unaligned() }
+                }
+            };
             let lazy_eligible = n <= SlotMask::CAP
                 && !group.has_high_used
                 && selected.iter().all(|&k| k < SlotMask::CAP);
@@ -7942,54 +7901,6 @@ impl State {
                     want_mask.set(k);
                 }
             }
-            let use_subset_hash = lazy_eligible && !want_mask.is_empty();
-            let key_mask = if use_subset_hash { want_mask } else { SlotMask::empty() };
-            // 按内容 128 位指纹 `(heap_ptr, n, want_mask, h0, h1)` 去重：
-            // `n <= 256` 子集模式仅哈希当前 PSO 实际读取的 `want_mask` 槽位，避免无关槽变动击穿 `FreshTable`；
-            // 同时将 `want_mask` 纳入键中杜绝不同槽子集串表。
-            let heap_ptr = std::ptr::from_ref(heap) as usize;
-            const CACHED_CAP: usize = 128;
-            let mut cached_words = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; CACHED_CAP];
-            let cached_len = (n as usize).min(CACHED_CAP);
-            let key: FreshTableKey = {
-                let _p2_thash = crate::phase2_prof::span(crate::phase2_prof::t::TBL_HASH);
-                let mut h = RecordHash::default();
-                if use_subset_hash {
-                    want_mask.for_each(|k| {
-                        debug_assert!(k < n);
-                        let at = table + u64::from(k) * 32;
-                        // SAFETY: `k < n` 且 `table + (n - 1) * 32` 已验证位于标题堆内。
-                        let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
-                        if (k as usize) < CACHED_CAP {
-                            cached_words[k as usize].write(w);
-                        }
-                        h.add(w);
-                    });
-                } else {
-                    for k in 0..n {
-                        let at = table + u64::from(k) * 32;
-                        // SAFETY: a descriptor slot in title memory.
-                        let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
-                        if (k as usize) < CACHED_CAP {
-                            cached_words[k as usize].write(w);
-                        }
-                        h.add(w);
-                    }
-                }
-                (heap_ptr, n, key_mask, h.0, h.1)
-            };
-            let read_cached = |k: u32, byte_off: u64| -> [u32; 3] {
-                if (k as usize) < cached_len
-                    && byte_off == u64::from(k) * 32
-                    && (!use_subset_hash || want_mask.contains(k))
-                {
-                    // SAFETY: 全量模式已初始化 `0..cached_len`，子集模式已初始化 `want_mask` 内对应 `k < cached_len` 槽位。
-                    unsafe { cached_words[k as usize].assume_init() }
-                } else {
-                    // SAFETY: a descriptor slot in title memory.
-                    unsafe { ((table + byte_off) as *const [u32; 3]).read_unaligned() }
-                }
-            };
             let plan_ptr = std::ptr::from_ref(plan) as usize;
             let plan_slot = (plan_ptr, slot);
             let reader = (plan_ptr, slot, plan.direct.len(), TESTED_DEPTH.get().0);
@@ -8188,11 +8099,6 @@ impl State {
                                     if let Some(sh) = shadow.upgrade()
                                         && !sh.is_invalidated()
                                     {
-                                        flush_pending_refreshes_vec(
-                                            list,
-                                            self.pending_refreshes_key.0,
-                                            &mut self.pending_refreshes,
-                                        );
                                         replay_buffer_uav(list, &sh, *address, *len);
                                     } else {
                                         uav_ok = false;
@@ -8966,7 +8872,6 @@ impl State {
                 let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
                 self.refresh_shadow(list, &sh, address, len);
                 if entry.kind == ResourceType::Uav {
-                    self.flush_pending_refreshes(list);
                     replay_buffer_uav(list, &sh, address, len);
                     Some((
                         Some(UavAction::Buffer {
@@ -9008,7 +8913,6 @@ impl State {
             crate::descriptor::host::ResolvedUse::Buffer { shadow, address, len } => {
                 self.refresh_shadow(list, shadow, *address, *len);
                 if kind == ResourceType::Uav {
-                    self.flush_pending_refreshes(list);
                     replay_buffer_uav(list, shadow, *address, *len);
                     return Some(UavAction::Buffer {
                         shadow: std::sync::Arc::downgrade(shadow),
@@ -9065,7 +8969,6 @@ impl State {
             is_buffer = true;
             self.refresh_shadow(list, &shadow, address, len);
             if kind == ResourceType::Uav {
-                self.flush_pending_refreshes(list);
                 replay_buffer_uav(list, &shadow, address, len);
                 uav_action = Some(UavAction::Buffer {
                     shadow: std::sync::Arc::downgrade(&shadow),
@@ -9296,7 +9199,6 @@ impl State {
             let n = rects as usize;
             let inputs = p.rect_inputs.clone();
             let (lo, hi) = (start as usize, end as usize);
-            self.flush_pending_refreshes(list);
             list.defer_host_read(from, n * 3 * stride, move || {
                 // The vertices are read through the kernel, at submission; in
                 // place only if that fails, with no change of mapping under
@@ -9577,7 +9479,6 @@ impl State {
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
-            self.flush_pending_refreshes(list);
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -9633,7 +9534,6 @@ impl State {
                     }
                     _ => (stride, max),
                 };
-                self.flush_pending_refreshes(list);
                 args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
@@ -11757,7 +11657,7 @@ mod tests {
         let mut ft = FreshTable::new_on_miss(8, 0x9999);
         ft.tex_mask.set(0);
         ft.tex_srv_epoch = 5;
-        state.fresh_tables.insert((0x8888, 4, super::SlotMask::empty(), 1, 2), ft);
+        state.fresh_tables.insert((0x8888, 4, 1, 2), ft);
         state.fenced = true;
         state.vb_dirty = true;
         state.ib_dirty = true;
@@ -11823,7 +11723,7 @@ mod tests {
             .get_or_insert_with(|| vec![DirectSrvEntry::default(); 1024].into_boxed_slice());
         let mut ft = FreshTable::new_on_miss(0, 0x2000);
         ft.tex_srv_epoch = 7;
-        state.fresh_tables.insert((0x1000, 2, super::SlotMask::empty(), 3, 4), ft);
+        state.fresh_tables.insert((0x1000, 2, 3, 4), ft);
         // 未注册测试堆址在 `release_dynamic_batch` 中被安全过滤，不解引用。
         state.dynamic.push((0xDEAD_BEEF, 0, 128));
         state.dynamic_slab = Some((0xDEAD_BEEF, 16, 112));
@@ -11975,7 +11875,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_refreshes_coalesce_adjacent_and_bridge_spans() {
+    fn refresh_shadow_dedups_directly_and_cbv_pages_coalesce_4k_runs() {
         use super::State;
 
         let Some(host) = crate::host::host() else {
@@ -11988,37 +11888,32 @@ mod tests {
         let sh = crate::shadow::Shadow::unbacked(addr_base, std::ptr::null_mut(), 0x1_0000, false);
         let mut st = State::default();
 
-        // 相邻 4 KiB 页应原地合并为单段；中间空洞后再补桥接页应归并为单段 [0x0000, 0x4000)。
-        st.refresh_shadow(&list, &sh, addr_base, 0x1000);
-        st.refresh_shadow(&list, &sh, addr_base + 0x1000, 0x1000);
-        assert_eq!(st.pending_refreshes.len(), 1);
-        assert_eq!(
-            (st.pending_refreshes[0].start, st.pending_refreshes[0].end),
-            (addr_base, addr_base + 0x2000)
-        );
-        st.refresh_shadow(&list, &sh, addr_base + 0x3000, 0x1000);
-        assert_eq!(st.pending_refreshes.len(), 2);
-        st.refresh_shadow(&list, &sh, addr_base + 0x2000, 0x1000);
-        assert_eq!(st.pending_refreshes.len(), 1);
-        assert_eq!(
-            (st.pending_refreshes[0].start, st.pending_refreshes[0].end),
-            (addr_base, addr_base + 0x4000)
-        );
+        // 零长度与越界请求直接返回，不分配 `refreshed_seen`。
+        st.refresh_shadow(&list, &sh, addr_base, 0);
+        st.refresh_shadow(&list, &sh, addr_base + 0x1_0000, 0x1000);
+        assert!(st.refreshed_seen.is_none());
 
-        // `flush_pending_refreshes` 刷空缓冲队列；`buf_epoch` 推进后下一次刷新触发新批次。
-        st.flush_pending_refreshes(&list);
-        assert!(st.pending_refreshes.is_empty());
-        st.refresh_shadow(&list, &sh, addr_base + 0x5000, 0x1000);
-        assert_eq!(st.pending_refreshes.len(), 1);
+        // 同 `(rec_id, buf_epoch, ptr, address, clamped)` 直出并登记无锁去重表；`buf_epoch` 推进后重新放行。
+        st.refresh_shadow(&list, &sh, addr_base, 0x1000);
+        st.refresh_shadow(&list, &sh, addr_base, 0x1000);
+        let rec_id = list.recording_id();
+        let ep0 = list.buf_epoch();
+        let ptr = std::sync::Arc::as_ptr(&sh) as usize;
+        assert!(st.refreshed_seen.as_ref().unwrap().contains(&(rec_id, ep0, ptr, addr_base, 0x1000)));
         list.changed_something();
-        st.refresh_shadow(&list, &sh, addr_base + 0x6000, 0x1000);
-        assert_eq!(st.pending_refreshes.len(), 1);
-        assert_eq!(
-            (st.pending_refreshes[0].start, st.pending_refreshes[0].end),
-            (addr_base + 0x6000, addr_base + 0x7000)
-        );
+        let ep1 = list.buf_epoch();
+        assert_ne!(ep0, ep1);
+        st.refresh_shadow(&list, &sh, addr_base, 0x1000);
+        assert!(st.refreshed_seen.as_ref().unwrap().contains(&(rec_id, ep1, ptr, addr_base, 0x1000)));
+
+        // `refresh_cbv_pages` 按 4 KiB 页去重并在同一 epoch 内覆盖相邻页。
+        st.refresh_cbv_pages(&list, &sh, addr_base + 0x2000, 0x1800);
+        st.refresh_cbv_pages(&list, &sh, addr_base + 0x2800, 0x1000);
+        assert_eq!(st.cbv_pages.len(), 2);
+        assert!(st.cbv_pages.contains(&(ptr, (addr_base + 0x2000) >> 12)));
+        assert!(st.cbv_pages.contains(&(ptr, (addr_base + 0x3000) >> 12)));
         st.flush_pending_refreshes(&list);
-        assert!(st.pending_refreshes.is_empty());
+        st.discard_pending_refreshes();
     }
 
     #[test]
@@ -12075,7 +11970,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_table_want_mask_key_isolates_subsets_and_ignores_unused_slots() {
+    fn fresh_table_key_shares_across_psos_with_lazy_slot_refill() {
         use super::{FreshTable, FreshTableKey, RecordHash, SlotMask, State};
 
         let mut words = [[0u32; 3]; 8];
@@ -12083,10 +11978,12 @@ mod tests {
         words[2] = [2, 20, 200];
         words[5] = [5, 50, 500];
 
-        let hash_subset = |table: &[[u32; 3]], mask: SlotMask| -> FreshTableKey {
+        let hash_full = |heap_ptr: usize, table: &[[u32; 3]]| -> FreshTableKey {
             let mut h = RecordHash::default();
-            mask.for_each(|k| h.add(table[k as usize]));
-            (0x1000usize, table.len() as u32, mask, h.0, h.1)
+            for &w in table {
+                h.add(w);
+            }
+            (heap_ptr, table.len() as u32, h.0, h.1)
         };
 
         let mut m_a = SlotMask::empty();
@@ -12094,28 +11991,41 @@ mod tests {
         m_a.set(2);
         let mut m_b = m_a;
         m_b.set(5);
+        let mut m_c = SlotMask::empty();
+        m_c.set(2);
+        m_c.set(5);
 
-        let k_a1 = hash_subset(&words, m_a);
-        // 修改 PSO A 未使用的槽位 1 与 5：子集键必须完全保持一致（避免击穿 `FreshTable`）。
-        words[1] = [9, 99, 999];
-        words[5] = [6, 60, 600];
-        let k_a2 = hash_subset(&words, m_a);
-        assert_eq!(k_a1, k_a2);
+        // 不同 `want_mask` 的多个 PSO 访问同一张客体表（`0..n` 相同）必须命中同一个 `FreshTable` 条目，
+        // 并通过 `populated_mask` 与 `want_mask.and_not(populated_mask)` 仅补齐新增槽位。
+        let key_pso_a = hash_full(0x1000, &words);
+        let key_pso_b = hash_full(0x1000, &words);
+        assert_eq!(key_pso_a, key_pso_b);
 
-        // 修改 PSO A 使用的槽位 2：哈希必须改变。
-        words[2] = [2, 21, 200];
-        let k_a3 = hash_subset(&words, m_a);
-        assert_ne!(k_a1, k_a3);
-
-        // 不同 `want_mask` 即使哈希偶然一致，键也因 `want_mask` 字段不同而严格隔离不串表。
-        let k_b = hash_subset(&words, m_b);
-        assert_ne!(k_a3, k_b);
         let mut st = State::default();
-        st.fresh_tables.insert(k_a3, FreshTable::new_on_miss(0, 0x2000));
-        assert!(st.fresh_tables.contains_key(&k_a3));
-        assert!(!st.fresh_tables.contains_key(&k_b));
-        let forged_same_hash: FreshTableKey = (k_a3.0, k_a3.1, m_b, k_a3.3, k_a3.4);
-        assert!(!st.fresh_tables.contains_key(&forged_same_hash));
+        let mut entry = FreshTable::new_on_miss(16, 0x2000);
+        entry.populated_mask = m_a;
+        entry.populated_all = false;
+        st.fresh_tables.insert(key_pso_a, entry);
+
+        let hit_b = st.fresh_tables.get_mut(&key_pso_b).expect("PSO B must share PSO A FreshTable");
+        let missing_b = m_b.and_not(hit_b.populated_mask);
+        let mut only_5 = SlotMask::empty();
+        only_5.set(5);
+        assert_eq!(missing_b, only_5);
+        hit_b.populated_mask.or_assign(missing_b);
+        assert!(m_b.is_subset_of(hit_b.populated_mask));
+
+        // 后续 PSO C 所需槽位 `{2, 5}` 已全部物化：直接零补槽命中。
+        let hit_c = st.fresh_tables.get(&key_pso_a).expect("PSO C must hit shared FreshTable");
+        assert!(m_c.and_not(hit_c.populated_mask).is_empty());
+
+        // `0..n` 中任意槽位原地改动、表长变化或堆指针变化都必须产生不同键，防串表或读脏。
+        words[5] = [6, 60, 600];
+        let key_mutated = hash_full(0x1000, &words);
+        assert_ne!(key_pso_a, key_mutated);
+        assert!(!st.fresh_tables.contains_key(&key_mutated));
+        assert_ne!(key_mutated, hash_full(0x1000, &words[..6]));
+        assert_ne!(key_mutated, hash_full(0x2000, &words));
     }
 
     #[test]

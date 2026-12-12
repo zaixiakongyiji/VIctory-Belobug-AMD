@@ -844,11 +844,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
             None
         },
         #[cfg(windows)]
-        state: {
-            let mut state = crate::draw::State::default();
-            state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
-        },
+        state: std::sync::Mutex::new(crate::draw::State::new_for_pipeline(pipeline)),
         #[cfg(windows)]
         earlier: Vec::new(),
         #[cfg(windows)]

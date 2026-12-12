@@ -273,13 +273,22 @@ enum InsertAction {
 
 struct ShardedMap<V> {
     shards: [std::sync::RwLock<crate::host::ByCopy<V>>; STAGING_SHARDS],
+    /// 本映射 64 分片当前条目总数的无锁原子镜像（按实例隔离，避免单测污染全局 `STAGING` 统计）。
+    kept: std::sync::atomic::AtomicU64,
 }
 
 impl<V> ShardedMap<V> {
     fn new() -> Self {
         Self {
             shards: std::array::from_fn(|_| std::sync::RwLock::new(crate::host::ByCopy::default())),
+            kept: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    #[inline]
+    fn len(&self) -> u64 {
+        self.kept.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline]
@@ -295,10 +304,15 @@ impl<V> ShardedMap<V> {
     }
 
     fn remove(&self, key: usize) -> Option<V> {
-        self.shard(key)
+        let removed = self
+            .shard(key)
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&key)
+            .remove(&key);
+        if removed.is_some() {
+            self.kept.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        removed
     }
 }
 
@@ -327,6 +341,7 @@ impl<V: Clone> ShardedMap<V> {
             };
         }
         map.insert(key, candidate.clone());
+        self.kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (candidate, None)
     }
 }
@@ -721,13 +736,7 @@ impl Drop for Staging {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
-    let kept = STAGING.get().map_or(0, |table| {
-        table
-            .shards
-            .iter()
-            .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).len() as u64)
-            .sum()
-    });
+    let kept = STAGING.get().map_or(0, ShardedMap::len);
     [STAGED[0].load(Relaxed), STAGED[1].load(Relaxed), kept]
 }
 
@@ -802,6 +811,9 @@ pub(crate) fn let_go_idle() {
             }
             keep
         });
+    }
+    if went > 0 {
+        table.kept.fetch_sub(went, Relaxed);
     }
     drop(dropped);
     if went > 0 {
@@ -1850,8 +1862,13 @@ const fn prerefresh_can_stamp_non_watched(guarded_hit: bool, hot: bool) -> bool 
 /// 关闭期异步纹理预刷有界工作池：非阻塞投递、弱引用保活零泄漏、工作后限缩 TLS 读缓冲。
 const PRE_REFRESH_QUEUE_CAP: usize = 64;
 
+struct PreRefreshState {
+    queue: std::collections::VecDeque<std::sync::Weak<Staging>>,
+    idle_workers: usize,
+}
+
 struct PreRefreshPool {
-    queue: Mutex<std::collections::VecDeque<std::sync::Weak<Staging>>>,
+    state: Mutex<PreRefreshState>,
     wake: std::sync::Condvar,
 }
 
@@ -1860,7 +1877,10 @@ static PRE_REFRESH_POOL: std::sync::OnceLock<Arc<PreRefreshPool>> = std::sync::O
 fn pre_refresh_pool() -> &'static Arc<PreRefreshPool> {
     PRE_REFRESH_POOL.get_or_init(|| {
         let pool = Arc::new(PreRefreshPool {
-            queue: Mutex::new(std::collections::VecDeque::with_capacity(PRE_REFRESH_QUEUE_CAP)),
+            state: Mutex::new(PreRefreshState {
+                queue: std::collections::VecDeque::with_capacity(PRE_REFRESH_QUEUE_CAP),
+                idle_workers: 0,
+            }),
             wake: std::sync::Condvar::new(),
         });
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -1876,14 +1896,25 @@ fn pre_refresh_pool() -> &'static Arc<PreRefreshPool> {
 }
 
 fn pre_refresh_worker(pool: Arc<PreRefreshPool>) {
+    // 后台纹理预刷线程固定低优先级，严防抢占提交、录制及游戏主线程。
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: 仅调整当前后台预刷线程优先级。
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
     loop {
         let weak = {
-            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(w) = q.pop_front() {
+                if let Some(w) = st.queue.pop_front() {
                     break w;
                 }
-                q = pool.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                st.idle_workers += 1;
+                st = pool.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                st.idle_workers -= 1;
             }
         };
         let Some(staging) = weak.upgrade() else {
@@ -1953,7 +1984,7 @@ pub(crate) fn enqueue_pre_refresh(staged: &[Arc<Staging>]) {
         return;
     }
     let pool = pre_refresh_pool();
-    let Ok(mut q) = pool.queue.try_lock() else {
+    let Ok(mut st) = pool.state.try_lock() else {
         for s in claimed {
             s.pre_queued
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -1962,19 +1993,18 @@ pub(crate) fn enqueue_pre_refresh(staged: &[Arc<Staging>]) {
     };
     let mut pushed = 0usize;
     for s in claimed {
-        if q.len() >= PRE_REFRESH_QUEUE_CAP {
+        if st.queue.len() >= PRE_REFRESH_QUEUE_CAP {
             s.pre_queued
                 .store(false, std::sync::atomic::Ordering::Release);
             continue;
         }
-        q.push_back(Arc::downgrade(s));
+        st.queue.push_back(Arc::downgrade(s));
         pushed += 1;
     }
-    drop(q);
-    if pushed == 1 {
+    let wake_count = pushed.min(st.idle_workers);
+    drop(st);
+    for _ in 0..wake_count {
         pool.wake.notify_one();
-    } else if pushed > 1 {
-        pool.wake.notify_all();
     }
 }
 
@@ -3684,10 +3714,12 @@ mod card_write_tests {
         assert_eq!(ret.serial, 6);
         assert!(prev.is_none());
         assert_eq!(table.get_cloned(key).unwrap().serial, 7);
+        assert_eq!(table.len(), 1);
 
         // 移除后表内清空，同时核验 `take_staged_info` 空指针快退安全。
         assert_eq!(table.remove(key).unwrap().serial, 7);
         assert!(!table.contains(key));
+        assert_eq!(table.len(), 0);
         assert_eq!(take_staged_info(std::ptr::null_mut(), false, true), None);
     }
 

@@ -252,8 +252,7 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
-            WORK.notify_one();
+            push_ready(recording.clone());
         }
     }
 
@@ -271,7 +270,49 @@ impl Front {
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// 全局单调录制序号与 `READY` 队列中最小活跃 `id` 原子镜像（用于队首优先派发与合作让出）。
+static NEXT_RECORDING_ID: AtomicU64 = AtomicU64::new(1);
+static READY_MIN_ID: AtomicU64 = AtomicU64::new(u64::MAX);
 static WORK: Condvar = Condvar::new();
+/// 非队首列表连续执行多少块后检测是否存在更早队首列表待处理并合作让出重排。
+const YIELD_CHUNKS: usize = 4;
+
+fn push_ready_into(ready: &mut VecDeque<Arc<Recording>>, min_id: &AtomicU64, recording: Arc<Recording>) {
+    let id = recording.id;
+    ready.push_back(recording);
+    min_id.fetch_min(id, Release);
+}
+
+fn push_ready(recording: Arc<Recording>) {
+    {
+        let mut ready = held(&READY);
+        push_ready_into(&mut ready, &READY_MIN_ID, recording);
+    }
+    WORK.notify_one();
+}
+
+/// 从待翻译队列中取出 `id` 最小的队首录制并同步更新 `min_id` 镜像，避免远期列表饿死队首提交关键路径。
+fn pop_lowest_ready(
+    ready: &mut VecDeque<Arc<Recording>>,
+    min_id: &AtomicU64,
+) -> Option<Arc<Recording>> {
+    if ready.is_empty() {
+        min_id.store(u64::MAX, Release);
+        return None;
+    }
+    let (best_idx, _) = ready.iter().enumerate().min_by_key(|(_, r)| r.id)?;
+    let picked = ready.swap_remove_back(best_idx)?;
+    let next_min = ready.iter().map(|r| r.id).min().unwrap_or(u64::MAX);
+    min_id.store(next_min, Release);
+    Some(picked)
+}
+
+/// `<= 16` 逻辑核默认 4 条薄列表录制线程（压低热锁与驱动跨核争用），`> 16` 逻辑核维持 8 条；
+/// 显式设置 `VICTORY_THIN_THREADS` 时完整保留用户覆盖空间。
+#[inline]
+fn default_thin_threads(logical_cpus: usize) -> usize {
+    if logical_cpus <= 16 { 4 } else { 8 }
+}
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 const BACKS_MOST: usize = 512;
@@ -312,7 +353,7 @@ impl Drop for WorkPermit {
         if self.0 {
             let mut active = ACTIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
             *active = active.saturating_sub(1);
-            WORKER_DONE.notify_all();
+            WORKER_DONE.notify_one();
         }
     }
 }
@@ -341,6 +382,7 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
+    id: u64,
     kind: u32,
     inner: Mutex<Inner>,
     /// Translated to its end.
@@ -367,6 +409,7 @@ struct Inner {
 impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
+            id: NEXT_RECORDING_ID.fetch_add(1, Relaxed),
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
@@ -393,7 +436,7 @@ impl Recording {
     }
 
     /// Translates what there is.
-    fn run(&self) {
+    fn run(self: &Arc<Self>) {
         /// 退出 `Recording::run` 时一次性合并刷出 `STATS[0..3]`，减少多轮块循环的跨核原子写争用（`#511`）。
         struct StatsFlush {
             calls: u64,
@@ -402,6 +445,8 @@ impl Recording {
         }
         impl Drop for StatsFlush {
             fn drop(&mut self) {
+                // 无论正常退出、协作让出还是 panic unwind，均立即释放 TLS 中缓存的 `ID3D12GraphicsCommandList7` 强引用。
+                crate::indirect::batch::clear_list7_cache();
                 if self.calls != 0 {
                     STATS[0].fetch_add(self.calls, Relaxed);
                 }
@@ -417,8 +462,10 @@ impl Recording {
         let mut back: This = std::ptr::null();
         let mut batch = WORKER_BATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         let mut stats = StatsFlush { calls: 0, micros: 0, closed: 0 };
+        let mut chunks_this_turn = 0usize;
         loop {
             batch.clear();
+            let mut yield_now = false;
             let need_back = {
                 let mut inner = held(&self.inner);
                 if inner.chunks.is_empty() {
@@ -429,12 +476,35 @@ impl Recording {
                     WORKER_BATCH.with(|cell| *cell.borrow_mut() = batch);
                     return;
                 }
-                batch.extend(inner.chunks.drain(..));
-                if back.is_null() {
-                    back = inner.back as This;
+                let higher_waiting = !self.abandoned.load(Acquire)
+                    && !inner.waiting_for_back
+                    && READY_MIN_ID.load(Acquire) < self.id;
+                if higher_waiting {
+                    if chunks_this_turn >= YIELD_CHUNKS {
+                        // 保持 `inner.scheduled = true` 并重回 `READY`，确保不会漏调或并发双跑。
+                        yield_now = true;
+                        false
+                    } else {
+                        let take = (YIELD_CHUNKS - chunks_this_turn).min(inner.chunks.len());
+                        batch.extend(inner.chunks.drain(..take));
+                        if back.is_null() {
+                            back = inner.back as This;
+                        }
+                        back.is_null()
+                    }
+                } else {
+                    batch.extend(inner.chunks.drain(..));
+                    if back.is_null() {
+                        back = inner.back as This;
+                    }
+                    back.is_null()
                 }
-                back.is_null()
             };
+            if yield_now {
+                WORKER_BATCH.with(|cell| *cell.borrow_mut() = batch);
+                push_ready(self.clone());
+                return;
+            }
             let _permit = WorkPermit::acquire();
             if need_back {
                 if crate::host::emergency_pressure()
@@ -458,6 +528,7 @@ impl Recording {
                     }
                 }
             }
+            chunks_this_turn += batch.len();
             stats.calls += total_calls;
             stats.micros += began.elapsed().as_micros() as u64;
             if closed {
@@ -481,8 +552,20 @@ impl Recording {
                     return;
                 }
             } else {
-                let mut inner = held(&self.inner);
-                inner.kept.append(&mut batch);
+                let should_yield = {
+                    let mut inner = held(&self.inner);
+                    inner.kept.append(&mut batch);
+                    !inner.chunks.is_empty()
+                        && chunks_this_turn >= YIELD_CHUNKS
+                        && !self.abandoned.load(Acquire)
+                        && !inner.waiting_for_back
+                        && READY_MIN_ID.load(Acquire) < self.id
+                };
+                if should_yield {
+                    WORKER_BATCH.with(|cell| *cell.borrow_mut() = batch);
+                    push_ready(self.clone());
+                    return;
+                }
             }
         }
     }
@@ -552,7 +635,12 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(8);
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| default_thin_threads(cpus))
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
@@ -561,7 +649,7 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        match pop_lowest_ready(&mut ready, &READY_MIN_ID) {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -1623,5 +1711,37 @@ mod tests {
         assert_eq!(merged2, 2);
         assert_eq!(calls2, 63);
         assert_eq!(idx2, 14);
+    }
+
+    #[test]
+    fn thin_default_threads_and_lowest_id_priority_queue() {
+        assert_eq!(default_thin_threads(8), 4);
+        assert_eq!(default_thin_threads(12), 4);
+        assert_eq!(default_thin_threads(16), 4);
+        assert_eq!(default_thin_threads(24), 8);
+        assert_eq!(default_thin_threads(32), 8);
+
+        let mut q = VecDeque::new();
+        let min_id = AtomicU64::new(u64::MAX);
+        let r1 = Arc::new(Recording::new(0));
+        let r2 = Arc::new(Recording::new(0));
+        let r3 = Arc::new(Recording::new(0));
+        assert!(r1.id < r2.id && r2.id < r3.id);
+
+        // 乱序入队后，队首最小 `id` 必须最先出队且 `min_id` 镜像精确同步。
+        push_ready_into(&mut q, &min_id, r3.clone());
+        assert_eq!(min_id.load(Acquire), r3.id);
+        push_ready_into(&mut q, &min_id, r1.clone());
+        assert_eq!(min_id.load(Acquire), r1.id);
+        push_ready_into(&mut q, &min_id, r2.clone());
+        assert_eq!(min_id.load(Acquire), r1.id);
+
+        assert_eq!(pop_lowest_ready(&mut q, &min_id).map(|r| r.id), Some(r1.id));
+        assert_eq!(min_id.load(Acquire), r2.id);
+        assert_eq!(pop_lowest_ready(&mut q, &min_id).map(|r| r.id), Some(r2.id));
+        assert_eq!(min_id.load(Acquire), r3.id);
+        assert_eq!(pop_lowest_ready(&mut q, &min_id).map(|r| r.id), Some(r3.id));
+        assert_eq!(min_id.load(Acquire), u64::MAX);
+        assert!(pop_lowest_ready(&mut q, &min_id).is_none());
     }
 }

@@ -11,6 +11,7 @@
 //! list's steps where the pass was begun.
 
 use super::*;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64};
 
@@ -18,6 +19,83 @@ use std::sync::atomic::{AtomicU8, AtomicU64};
 pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 
 type Work = Box<dyn FnOnce() -> Vec<Refresh> + Send>;
+type TailWork = Box<dyn FnOnce() + Send>;
+
+thread_local! {
+    /// 旁路任务执行期间登记的后置收尾任务：在 `Coming` 发布结果唤醒 `HostList::close` 之后再异步执行。
+    static PENDING_TAIL: RefCell<Option<TailWork>> = const { RefCell::new(None) };
+    /// 当前线程是否正在执行 `Coming` 任务闭包（避免同步直跑路径丢失收尾工作）。
+    static IN_COMING_WORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 在 `aside` 任务执行期间登记一个后置收尾闭包（如 `evict_dead_copies`、`watch::look_at_holes`）：
+/// 仅在发布结果并唤醒 `HostList::close` 之后，由 `victory-aside` 尾段空闲期执行；
+/// 若当前不在 `aside` 任务内（同步降级路径），则直接内联执行。
+pub(crate) fn defer_after_publish(tail: impl FnOnce() + Send + 'static) {
+    if IN_COMING_WORK.get() {
+        let prev = PENDING_TAIL.with(|slot| slot.borrow_mut().replace(Box::new(tail)));
+        if let Some(prev) = prev {
+            // 极罕见同轮多次登记时合并为顺次执行。
+            PENDING_TAIL.with(|slot| {
+                if let Some(cur) = slot.borrow_mut().take() {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        prev();
+                        cur();
+                    }));
+                }
+            });
+        }
+    } else {
+        tail();
+    }
+}
+
+fn take_pending_tail() -> Option<TailWork> {
+    PENDING_TAIL.with(|slot| slot.borrow_mut().take())
+}
+
+struct WorkScope;
+
+impl WorkScope {
+    fn enter() -> Self {
+        PENDING_TAIL.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        IN_COMING_WORK.set(true);
+        Self
+    }
+}
+
+impl Drop for WorkScope {
+    fn drop(&mut self) {
+        IN_COMING_WORK.set(false);
+    }
+}
+
+static ASIDE_QUEUE: OnceLock<Option<&'static Queue>> = OnceLock::new();
+
+fn aside_queue() -> Option<&'static Queue> {
+    *ASIDE_QUEUE.get_or_init(|| {
+        let queue: &'static Queue = Box::leak(Box::new(Queue::new()));
+        std::thread::Builder::new()
+            .name("victory-aside".into())
+            .spawn(move || {
+                crate::cores::keep_on_fast_cores("victory-aside");
+                // 强制保底 `ABOVE_NORMAL`，防止 `VICTORY_HELPER_PRIORITY=0` 下被普通后台线程抢占造成关闭等待。
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    // SAFETY: 仅提升当前 `victory-aside` 工作线程优先级。
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                }
+                queue.worker_loop();
+            })
+            .ok()
+            .map(|_| queue)
+    })
+}
 
 const STATE_PENDING: u8 = 0;
 const STATE_RUNNING: u8 = 1;
@@ -79,10 +157,12 @@ impl Coming {
         let found = match work {
             Some(work) => {
                 let _aside = crate::timeline::span("beside: the heap's views");
+                let _scope = WorkScope::enter();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default()
             }
             None => Vec::new(),
         };
+        let tail = take_pending_tail();
         let run_us = run_began.elapsed().as_micros() as u64;
         STATS[6].fetch_add(queue_us, Ordering::Relaxed);
         STATS[7].fetch_add(run_us, Ordering::Relaxed);
@@ -91,6 +171,10 @@ impl Coming {
         self.state.store(STATE_DONE, Ordering::Release);
         drop(slot);
         self.done.notify_all();
+        // 先唤醒 `HostList::close`，再在 `victory-aside` 尾段执行非阻塞维护工作（`evict_dead_copies`/`look_at_holes`）。
+        if let Some(tail) = tail {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(tail));
+        }
         true
     }
 
@@ -110,15 +194,25 @@ impl Coming {
         let found = match work {
             Some(work) => {
                 let _aside = crate::timeline::span("beside: the heap's views");
+                let _scope = WorkScope::enter();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default()
             }
             None => Vec::new(),
         };
+        let tail = take_pending_tail();
         // 在 `result` 锁下发布 `STATE_DONE` 并唤醒任何其他等待者，保证严格无遗漏唤醒。
         let _guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
         self.state.store(STATE_DONE, Ordering::Release);
         drop(_guard);
         self.done.notify_all();
+        // 内联抢占来自录制/关闭热线程：将尾段维护投递给 `victory-aside` 后台异步消化，避免堵住关闭路径。
+        if let Some(tail) = tail {
+            if let Some(queue) = ASIDE_QUEUE.get().copied().flatten() {
+                queue.push_tail(tail);
+            } else {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(tail));
+            }
+        }
         Some(found)
     }
 
@@ -189,8 +283,14 @@ pub(crate) fn on() -> bool {
 
 struct QueueState {
     jobs: VecDeque<std::sync::Arc<Coming>>,
+    tails: VecDeque<TailWork>,
     idle_workers: usize,
     stopped: bool,
+}
+
+enum NextItem {
+    Job(std::sync::Arc<Coming>),
+    Tail(TailWork),
 }
 
 struct Queue {
@@ -203,6 +303,7 @@ impl Queue {
         Queue {
             state: Mutex::new(QueueState {
                 jobs: VecDeque::new(),
+                tails: VecDeque::new(),
                 idle_workers: 0,
                 stopped: false,
             }),
@@ -211,10 +312,9 @@ impl Queue {
     }
 
     fn worker_loop(&self) {
-        // (The submitting thread waits for its pass at the lists' close.)
-        let mut priority = crate::cores::Priority::new();
+        // 线程启动时已强制保底 `ABOVE_NORMAL`（此处不再按 `VICTORY_HELPER_PRIORITY` 降回 `NORMAL`）。
         loop {
-            let task = {
+            let next = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     // 队首跳过已被等待方内联抢占的任务，直接推进到真正待执行的 FIFO 队头。
@@ -222,7 +322,10 @@ impl Queue {
                         state.jobs.pop_front();
                     }
                     if let Some(task) = state.jobs.pop_front() {
-                        break Some(task);
+                        break Some(NextItem::Job(task));
+                    }
+                    if let Some(tail) = state.tails.pop_front() {
+                        break Some(NextItem::Tail(tail));
                     }
                     if state.stopped {
                         break None;
@@ -232,11 +335,15 @@ impl Queue {
                     state.idle_workers -= 1;
                 }
             };
-            let Some(task) = task else {
-                break;
-            };
-            priority.keep();
-            let _ = task.run_if_pending();
+            match next {
+                Some(NextItem::Job(task)) => {
+                    let _ = task.run_if_pending();
+                }
+                Some(NextItem::Tail(tail)) => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(tail));
+                }
+                None => break,
+            }
         }
     }
 
@@ -244,6 +351,20 @@ impl Queue {
         let should_wake = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.jobs.push_back(coming);
+            state.idle_workers > 0
+        };
+        if should_wake {
+            self.wake.notify_one();
+        }
+    }
+
+    fn push_tail(&self, tail: TailWork) {
+        let should_wake = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // 尾段维护有界上限 8 条，避免堆积拖慢真实 `jobs`。
+            if state.tails.len() < 8 {
+                state.tails.push_back(tail);
+            }
             state.idle_workers > 0
         };
         if should_wake {
@@ -263,21 +384,9 @@ impl Queue {
 /// `work` begins on the thread for it, one after another (FIFO); here and now
 /// if there is no such thread.
 pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming> {
-    static QUEUE: OnceLock<Option<&'static Queue>> = OnceLock::new();
     let submitted = STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
     let coming = std::sync::Arc::new(Coming::new(Box::new(work)));
-    let queue = QUEUE.get_or_init(|| {
-        let queue: &'static Queue = Box::leak(Box::new(Queue::new()));
-        std::thread::Builder::new()
-            .name("victory-aside".into())
-            .spawn(move || {
-                crate::cores::keep_on_fast_cores("victory-aside");
-                queue.worker_loop();
-            })
-            .ok()
-            .map(|_| queue)
-    });
-    match queue {
+    match aside_queue() {
         Some(queue) => queue.push(coming.clone()),
         None => {
             let _ = coming.run_if_pending();
@@ -432,6 +541,53 @@ mod tests {
         for (i, hit) in counts.iter().enumerate() {
             assert_eq!(hit.load(Ordering::Acquire), 1, "job {i} must run exactly once");
         }
+
+        queue.stop();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn defer_after_publish_wakes_waiter_before_tail_finishes() {
+        let queue = std::sync::Arc::new(Queue::new());
+        let q_worker = queue.clone();
+        let worker = std::thread::spawn(move || q_worker.worker_loop());
+
+        let (work_started_tx, work_started_rx) = std::sync::mpsc::channel::<()>();
+        let (work_go_tx, work_go_rx) = std::sync::mpsc::channel::<()>();
+        let (tail_started_tx, tail_started_rx) = std::sync::mpsc::channel::<()>();
+        let (tail_go_tx, tail_go_rx) = std::sync::mpsc::channel::<()>();
+        let tail_done = std::sync::Arc::new(AtomicUsize::new(0));
+        let tail_done_ref = tail_done.clone();
+
+        let coming = std::sync::Arc::new(Coming::new(Box::new(move || {
+            let _ = work_started_tx.send(());
+            let _ = work_go_rx.recv();
+            defer_after_publish(move || {
+                let _ = tail_started_tx.send(());
+                let _ = tail_go_rx.recv();
+                tail_done_ref.fetch_add(1, Ordering::AcqRel);
+            });
+            Vec::new()
+        })));
+        queue.push(coming.clone());
+        // 等待后台 worker 实际开始执行主任务（避免被当前线程内联抢占），再放行并调用 `wait()`。
+        work_started_rx.recv().unwrap();
+        work_go_tx.send(()).unwrap();
+        // `wait()` 必须在尾段放行前即可返回，验证尾段已移出 `Coming` 阻塞边界。
+        assert!(coming.wait().is_empty());
+        tail_started_rx.recv().unwrap();
+        assert_eq!(tail_done.load(Ordering::Acquire), 0);
+        tail_go_tx.send(()).unwrap();
+        // 放行后再派发一个由 worker 执行的同步点任务确保尾段已执行完毕。
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let barrier = std::sync::Arc::new(Coming::new(Box::new(move || {
+            let _ = done_tx.send(());
+            Vec::new()
+        })));
+        queue.push(barrier.clone());
+        done_rx.recv().unwrap();
+        assert!(barrier.wait().is_empty());
+        assert_eq!(tail_done.load(Ordering::Acquire), 1);
 
         queue.stop();
         worker.join().unwrap();

@@ -429,7 +429,7 @@ fn early_budgets() -> (u64, u64) {
         let ms = |name: &str, default: u64| {
             std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
         };
-        (ms("VICTORY_EARLY_TEXTURES_MS", 12), ms("VICTORY_BAKE_TEXTURES_MS", 1500))
+        (ms("VICTORY_EARLY_TEXTURES_MS", 5), ms("VICTORY_BAKE_TEXTURES_MS", 1500))
     })
 }
 
@@ -824,8 +824,26 @@ struct StageUserDataCache {
     param: u32,
     dirty: u64,
     made_len: u8,
-    made_snap: [(u8, u32); 8],
+    made_snap: [(u8, u32); 16],
     valid: bool,
+}
+
+/// 按 `HostHeap` 64 槽块版本号缓存的 `FreshTable` 地址级快跳条目：
+/// 同列表内覆盖块版本号与 epoch 未变时直接复用 `FreshTableKey`，跳过 `0..n` 跨行读与 128 位哈希。
+#[derive(Clone, Copy, Default)]
+struct FreshAddrEntry {
+    state_gen: u64,
+    rec_id: u64,
+    buf_epoch: u64,
+    write_epoch: u64,
+    table_gen: u64,
+    heap_ptr: usize,
+    table: u64,
+    n: u32,
+    first_block: u32,
+    block_count: u8,
+    block_vers: [u64; 5],
+    key: FreshTableKey,
 }
 
 /// 按全局唯一单调 `Shadow::id()` 缓存 `ALLOW_UNORDERED_ACCESS` 标志，免除 `root_uav` 每次 `GetDesc()` COM 调用。
@@ -864,8 +882,15 @@ pub(crate) struct State {
     direct_table_gen: u64,
     /// Graphics/Compute 根参数槽脏位掩码（`slot < 64`）。
     root_arg_dirty: [u64; 2],
-    /// Graphics/Compute 各阶段 `stage.user_data` 脏位跳算缓存。
-    stage_ud_cache: [[StageUserDataCache; 2]; 2],
+    /// Graphics/Compute 各阶段 `stage.user_data` 脏位跳算缓存（覆盖 4 阶段 × 16 动态表）。
+    stage_ud_cache: [[StageUserDataCache; 4]; 2],
+    /// `FreshTable` 地址 + 64 槽块版本号快跳缓存（16 槽环，按 `reset_gen` O(1) 复位）。
+    fresh_addr_cache: [FreshAddrEntry; 16],
+    fresh_addr_next: u8,
+    /// 按裸 `ID3D12GraphicsCommandList` 指针缓存 `ID3D12GraphicsCommandList6`，免每笔 `DispatchMesh` 重复 `cast()`。
+    cached_list6: (usize, Option<ID3D12GraphicsCommandList6>),
+    /// 列表当前是否处于干净初始/已复位态（零修改、零动态槽）：满足时 `reset()`/`take_dynamic()` O(1) 短路。
+    recycled_clean: bool,
     /// Graphics/Compute 单槽根 CBV/SRV/只读 UAV 列表内绑定缓存。
     root_bind_cache: [[RootSlotBindCache; 16]; 2],
     /// `Shadow::id() -> ALLOW_UNORDERED_ACCESS` 直接映射缓存（跨列表常驻，免 `GetDesc()`）。
@@ -965,6 +990,8 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.cached_list6 = (0, None);
+        crate::indirect::batch::clear_list7_cache();
         self.dynamic_slab = None;
         if !self.dynamic.is_empty() {
             crate::descriptor::release_dynamic_batch(&self.dynamic);
@@ -982,6 +1009,15 @@ impl State {
     const DYNAMIC_SLAB: u32 = 128;
     const DYNAMIC_KEPT_SEEN_SLOTS: usize = 512;
     const REFRESHED_SEEN_SLOTS: usize = 512;
+
+    /// 构造带初始管线的干净 `State`：空管线时置 `recycled_clean = true`，首次空 `Reset` 零开销短路。
+    pub(crate) fn new_for_pipeline(pipeline: This) -> Self {
+        let mut st = Self::default();
+        st.clear_host_roots(None);
+        st.pipeline = pipeline as usize;
+        st.recycled_clean = pipeline.is_null();
+        st
+    }
 
     /// 兼容 `list.rs` 刷新钩子：`refresh_shadow` 已直出 `Step::Refresh`，此处零开销空操作。
     #[inline(always)]
@@ -1118,6 +1154,7 @@ impl State {
                 seen.fill((0, 0));
             }
             self.direct_ready_ring.fill(DirectTableReady::default());
+            self.fresh_addr_cache.fill(FreshAddrEntry::default());
         } else {
             self.reset_gen = ResetGen(next);
         }
@@ -1126,6 +1163,14 @@ impl State {
     /// 仅摘取动态描述符槽位与去重保活资源交给 `list::Detached` 保活至 GPU 落地与 `bury_lag`，
     /// 原位清空本轮录制的临时引用并保留 `State` 全部堆缓存与容器容量。
     pub(crate) fn take_dynamic(&mut self) -> DetachedTables {
+        if self.recycled_clean && self.dynamic.is_empty() && self.dynamic_kept.is_empty() {
+            self.cached_list6 = (0, None);
+            crate::indirect::batch::clear_list7_cache();
+            return DetachedTables::default();
+        }
+        self.recycled_clean = false;
+        self.cached_list6 = (0, None);
+        crate::indirect::batch::clear_list7_cache();
         self.dynamic_slab = None;
         let dynamic = std::mem::take(&mut self.dynamic);
         let kept = std::mem::take(&mut self.dynamic_kept);
@@ -1164,9 +1209,14 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() && self.dynamic_kept.is_empty() {
+        if (self.tables_gone || self.recycled_clean) && self.dynamic.is_empty() && self.dynamic_kept.is_empty() {
+            self.cached_list6 = (0, None);
+            crate::indirect::batch::clear_list7_cache();
             return;
         }
+        self.recycled_clean = false;
+        self.cached_list6 = (0, None);
+        crate::indirect::batch::clear_list7_cache();
         if self.tables_gone {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
@@ -1403,7 +1453,7 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Passes after which every buffer slot of the heap was looked at again.
-const HEAP_ROUND: u64 = 16;
+const HEAP_ROUND: u64 = 32;
 
 /// Whether the slots looked at again for no write are a part of them at
 /// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
@@ -1585,6 +1635,10 @@ pub(crate) struct BufferSweep {
     active_views: u32,
     /// Last refresh frame and covered sub-intervals for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, Vec<(u64, u64)>)>,
+    /// 上一轮完成时的 `(frame, buffer_changes_seq, part)` 签名，用于同帧无变更跳过与免空扫 `changed`。
+    last_pass_key: (u64, u64, u32),
+    /// 上一轮 `victory-aside` 尾段异步 `evict_dead_copies()` 产出的待重扫死槽。
+    pending_dead_slots: Vec<u32>,
 }
 
 impl BufferSweep {
@@ -1594,6 +1648,7 @@ impl BufferSweep {
         self.copies.clear();
         self.dirty_copies.clear();
         self.active_views = 0;
+        self.pending_dead_slots.clear();
     }
 
     #[inline]
@@ -1652,32 +1707,113 @@ impl BufferSweep {
         self.evict_copies_matching(|shadow| std::sync::Arc::strong_count(shadow) == 1)
     }
 
-    /// 单遍清理并核验 `part` 分片内已缓存槽位：
-    /// - 已被绘制表接管或记录/存活状态不再匹配的槽位立即摘除；
-    /// - 仍有效且未变动的静态槽位按升序返回 `already_valid`，供后续 `slots.retain` O(1) 跳过，
-    ///   避免对同一分片重复读取客体描述符内存与 `quick_record_matches`；
-    /// - 静态未变 UAV 槽位同步续报 `unordered`（`picked::shown`），防止 16 帧周期内从动态写集合丢失。
-    fn prune_stale_in_part(
+    /// 单遍融合分片过期清理与待镜像槽位筛选：
+    /// - 利用 `tabled_fast` 32 槽位图整块跳过表内槽，免逐槽读 4 MB `self.tabled`；
+    /// - 将分片清理与 `slots.retain` 锁步归并为单遍扫描，零 `already_valid` 临时分配；
+    /// - 静态未变 UAV 槽位同步续报 `unordered`（`picked::shown`），防止 32 帧周期内从动态写集合丢失。
+    #[allow(clippy::too_many_arguments)]
+    fn prune_and_retain_slots_with(
         &mut self,
-        part: u32,
-        frame: u64,
+        part: Option<u32>,
         picked_on: bool,
-        heap: &crate::descriptor::Heap,
-        host: &crate::descriptor::host::HostHeap,
+        slots: &mut Vec<u32>,
         unordered: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
-    ) -> Vec<u32> {
-        self.prune_stale_in_part_with(
-            part,
-            picked_on,
-            unordered,
-            |slot| host.copied_tabled(slot, frame),
-            |slot, expected| {
-                heap.handle(slot)
-                    .is_some_and(|h| host.quick_record_matches(slot, h, expected))
-            },
-        )
+        mut fast_tabled_mask: impl FnMut(usize) -> u32,
+        mut is_tabled: impl FnMut(u32) -> bool,
+        mut still_matches: impl FnMut(u32, u64) -> bool,
+    ) -> u64 {
+        let mut cached_word = usize::MAX;
+        let mut cached_mask = 0u32;
+        let mut check_tabled = |slot: u32| -> bool {
+            let w = (slot >> 5) as usize;
+            if w != cached_word {
+                cached_word = w;
+                cached_mask = fast_tabled_mask(w);
+            }
+            (cached_mask & (1u32 << (slot & 31))) != 0 || is_tabled(slot)
+        };
+        let step = HEAP_ROUND as usize;
+        let mut prune_idx = part.map_or(usize::MAX, |p| p as usize);
+        fn prune_part_slot(
+            sweep: &mut BufferSweep,
+            idx: usize,
+            picked_on: bool,
+            unordered: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+            check_tabled: &mut dyn FnMut(u32) -> bool,
+            still_matches: &mut dyn FnMut(u32, u64) -> bool,
+        ) {
+            let Some((old_key, old_from, old_to)) = sweep.slot_info[idx] else {
+                return;
+            };
+            let slot = idx as u32;
+            let (expected, was_uav) = sweep.slot_meta.get(idx).copied().unwrap_or((0, false));
+            let still_valid = !check_tabled(slot) && expected != 0 && still_matches(slot, expected);
+            if still_valid {
+                if was_uav
+                    && picked_on
+                    && let Some(entry) = sweep.copies.get(&old_key)
+                {
+                    unordered.push((entry.copy.clone(), old_from, old_to));
+                }
+            } else {
+                sweep.slot_info[idx] = None;
+                if let Some(m) = sweep.slot_meta.get_mut(idx) {
+                    *m = (0, false);
+                }
+                sweep.active_views = sweep.active_views.saturating_sub(1);
+                if let Some(entry) = sweep.copies.get_mut(&old_key) {
+                    let (empty, became_dirty) = entry.remove_slot(slot, old_from, old_to);
+                    if empty {
+                        sweep.copies.remove(&old_key);
+                    } else if became_dirty {
+                        sweep.dirty_copies.push(old_key);
+                    }
+                }
+            }
+        }
+
+        let mut skipped = 0u64;
+        let mut write = 0usize;
+        for read in 0..slots.len() {
+            let index = slots[read];
+            let target = index as usize;
+            while prune_idx < target && prune_idx < self.slot_info.len() {
+                prune_part_slot(self, prune_idx, picked_on, unordered, &mut check_tabled, &mut still_matches);
+                prune_idx += step;
+            }
+            if prune_idx == target {
+                prune_idx += step;
+            }
+            if check_tabled(index) {
+                if self.has_slot(index) {
+                    self.set(index, None, 0, false);
+                }
+                skipped += 1;
+                continue;
+            }
+            let (expected_key, was_uav) = self.meta(index);
+            if expected_key != 0 && still_matches(index, expected_key) {
+                if was_uav
+                    && picked_on
+                    && let Some(r) = self.cached_range(index)
+                {
+                    unordered.push(r);
+                }
+                skipped += 1;
+                continue;
+            }
+            slots[write] = index;
+            write += 1;
+        }
+        slots.truncate(write);
+        while prune_idx < self.slot_info.len() {
+            prune_part_slot(self, prune_idx, picked_on, unordered, &mut check_tabled, &mut still_matches);
+            prune_idx += step;
+        }
+        skipped
     }
 
+    #[cfg(test)]
     fn prune_stale_in_part_with(
         &mut self,
         part: u32,
@@ -2010,11 +2146,11 @@ mod heap_range_tests {
 
     #[test]
     fn copy_spans_incremental_merge_and_clear() {
-        let mut active = 0u16;
+        let mut active = 0u32;
         let mut parts = [(u64::MAX, 0u64); HEAP_ROUND as usize];
         let mut merged = (u64::MAX, 0u64);
-        let expand = |active: &mut u16, parts: &mut [(u64, u64); HEAP_ROUND as usize], merged: &mut (u64, u64), p: usize, f: u64, t: u64| {
-            let bit = 1u16 << p;
+        let expand = |active: &mut u32, parts: &mut [(u64, u64); HEAP_ROUND as usize], merged: &mut (u64, u64), p: usize, f: u64, t: u64| {
+            let bit = 1u32 << p;
             if *active & bit == 0 {
                 *active |= bit;
                 parts[p] = (f, t);
@@ -2030,7 +2166,7 @@ mod heap_range_tests {
         expand(&mut active, &mut parts, &mut merged, 2, 120, 450);
         assert_eq!(merged, (50, 450));
         // Clear part 5 -> merged should tighten to part 2's (100, 450).
-        active &= !(1u16 << 5);
+        active &= !(1u32 << 5);
         parts[5] = (u64::MAX, 0);
         let (mut lo, mut hi, mut m) = (u64::MAX, 0u64, active);
         while m != 0 {
@@ -2198,21 +2334,26 @@ mod heap_range_tests {
         assert_eq!(sweep.copies.len(), 1);
     }
 
-    /// 验证 `BufferSweep::prune_stale_in_part_with` 单遍完成分片有效槽确认、静态 UAV 续报、
-    /// 绘制表接管剔除与过期槽清理，且不触碰其他 1/16 分片。
+    /// 验证 `BufferSweep::prune_stale_in_part_with` 与单遍融合 `prune_and_retain_slots_with` 完成
+    /// 1/32 分片有效槽确认、静态 UAV 续报、`tabled_fast` 位图快跳与过期槽清理，且不触碰其他分片。
     #[test]
     fn buffer_sweep_prune_part_deduplicates_static_checks_and_renews_uav() {
         const BASE: u64 = 0x3000_0000;
         let mut backing = vec![0u8; 4096];
         let shadow = crate::shadow::Shadow::unbacked(BASE, backing.as_mut_ptr(), 0x10_0000, false);
 
+        let step = HEAP_ROUND as u32;
+        let s0 = 3u32;
+        let s1 = s0 + step;
+        let s2 = s0 + step * 2;
+        let s3 = s0 + step * 3;
         let mut sweep = BufferSweep::default();
-        // part = 3: 槽 3 (静态 SRV), 槽 19 (静态 UAV), 槽 35 (被绘制表接管), 槽 51 (记录已变/过期)
+        // part = 3: s0 (静态 SRV), s1 (静态 UAV), s2 (被绘制表接管), s3 (记录已变/过期)
         // part = 4: 槽 4 (其他分片，不得触碰)
-        sweep.set(3, Some((shadow.clone(), BASE, BASE + 0x1000)), 103, false);
-        sweep.set(19, Some((shadow.clone(), BASE + 0x2000, BASE + 0x3000)), 119, true);
-        sweep.set(35, Some((shadow.clone(), BASE + 0x4000, BASE + 0x5000)), 135, true);
-        sweep.set(51, Some((shadow.clone(), BASE + 0x6000, BASE + 0x7000)), 151, false);
+        sweep.set(s0, Some((shadow.clone(), BASE, BASE + 0x1000)), 103, false);
+        sweep.set(s1, Some((shadow.clone(), BASE + 0x2000, BASE + 0x3000)), 119, true);
+        sweep.set(s2, Some((shadow.clone(), BASE + 0x4000, BASE + 0x5000)), 135, true);
+        sweep.set(s3, Some((shadow.clone(), BASE + 0x6000, BASE + 0x7000)), 151, false);
         sweep.set(4, Some((shadow.clone(), BASE + 0x8000, BASE + 0x9000)), 104, false);
         assert_eq!(sweep.flush_dirty(), 5);
 
@@ -2222,28 +2363,53 @@ mod heap_range_tests {
             3,
             true,
             &mut unordered,
-            |slot| slot == 35,
+            |slot| slot == s2,
             |slot, expected| {
                 match_calls.push((slot, expected));
-                slot == 3 || slot == 19
+                slot == s0 || slot == s1
             },
         );
 
-        assert_eq!(already_valid, vec![3, 19]);
-        // 槽 35 被绘制表接管后应短路，不应触发 `still_matches` 读客体内存。
-        assert_eq!(match_calls, vec![(3, 103), (19, 119), (51, 151)]);
-        // 仅静态 UAV 槽 19 续报 `picked::shown`。
+        assert_eq!(already_valid, vec![s0, s1]);
+        // 槽 s2 被绘制表接管后应短路，不应触发 `still_matches` 读客体内存。
+        assert_eq!(match_calls, vec![(s0, 103), (s1, 119), (s3, 151)]);
+        // 仅静态 UAV 槽 s1 续报 `picked::shown`。
         assert_eq!(unordered.len(), 1);
         assert_eq!((unordered[0].1, unordered[0].2), (BASE + 0x2000, BASE + 0x3000));
-        // 槽 35、51 已摘除；槽 3、19、4 保留。
-        assert!(sweep.has_slot(3));
-        assert!(sweep.has_slot(19));
-        assert!(!sweep.has_slot(35));
-        assert!(!sweep.has_slot(51));
+        // 槽 s2、s3 已摘除；槽 s0、s1、4 保留。
+        assert!(sweep.has_slot(s0));
+        assert!(sweep.has_slot(s1));
+        assert!(!sweep.has_slot(s2));
+        assert!(!sweep.has_slot(s3));
         assert!(sweep.has_slot(4));
-        assert_eq!(sweep.meta(35), (0, false));
-        assert_eq!(sweep.meta(51), (0, false));
+        assert_eq!(sweep.meta(s2), (0, false));
+        assert_eq!(sweep.meta(s3), (0, false));
         assert_eq!(sweep.active_views, 3);
+
+        // 再验单遍融合 `prune_and_retain_slots_with`：位图命中的表内槽应跳过逐槽 `is_tabled`。
+        sweep.set(s2, Some((shadow.clone(), BASE + 0x4000, BASE + 0x5000)), 135, false);
+        sweep.set(s3, Some((shadow.clone(), BASE + 0x6000, BASE + 0x7000)), 151, false);
+        let mut slots = vec![s0, s2, s3 + 1];
+        let mut unordered2 = Vec::new();
+        let mut fallback_tabled_calls = 0usize;
+        let skipped = sweep.prune_and_retain_slots_with(
+            Some(3),
+            true,
+            &mut slots,
+            &mut unordered2,
+            |w| if w == (s2 >> 5) as usize { 1u32 << (s2 & 31) } else { 0 },
+            |_| {
+                fallback_tabled_calls += 1;
+                false
+            },
+            |slot, _| slot == s0 || slot == s1,
+        );
+        assert_eq!(skipped, 2); // s0 未变跳过 + s2 位图命中表内跳过
+        assert_eq!(slots, vec![s3 + 1]);
+        assert!(!sweep.has_slot(s2)); // s2 被表内位图摘除
+        assert!(!sweep.has_slot(s3)); // 不在 `slots` 内的过期分片槽 s3 在锁步扫描中被同步清掉
+        assert_eq!(unordered2.len(), 1); // 不在 `slots` 内的静态 UAV s1 续报
+        assert_eq!(fallback_tabled_calls, 4); // s0, s1, s3, s3+1 走回退，s2 命中 `fast_tabled_mask` 免调用
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -2651,47 +2817,80 @@ static HEAP_TEX_GATE: HeapTexGate = HeapTexGate::new();
 /// `early_textures` 提前预热与 `heap_buffers` 共享同一单调原子槽（存 `frame.saturating_add(1)`，0 表示未认领），
 /// 确保乱序线程绝不回退帧号或同帧双派发。
 static HEAP_BUFFERS_FRAME: AtomicU64 = AtomicU64::new(0);
+/// 非 `VICTORY_SWEEP_PER_HEAP` 模式下全堆共享的原子认领槽（先抢占再进 `WHOLE_PASS`）。
+static HEAP_BUFFERS_CLAIMED: AtomicU64 = AtomicU64::new(0);
 /// 最近出现 `SLOT_STRIDES` 着色器请求的帧号，防止纯菜单/2D 帧提前触发无谓 `hbp_work`。
 static LAST_STRIDES_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// 串行化 `heap_buffer_pass` 认领与完成戳发布的互斥锁（`#5504`）：
-/// 同步路径包住完整刷新记录后再发布完成戳；`aside` 异步路径仅包住任务入队即发布，不等待后台执行。
+/// 串行化 `heap_buffer_pass` 胜者入队/同步的互斥锁：
+/// 兄弟录制线程先经 `claimed.fetch_max` 无阻塞直返，仅当前帧唯一胜者进入临界区。
 static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct HeapPass<'a> {
-    slot: &'a AtomicU64,
+    claimed: &'a AtomicU64,
+    done: &'a AtomicU64,
+    prev_claimed: u64,
     token: u64,
+    finished: bool,
     _guard: std::sync::MutexGuard<'a, ()>,
 }
 
 impl<'a> HeapPass<'a> {
     #[inline]
-    fn is_done(slot: &AtomicU64, frame: u64) -> bool {
-        slot.load(Ordering::Acquire) >= frame.saturating_add(1)
+    fn is_done(done: &AtomicU64, frame: u64) -> bool {
+        done.load(Ordering::Acquire) >= frame.saturating_add(1)
     }
 
-    /// 尝试认领 `frame` 的 `heap_buffer_pass`；已完成时无锁返回 `None`，否则加锁二次检查，
-    /// 保证刷新记录/入队完成前不提前放行同帧并发录制线程。
-    fn begin(slot: &'a AtomicU64, frame: u64) -> Option<Self> {
+    #[inline]
+    fn is_claimed(claimed: &AtomicU64, frame: u64) -> bool {
+        claimed.load(Ordering::Acquire) >= frame.saturating_add(1)
+    }
+
+    /// 尝试原子认领 `frame` 的 `heap_buffer_pass`：
+    /// 先以 `claimed.fetch_max(token)` 抢占，兄弟线程零锁直返不陪等 `WHOLE_PASS`；
+    /// 仅抢占胜者获取 `WHOLE_PASS`，异常未调用 `finish()` 时 `Drop` 自动回滚 `claimed` 允许重试。
+    fn begin(claimed: &'a AtomicU64, done: &'a AtomicU64, frame: u64) -> Option<Self> {
         let token = frame.saturating_add(1);
-        if slot.load(Ordering::Acquire) >= token {
+        if done.load(Ordering::Acquire) >= token || claimed.load(Ordering::Acquire) >= token {
+            return None;
+        }
+        let prev = claimed.fetch_max(token, Ordering::AcqRel);
+        if prev >= token {
             return None;
         }
         let guard = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.load(Ordering::Acquire) >= token {
+        if done.load(Ordering::Acquire) >= token {
+            let _ = claimed.compare_exchange(token, prev, Ordering::Release, Ordering::Relaxed);
             return None;
         }
         Some(Self {
-            slot,
+            claimed,
+            done,
+            prev_claimed: prev,
             token,
+            finished: false,
             _guard: guard,
         })
     }
 
     /// 在刷新记录（同步）或 `aside` 入队（异步）完成后以 `Release` 语义发布帧完成戳并释放锁。
     #[inline]
-    fn finish(self) {
-        self.slot.fetch_max(self.token, Ordering::Release);
+    fn finish(mut self) {
+        self.done.fetch_max(self.token, Ordering::Release);
+        self.finished = true;
+    }
+}
+
+impl Drop for HeapPass<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.claimed.compare_exchange(
+                self.token,
+                self.prev_claimed,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
     }
 }
 
@@ -2736,17 +2935,19 @@ fn heap_tex_loop_budget_exceeded(
         || scanned_over_budget >= MAX_FRESH_FLOOR_SCANNED
 }
 
-/// 非烘焙态同步 `heap_textures` 默认单轮时间预算（毫秒），避免在 `VICTORY_THIN` 线程制造数百毫秒卡顿。
-const DEFAULT_TEXTURE_STAGE_MS: u64 = 24;
-/// 低帧率（`frame_time_ms >= 60 ms`）且非受限内存主机（`!limited_host_ram`）下的非烘焙追赶上限（毫秒）。
-const LOW_FPS_TEXTURE_STAGE_MS: u64 = 32;
-/// 启用低帧率自适应追赶上限的帧耗门槛（毫秒）。
+/// 非烘焙态同步 `heap_textures` 默认单轮时间预算（毫秒），收紧至 5 ms，其余到期纹理交由 `texture::ahead` / `PreRefreshPool` 后台推进。
+const DEFAULT_TEXTURE_STAGE_MS: u64 = 5;
+/// 非烘焙态废除低帧率反向抬升负反馈，与 `DEFAULT_TEXTURE_STAGE_MS` 一致严守 5 ms 上限。
+#[cfg(test)]
+const LOW_FPS_TEXTURE_STAGE_MS: u64 = DEFAULT_TEXTURE_STAGE_MS;
+/// 历史低帧率帧耗门槛常量（仅单测校验非烘焙不再反向抬升）。
+#[cfg(test)]
 const LOW_FPS_FRAME_MS_THRESHOLD: u64 = 60;
-/// 触发 `early_textures` 追赶升级与 `fresh` 追赶放大的真实 `partly + fresh` 积压门槛。
+/// 触发 `baking` 追赶放大与非烘焙续跑判定的真实 `partly + fresh` 积压门槛。
 const EARLY_CATCHUP_FRESH_THRESHOLD: usize = 256;
-/// 烘焙态（`baking == true`）默认单轮时间预算（毫秒），维持加载与建世阶段的高吞吐。
+/// 烘焙态（`baking == true`）默认单轮时间预算（毫秒），完整保留加载与角色面部烘焙精确同步门控。
 const BAKE_TEXTURE_STAGE_MS: u64 = 250;
-/// 触发 `catchup` 吞吐放大的到期槽位阈值。
+/// 触发 `baking` 追赶放大的到期槽位阈值。
 const TEXTURE_CATCHUP_THRESHOLD: usize = 1024;
 /// `texture::ahead` 路径延迟同步 `fingerprint()` 的突发 `fresh_due` 门槛。
 const AHEAD_DEFER_FP_FRESH_THRESHOLD: usize = 512;
@@ -2754,16 +2955,10 @@ const AHEAD_DEFER_FP_FRESH_THRESHOLD: usize = 512;
 /// 因此 `2` 在数学上绝不与有效指纹或无复查碰撞。
 const DEFERRED_RECHECK_FINGERPRINT: u64 = 2;
 
-/// 计算非烘焙态的单帧自适应时间预算上限：
-/// 16–32 GiB 受限内存主机（`limited_host_ram == true`）严守 `<= 24 ms`；
-/// 仅在非受限内存且低帧率（`frame_time_ms >= 60 ms`）时温和提升至 `32 ms`。
+/// 计算非烘焙态的单帧同步纹理时间上限：废除 `frame_time_ms >= 60` 反向抬升负反馈，恒定收紧至 `5 ms`。
 #[inline]
-fn adaptive_non_bake_stage_ms(frame_time_ms: u64, limited_host_ram: bool) -> u64 {
-    if !limited_host_ram && frame_time_ms >= LOW_FPS_FRAME_MS_THRESHOLD {
-        LOW_FPS_TEXTURE_STAGE_MS
-    } else {
-        DEFAULT_TEXTURE_STAGE_MS
-    }
+fn adaptive_non_bake_stage_ms(_frame_time_ms: u64, _limited_host_ram: bool) -> u64 {
+    DEFAULT_TEXTURE_STAGE_MS
 }
 
 /// 判定 `texture::ahead` 突发上传是否可将 `48 KiB` 同步 `fingerprint()` 延迟至下次安全复查窗口：
@@ -2809,54 +3004,36 @@ struct HeapTextureBudgetInput {
 }
 
 /// 计算单轮 `heap_textures` 的 `(时间上限, 字节上限)`：
-/// - `early_textures` 传入 `pass_budget` 时：烘焙与常规/纯僵尸帧沿用原值；
-///   若为非烘焙且 `catchup && fresh_due >= 256`，将 `early_textures` 升级至自适应预算
-///   （默认 `24 ms`，低帧率非受限内存 `32 ms`，16 GB 主机严守 `<= 24 ms`）与 3× 字节上限，避免积压饿死；
-/// - `baking == true` 保留既有 250 ms 默认上限及 `catchup` 3× 时间/字节放大，绝不拖慢进图加载；
-/// - `heap_buffers` 续跑携带 `remaining_ms` 时严格钳位至剩余毫秒，确保单帧总耗时不超过单帧上限。
+/// - `early_textures` 传入 `pass_budget` 时直接尊重该预算（非烘焙默认 5 ms / 64 MiB，烘焙 1500 ms / 2 GiB），
+///   不再因 `fresh_due >= 256` 或低帧率反向抬升至 24/32 ms 或 3× 字节；
+/// - `baking == true` 完整保留既有 250 ms 默认上限及 `catchup` 3× 时间/字节放大，绝不损伤角色面部精确烘焙；
+/// - 非烘焙态默认收紧至 `5 ms` + `1× per_frame_bytes`，尊重显式 `VICTORY_TEXTURE_STAGE_MS` 与 `remaining_ms` 钳位。
 fn heap_texture_pass_budget(input: HeapTextureBudgetInput) -> (std::time::Duration, u64) {
-    let adaptive_ms = adaptive_non_bake_stage_ms(input.frame_time_ms, input.limited_host_ram);
-    if let Some((ms, bytes, is_bake)) = input.pass_budget {
-        if !is_bake && input.catchup && input.fresh_due >= EARLY_CATCHUP_FRESH_THRESHOLD {
-            let cap_ms = input.explicit_span_ms.map_or(adaptive_ms, |e| e.min(adaptive_ms));
-            let upgraded_ms = ms.max(cap_ms);
-            let upgraded_bytes = input
-                .spent_bytes
-                .saturating_add(bytes)
-                .max(input.per_frame_bytes.saturating_mul(3));
-            return (std::time::Duration::from_millis(upgraded_ms), upgraded_bytes);
-        }
+    if let Some((ms, bytes, _is_bake)) = input.pass_budget {
         return (
             std::time::Duration::from_millis(ms),
             input.spent_bytes.saturating_add(bytes),
         );
     }
-    let catchup_on = input.catchup
-        && (input.on_time >= TEXTURE_CATCHUP_THRESHOLD
-            || input.fresh_due >= EARLY_CATCHUP_FRESH_THRESHOLD);
-    let base_ms = input.explicit_span_ms.unwrap_or(if input.baking {
-        BAKE_TEXTURE_STAGE_MS
-    } else if input.catchup && input.fresh_due >= EARLY_CATCHUP_FRESH_THRESHOLD {
-        adaptive_ms
-    } else {
-        DEFAULT_TEXTURE_STAGE_MS
-    });
-    let (bytes, mut span_ms) = if catchup_on {
-        let span_ms = if input.baking {
-            base_ms.saturating_mul(3)
+    if input.baking {
+        let catchup_on = input.catchup
+            && (input.on_time >= TEXTURE_CATCHUP_THRESHOLD
+                || input.fresh_due >= EARLY_CATCHUP_FRESH_THRESHOLD);
+        let base_ms = input.explicit_span_ms.unwrap_or(BAKE_TEXTURE_STAGE_MS);
+        let (bytes, span_ms) = if catchup_on {
+            (input.per_frame_bytes.saturating_mul(3), base_ms.saturating_mul(3))
         } else {
-            base_ms
+            (input.per_frame_bytes, base_ms)
         };
-        (input.per_frame_bytes.saturating_mul(3), span_ms)
-    } else {
-        (input.per_frame_bytes, base_ms)
-    };
-    if !input.baking
-        && let Some(rem) = input.remaining_ms
-    {
+        return (std::time::Duration::from_millis(span_ms), bytes);
+    }
+    let mut span_ms = input
+        .explicit_span_ms
+        .unwrap_or_else(|| adaptive_non_bake_stage_ms(input.frame_time_ms, input.limited_host_ram));
+    if let Some(rem) = input.remaining_ms {
         span_ms = span_ms.min(rem);
     }
-    (std::time::Duration::from_millis(span_ms), bytes)
+    (std::time::Duration::from_millis(span_ms), input.per_frame_bytes)
 }
 
 /// 同帧同堆 `heap_textures` 干净排空记录。
@@ -3073,167 +3250,155 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let changed = {
-        let _p2_chg = crate::phase2_prof::span(crate::phase2_prof::t::HBP_CHANGES);
-        host.buffer_changes()
-    };
+    let seq_before = host.buffer_changes_seq();
     let all = kept.passes == 0 || (kept.passes.is_multiple_of(HEAP_ROUND) && !heap_spread());
     let spread = !all && heap_spread();
-    crate::phase2_prof::inc(if all {
-        crate::phase2_prof::c::HBP_PASS_ALL
+    let part = if all {
+        u32::MAX
     } else if spread {
-        crate::phase2_prof::c::HBP_PASS_SPREAD
+        (kept.passes % HEAP_ROUND) as u32
     } else {
-        crate::phase2_prof::c::HBP_PASS_CHANGED
-    });
-    let mut unordered = Vec::new();
-    let picked_on = crate::picked::on();
-    let slots = {
-        let _p2_sl = crate::phase2_prof::span(crate::phase2_prof::t::HBP_SLOTS);
-        let mut already_valid = Vec::new();
-        let mut slots = if all {
-            kept.clear_all();
-            host.buffer_slots()
+        u32::MAX - 1
+    };
+    let same_frame_unchanged =
+        kept.passes > 0 && kept.last_pass_key == (frame, seq_before, part) && kept.pending_dead_slots.is_empty();
+    let slots = if same_frame_unchanged {
+        Vec::new()
+    } else {
+        let changed = if kept.passes == 0 || seq_before != kept.last_pass_key.1 {
+            let _p2_chg = crate::phase2_prof::span(crate::phase2_prof::t::HBP_CHANGES);
+            host.buffer_changes()
         } else {
-            // Evict any copies already removed from the global shadow tables
-            // (`strong_count == 1`) in O(copies + dead_slots) and rescan their slots.
-            let dead_slots = kept.evict_dead_copies();
-            let has_dead = !dead_slots.is_empty();
-            let has_changed = !changed.is_empty();
-            let mut slots = if spread {
-                let part = (kept.passes % HEAP_ROUND) as u32;
-                already_valid = kept.prune_stale_in_part(part, frame, picked_on, heap, host, &mut unordered);
-                let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
-                if has_changed {
-                    slots.extend(changed);
+            Vec::new()
+        };
+        crate::phase2_prof::inc(if all {
+            crate::phase2_prof::c::HBP_PASS_ALL
+        } else if spread {
+            crate::phase2_prof::c::HBP_PASS_SPREAD
+        } else {
+            crate::phase2_prof::c::HBP_PASS_CHANGED
+        });
+        let mut unordered = Vec::new();
+        let picked_on = crate::picked::on();
+        let slots = {
+            let _p2_sl = crate::phase2_prof::span(crate::phase2_prof::t::HBP_SLOTS);
+            let mut slots = if all {
+                kept.clear_all();
+                host.buffer_slots()
+            } else {
+                // 消费上一轮 `victory-aside` 尾段异步 `evict_dead_copies()` 收集的死槽，免阻塞关键路径。
+                let dead_slots = std::mem::take(&mut kept.pending_dead_slots);
+                let has_dead = !dead_slots.is_empty();
+                let has_changed = !changed.is_empty();
+                let mut slots = if spread {
+                    let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
+                    if has_changed {
+                        slots.extend(changed);
+                    }
+                    slots
+                } else {
+                    changed
+                };
+                if has_dead {
+                    slots.extend(dead_slots);
+                }
+                if (spread && has_changed) || has_dead {
+                    slots.sort_unstable();
+                    slots.dedup();
                 }
                 slots
-            } else {
-                changed
             };
-            if has_dead {
-                slots.extend(dead_slots);
-            }
-            if (spread && has_changed) || has_dead {
-                slots.sort_unstable();
-                slots.dedup();
+            // 单遍融合分片清理 + `tabled_fast` 32 槽位图整块跳过表内槽 + 未变槽过滤（零 `already_valid` 分配）。
+            let skipped = kept.prune_and_retain_slots_with(
+                spread.then_some(part),
+                picked_on,
+                &mut slots,
+                &mut unordered,
+                |w| host.tabled_fast_mask(w, frame),
+                |index| host.copied_tabled(index, frame),
+                |index, expected_key| {
+                    heap.handle(index)
+                        .is_some_and(|h| host.quick_record_matches(index, h, expected_key))
+                },
+            );
+            if skipped > 0 {
+                crate::phase2_prof::inc_by(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED, skipped);
             }
             slots
         };
-        // Pre-filter slots owned by a draw table (`copied_tabled`) AND slots
-        // whose descriptor record + host mirror + live generation are completely
-        // unchanged since the last pass (skipping ~85% of `mirror()` + `buffer_copy()`!).
-        // `already_valid` 与 `slots` 均严格升序，双指针 O(1) 跳过已在 `prune_stale_in_part` 验过的静态槽。
-        let mut valid_pos = 0usize;
-        let mut skipped = 0u64;
-        slots.retain(|&index| {
-            while valid_pos < already_valid.len() && already_valid[valid_pos] < index {
-                valid_pos += 1;
+        crate::phase2_prof::inc_by(crate::phase2_prof::c::HBP_SLOTS_SCANNED, slots.len() as u64);
+        kept.passes += 1;
+        kept.last_pass_key = (frame, seq_before, part);
+        // Whether the device was there before the pass: a view that removes
+        // it is named below.
+        static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        /// The title's heap, for the threads that look.
+        struct Shared<'a>(&'a crate::descriptor::Heap);
+        // SAFETY: a heap is free-threaded (its methods are called by any thread of
+        // the title's), and it lives until all of them have looked.
+        unsafe impl Sync for Shared<'_> {}
+        impl Shared<'_> {
+            fn handle(&self, index: u32) -> Option<u64> {
+                self.0.handle(index)
             }
-            if already_valid.get(valid_pos) == Some(&index) {
-                valid_pos += 1;
-                skipped += 1;
-                return false;
-            }
-            if host.copied_tabled(index, frame) {
-                if kept.has_slot(index) {
-                    kept.set(index, None, 0, false);
+        }
+        let heap_shared = Shared(heap);
+        // 细粒度动态微批（64 槽）派发至 `victory-views`，每块内通过 `mirror_buffer_batch` 单批 `CopyDescriptors` 刷出并直返缓冲解析结果。
+        const AT_A_TIME: usize = 64;
+        let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
+        let found_chunks: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
+        if !parts.is_empty() {
+            let _p2_sl = crate::phase2_prof::span(crate::phase2_prof::t::HBP_SLOTS);
+            crate::land::each_view(false, parts.len(), &|n| {
+                let looked = host.mirror_buffer_batch(heap_shared.0, parts[n], frame, picked_on);
+                #[cfg(feature = "diagnostics")]
+                for &(index, ref shows) in &looked {
+                    if let Some(((shadow, _, _), _, _)) = shows
+                        && host.shows(index, &shadow.buffer) == Some(false)
+                    {
+                        HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                skipped += 1;
-                return false;
-            }
-            let (expected_key, was_uav) = kept.meta(index);
-            if expected_key != 0
-                && heap
-                    .handle(index)
-                    .is_some_and(|h| host.quick_record_matches(index, h, expected_key))
-            {
-                if was_uav
-                    && picked_on
-                    && let Some(r) = kept.cached_range(index)
+                // (After each piece while the device lives: a cheap query.)
+                if alive
+                    && let Some(why) = crate::descriptor::host::device_removed()
+                    && !GONE.swap(true, Ordering::Relaxed)
                 {
-                    unordered.push(r);
+                    let last: Vec<String> = parts[n]
+                        .iter()
+                        .filter_map(|&i| crate::descriptor::view(heap_shared.handle(i)?).map(|v| format!("{i}: {v:?}")))
+                        .map(|s| s.chars().take(200).collect())
+                        .collect();
+                    tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
+                    crate::host::log_removal_context();
                 }
-                skipped += 1;
-                return false;
+                let _ = found_chunks[n].set(looked);
+            });
+        }
+        for chunk in found_chunks {
+            let Some(looked) = chunk.into_inner() else {
+                continue;
+            };
+            for (index, shows) in looked {
+                match shows {
+                    Some((range, rkey, written)) => {
+                        if written {
+                            unordered.push(range.clone());
+                        }
+                        kept.set(index, Some(range), rkey, written);
+                    }
+                    None => {
+                        kept.set(index, None, 0, false);
+                    }
+                }
             }
-            true
-        });
-        if skipped > 0 {
-            crate::phase2_prof::inc_by(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED, skipped);
+        }
+        if picked_on {
+            crate::picked::shown(unordered, all);
         }
         slots
     };
-    crate::phase2_prof::inc_by(crate::phase2_prof::c::HBP_SLOTS_SCANNED, slots.len() as u64);
-    kept.passes += 1;
-    // Whether the device was there before the pass: a view that removes
-    // it is named below.
-    static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-    /// The title's heap, for the threads that look.
-    struct Shared<'a>(&'a crate::descriptor::Heap);
-    // SAFETY: a heap is free-threaded (its methods are called by any thread of
-    // the title's), and it lives until all of them have looked.
-    unsafe impl Sync for Shared<'_> {}
-    impl Shared<'_> {
-        fn handle(&self, index: u32) -> Option<u64> {
-            self.0.handle(index)
-        }
-    }
-    let heap = Shared(heap);
-    // 细粒度动态微批（64 槽）派发至 `victory-views`，每块内通过 `mirror_buffer_batch` 单批 `CopyDescriptors` 刷出并直返缓冲解析结果。
-    const AT_A_TIME: usize = 64;
-    let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
-    let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
-    if !parts.is_empty() {
-        let _p2_sl = crate::phase2_prof::span(crate::phase2_prof::t::HBP_SLOTS);
-        crate::land::each_view(false, parts.len(), &|n| {
-            let looked = host.mirror_buffer_batch(heap.0, parts[n], frame, picked_on);
-            #[cfg(feature = "diagnostics")]
-            for &(index, ref shows) in &looked {
-                if let Some(((shadow, _, _), _, _)) = shows
-                    && host.shows(index, &shadow.buffer) == Some(false)
-                {
-                    HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            // (After each piece while the device lives: a cheap query.)
-            if alive
-                && let Some(why) = crate::descriptor::host::device_removed()
-                && !GONE.swap(true, Ordering::Relaxed)
-            {
-                let last: Vec<String> = parts[n]
-                    .iter()
-                    .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
-                    .map(|s| s.chars().take(200).collect())
-                    .collect();
-                tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
-                crate::host::log_removal_context();
-            }
-            let _ = found[n].set(looked);
-        });
-    }
-    for chunk in found {
-        let Some(looked) = chunk.into_inner() else {
-            continue;
-        };
-        for (index, shows) in looked {
-            match shows {
-                Some((range, rkey, written)) => {
-                    if written {
-                        unordered.push(range.clone());
-                    }
-                    kept.set(index, Some(range), rkey, written);
-                }
-                None => {
-                    kept.set(index, None, 0, false);
-                }
-            }
-        }
-    }
-    if crate::picked::on() {
-        crate::picked::shown(unordered, all);
-    }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover (incrementally maintained
@@ -3254,12 +3419,16 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut hole_bytes = 0u64;
     let mut next_unwatched = (every > 1).then(std::collections::HashMap::new);
     for entry in kept.copies.values() {
+        let shadow = &entry.copy;
+        // 已从全局 shadow 表摘除的死亡副本不再产出刷新，交由 `victory-aside` 尾段 `evict_dead_copies` 异步清理。
+        if std::sync::Arc::strong_count(shadow) == 1 {
+            continue;
+        }
         hole_bytes = hole_bytes.saturating_add(entry.hole_bytes);
         let intervals = entry.coalesced.as_slice();
         if intervals.is_empty() {
             continue;
         }
-        let shadow = &entry.copy;
         if let Some(next) = next_unwatched.as_mut()
             && shadow.unwatched()
         {
@@ -3292,10 +3461,24 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
-    {
+    // 将 `evict_dead_copies()` 与 `watch::look_at_holes()` 移出 `Coming` 阻塞边界，
+    // 在发布结果唤醒 `HostList::close` 之后再由 `victory-aside` 尾段空闲期异步执行。
+    let heap_at = std::ptr::from_ref(heap) as usize;
+    let strides_gpu = host.strides_gpu();
+    crate::host::aside::defer_after_publish(move || {
+        crate::descriptor::with_heap(heap_at, |h| {
+            if let Some(host) = h.host().filter(|h| h.strides_gpu() == strides_gpu) {
+                let mut sweep = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+                let dead = sweep.evict_dead_copies();
+                if !dead.is_empty() {
+                    sweep.pending_dead_slots.extend(dead);
+                }
+            }
+        });
         let _p2_ho = crate::phase2_prof::span(crate::phase2_prof::t::HBP_HOLES);
         crate::watch::look_at_holes();
-    }
+        crate::phase2_prof::flush_tls();
+    });
     crate::phase2_prof::flush_tls();
     #[cfg(feature = "diagnostics")]
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
@@ -3324,6 +3507,13 @@ impl State {
     /// 零分配 O(1) 原地复位：以 `reset_gen` 世代戳令 `direct_srv`/`srv_readable` 逻辑失效，
     /// 保留全部堆缓存与容器容量，并通过无通配符字段解构由编译器保证所有录制态字段彻底清零、零跨帧串态。
     pub(crate) fn reset(&mut self, pipeline: This) {
+        if self.recycled_clean && !self.tables_gone {
+            self.pipeline = pipeline as usize;
+            if !pipeline.is_null() {
+                self.recycled_clean = false;
+            }
+            return;
+        }
         self.advance_reset_gen();
         self.clear_host_roots(None);
         let Self {
@@ -3341,6 +3531,10 @@ impl State {
             direct_table_gen,
             root_arg_dirty: _,
             stage_ud_cache: _,
+            fresh_addr_cache: _,
+            fresh_addr_next,
+            cached_list6,
+            recycled_clean,
             root_bind_cache: _,
             uav_allow_cache: _,
             graphics,
@@ -3399,6 +3593,10 @@ impl State {
         *targets_clean_gen = (0, 0, 0);
         *direct_ready_next = 0;
         *direct_table_gen = direct_table_gen.wrapping_add(1);
+        *fresh_addr_next = 0;
+        *cached_list6 = (0, None);
+        crate::indirect::batch::clear_list7_cache();
+        *recycled_clean = pipeline.is_null();
         graphics.clear();
         compute.clear();
         *vertex = [VertexView::default(); 32];
@@ -3456,6 +3654,7 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        self.recycled_clean = false;
         self.topology = topology;
         self.topology_set = true;
         let host = match topology {
@@ -3474,7 +3673,11 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.pipeline = pipeline as usize;
+        let p = pipeline as usize;
+        if p != 0 || self.pipeline != 0 {
+            self.recycled_clean = false;
+        }
+        self.pipeline = p;
     }
 
     #[inline]
@@ -3603,6 +3806,7 @@ impl State {
 
     /// A host compute library bound its own pipeline, root signature and heaps.
     pub(crate) fn external_compute(&mut self) {
+        self.recycled_clean = false;
         self.host_pipeline = 0;
         self.clear_host_roots(None);
         self.host_heaps = [usize::MAX; 2];
@@ -3617,12 +3821,14 @@ impl State {
             let c = usize::from(compute);
             let bit = 1u64 << slot;
             self.root_arg_dirty[c] |= bit;
-            self.stage_ud_cache[c][0].dirty |= bit;
-            self.stage_ud_cache[c][1].dirty |= bit;
+            for ud in &mut self.stage_ud_cache[c] {
+                ud.dirty |= bit;
+            }
         }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.recycled_clean = false;
         self.heaps = [0; 2];
         self.heaps_cached = [None; 2];
         self.heap_buffers_ready = (0, 0, 0);
@@ -3659,6 +3865,7 @@ impl State {
         ) {
             return;
         }
+        self.recycled_clean = false;
         set(self.roots(compute), slot, Root::Table(handle));
         self.mark_root_arg_dirty(compute, slot);
     }
@@ -3670,6 +3877,7 @@ impl State {
         ) {
             return;
         }
+        self.recycled_clean = false;
         set(self.roots(compute), slot, Root::View(address));
         self.mark_root_arg_dirty(compute, slot);
     }
@@ -3684,6 +3892,7 @@ impl State {
         {
             return;
         }
+        self.recycled_clean = false;
         let roots = self.roots(compute);
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
             set(roots, slot, Root::Constants(Vec::new()));
@@ -3698,6 +3907,7 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        self.recycled_clean = false;
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
                 *slot = *v;
@@ -3707,6 +3917,7 @@ impl State {
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
+        self.recycled_clean = false;
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
             *slot = VertexView::default();
         }
@@ -3714,6 +3925,7 @@ impl State {
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
+        self.recycled_clean = false;
         self.index = view.copied().unwrap_or_default();
         self.ib_dirty = true;
     }
@@ -3724,6 +3936,7 @@ impl State {
     /// (25,662 times in a frame of another fork). `VICTORY_BIND_CACHE=0`
     /// sets them every time.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        self.recycled_clean = false;
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -3841,6 +4054,7 @@ impl State {
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        self.recycled_clean = false;
         #[cfg(feature = "diagnostics")]
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
@@ -3851,6 +4065,7 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        self.recycled_clean = false;
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         if scissor_test() {
@@ -3870,16 +4085,19 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        self.recycled_clean = false;
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        self.recycled_clean = false;
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        self.recycled_clean = false;
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
     }
@@ -3897,6 +4115,9 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.recycled_clean = false;
+        self.cached_list6 = (0, None);
+        crate::indirect::batch::clear_list7_cache();
         self.host_pipeline = 0;
         self.clear_host_roots(None);
         self.targets_clean_gen = (0, 0, 0);
@@ -4293,6 +4514,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.recycled_clean = false;
         let _p2_bind = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_BIND_TOTAL);
         clear_writes();
         if !compute && self.incompatible_depth_target && p.requires_depth_target {
@@ -4494,8 +4716,8 @@ impl State {
             if let Some((param, dwords)) = stage.user_data {
                 let stage_ptr = std::ptr::from_ref(stage) as usize;
                 let can_skip_ud = !stage.user_data_dynamic
-                    && idx < 2
-                    && made.len() <= 8
+                    && idx < 4
+                    && made.len() <= 16
                     && {
                         #[cfg(feature = "diagnostics")]
                         let diag_ok = !diag_user_clobbered;
@@ -4551,9 +4773,9 @@ impl State {
                             }
                         }
                     }
-                    if idx < 2 {
+                    if idx < 4 {
                         let cache = &mut self.stage_ud_cache[side_idx][idx];
-                        if !stage.user_data_dynamic && made.len() <= 8 {
+                        if !stage.user_data_dynamic && made.len() <= 16 {
                             cache.stage_ptr = stage_ptr;
                             cache.param = param;
                             cache.dirty &= !stage.user_data_slot_mask;
@@ -5113,8 +5335,12 @@ impl State {
         if LAST_STRIDES_FRAME.load(Ordering::Relaxed) != frame {
             LAST_STRIDES_FRAME.store(frame, Ordering::Relaxed);
         }
-        let last = if per_heap { &host.buffer_frame } else { &HEAP_BUFFERS_FRAME };
-        let Some(pass) = HeapPass::begin(last, frame) else {
+        let (claimed, done) = if per_heap {
+            (&host.buffer_claimed, &host.buffer_frame)
+        } else {
+            (&HEAP_BUFFERS_CLAIMED, &HEAP_BUFFERS_FRAME)
+        };
+        let Some(pass) = HeapPass::begin(claimed, done, frame) else {
             if HEAP_TEX_GATE.has_remaining_for(frame) {
                 let _p2_ht = crate::phase2_prof::span(crate::phase2_prof::t::HB_TEXTURES);
                 self.heap_textures(list, heap, host);
@@ -5216,13 +5442,17 @@ impl State {
             && let Some(gpu) = host.strides_gpu()
         {
             let per_heap = sweep_per_heap();
-            let claim_slot = if per_heap { &host.buffer_frame } else { &HEAP_BUFFERS_FRAME };
+            let (claimed, done) = if per_heap {
+                (&host.buffer_claimed, &host.buffer_frame)
+            } else {
+                (&HEAP_BUFFERS_CLAIMED, &HEAP_BUFFERS_FRAME)
+            };
             if should_prekick_heap_buffers(
                 crate::host::aside::on(),
                 frame,
                 LAST_STRIDES_FRAME.load(Ordering::Relaxed),
-                HeapPass::is_done(claim_slot, frame),
-            ) && let Some(pass) = HeapPass::begin(claim_slot, frame)
+                HeapPass::is_claimed(claimed, frame) || HeapPass::is_done(done, frame),
+            ) && let Some(pass) = HeapPass::begin(claimed, done, frame)
             {
                 let kick_started = std::time::Instant::now();
                 Self::kick_heap_buffers_aside(list, heap, host, gpu, frame, per_heap);
@@ -6061,13 +6291,7 @@ impl State {
         }
         host.commit_texture_queue_ops(&queue_ops);
         if should_mark_non_bake_gate(baking, on_time, room) {
-            let full_bytes_cap = if catchup
-                && (on_time >= TEXTURE_CATCHUP_THRESHOLD || fresh_due >= EARLY_CATCHUP_FRESH_THRESHOLD)
-            {
-                per_frame.saturating_mul(3)
-            } else {
-                per_frame
-            };
+            let full_bytes_cap = per_frame;
             if should_grant_non_bake_remaining(
                 room,
                 is_early_pass,
@@ -6148,6 +6372,7 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        self.recycled_clean = false;
         // It may write the arguments a window holds clamped.
         self.window = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -6667,6 +6892,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        self.recycled_clean = false;
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -6676,26 +6902,31 @@ impl State {
             None
         };
         let ran = if let Some(p) = prepared {
-            match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    self.mesh_scissor(list, true);
-                    #[cfg(feature = "diagnostics")]
-                    list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
-                    // (The host takes 65,535 groups in a dimension: more is
-                    // undefined there.)
-                    if x > 65_535 {
-                        once!(x, "a mesh dispatch of more groups than the host takes: cut");
-                    }
+            let raw_list = list.list.as_raw() as usize;
+            if self.cached_list6.0 != raw_list {
+                self.cached_list6 = (raw_list, list.list.cast::<ID3D12GraphicsCommandList6>().ok());
+            }
+            if self.cached_list6.1.is_some() {
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                self.mesh_scissor(list, true);
+                #[cfg(feature = "diagnostics")]
+                list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
+                // (The host takes 65,535 groups in a dimension: more is
+                // undefined there.)
+                if x > 65_535 {
+                    once!(x, "a mesh dispatch of more groups than the host takes: cut");
+                }
+                if let Some(l6) = self.cached_list6.1.as_ref() {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                    self.drew(list, Some(p));
-                    self.mesh_scissor(list, false);
-                    inc_drawn();
-                    true
                 }
-                Err(_) => false,
+                self.drew(list, Some(p));
+                self.mesh_scissor(list, false);
+                inc_drawn();
+                true
+            } else {
+                false
             }
         } else {
             false
@@ -7713,12 +7944,113 @@ impl State {
     /// once: its constant data is copied at submission either way, and the
     /// big tables the world binds would otherwise take hundreds of slots per
     /// draw, wrapping the dynamic slots onto lists not yet submitted.
+    /// 放置式描述符堆允许标题直接 CPU 字节写入而绕过描述符 API，禁止启用按块版本号跳哈希的 `fresh_addr_cache`。
+    #[inline]
+    const fn can_use_fresh_addr_cache(is_placed: bool) -> bool {
+        !is_placed
+    }
+
+    /// 写入/更新 `fresh_addr_cache` 环形缓存条目（`block_snap` 须在哈希扫描之前采样，零 TOCTOU）。
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn record_fresh_addr(
+        &mut self,
+        state_gen: u64,
+        rec_id: u64,
+        buf_epoch: u64,
+        write_epoch: u64,
+        table_gen: u64,
+        heap_ptr: usize,
+        table: u64,
+        n: u32,
+        block_snap: (u32, u8, [u64; 5]),
+        key: FreshTableKey,
+    ) {
+        let entry = FreshAddrEntry {
+            state_gen,
+            rec_id,
+            buf_epoch,
+            write_epoch,
+            table_gen,
+            heap_ptr,
+            table,
+            n,
+            first_block: block_snap.0,
+            block_count: block_snap.1,
+            block_vers: block_snap.2,
+            key,
+        };
+        let idx = self
+            .fresh_addr_cache
+            .iter()
+            .position(|e| {
+                e.state_gen == state_gen
+                    && e.rec_id == rec_id
+                    && e.heap_ptr == heap_ptr
+                    && e.table == table
+                    && e.n == n
+            })
+            .unwrap_or_else(|| {
+                let i = (self.fresh_addr_next as usize) & 15;
+                self.fresh_addr_next = self.fresh_addr_next.wrapping_add(1);
+                i
+            });
+        self.fresh_addr_cache[idx] = entry;
+    }
+
+    /// 查找与当前 `(state_gen, rec_id, buf_epoch, write_epoch, table_gen, heap_ptr, table, n)` 及
+    /// 64 槽块版本号完全一致且 `fresh_tables` 已完备的快跳条目，命中时直接跳过 `0..n` 读与 128 位哈希。
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn lookup_fresh_addr(
+        &self,
+        state_gen: u64,
+        rec_id: u64,
+        buf_epoch: u64,
+        write_epoch: u64,
+        table_gen: u64,
+        heap_ptr: usize,
+        table: u64,
+        n: u32,
+        block_snap: (u32, u8, [u64; 5]),
+        lazy_eligible: bool,
+        want_mask: SlotMask,
+    ) -> Option<FreshTableKey> {
+        let (b0, bcnt, bvers) = block_snap;
+        let len = usize::from(bcnt);
+        for e in &self.fresh_addr_cache {
+            if e.state_gen == state_gen
+                && e.rec_id == rec_id
+                && e.buf_epoch == buf_epoch
+                && e.write_epoch == write_epoch
+                && e.table_gen == table_gen
+                && e.heap_ptr == heap_ptr
+                && e.table == table
+                && e.n == n
+                && e.first_block == b0
+                && e.block_count == bcnt
+                && e.block_vers[..len] == bvers[..len]
+            {
+                if let Some(known) = self.fresh_tables.get(&e.key)
+                    && known.seen_table(table)
+                    && (known.populated_all
+                        || (lazy_eligible && want_mask.and_not(known.populated_mask).is_empty()))
+                {
+                    return Some(e.key);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        self.recycled_clean = false;
         let _p2_tbl = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_TABLES_TOTAL);
         let mut fresh = [0u64; 4];
         let mut resolved_groups: [Option<(
@@ -7953,11 +8285,50 @@ impl State {
                 continue;
             }
             // 按内容 128 位指纹 `(heap_ptr, n, h0, h1)` 跨 PSO 共享同一客体表；128 槽栈缓存覆盖全局大表 0（`n = 87`）。
+            // 若 64 槽分块版本号与 epoch 未变且 `fresh_tables` 已完备，则直接跳过 `0..n` 跨行读与 128 位哈希。
             let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let lazy_eligible = n <= SlotMask::CAP
+                && !group.has_high_used
+                && selected.iter().all(|&k| k < SlotMask::CAP);
+            let mut want_mask = group.used_mask;
+            if lazy_eligible {
+                for &k in selected.iter() {
+                    want_mask.set(k);
+                }
+            }
+            let title_first_snap = heap.index(table).filter(|tf| tf + n <= host.count());
+            // 仅对非放置式描述符堆启用 `fresh_addr_cache`；放置式堆允许标题 CPU 字节直写绕过描述符 API，
+            // 须走原本 `0..n` 读槽与 128 位内容哈希，防止同列表跨 draw 陈旧命中。
+            let block_snap = if Self::can_use_fresh_addr_cache(heap.is_placed()) {
+                title_first_snap.and_then(|tf| host.read_slot_block_vers(tf, n))
+            } else {
+                None
+            };
+            let addr_state_gen = self.reset_gen.0;
+            let addr_rec_id = list.recording_id();
+            let addr_buf_ep = list.buf_epoch();
+            let addr_tex_ep = list.write_epoch();
+            let addr_table_gen = self.direct_table_gen;
+            let fast_addr_key = block_snap.and_then(|bs| {
+                self.lookup_fresh_addr(
+                    addr_state_gen,
+                    addr_rec_id,
+                    addr_buf_ep,
+                    addr_tex_ep,
+                    addr_table_gen,
+                    heap_ptr,
+                    table,
+                    n,
+                    bs,
+                    lazy_eligible,
+                    want_mask,
+                )
+            });
             const CACHED_CAP: usize = 128;
             let mut cached_words = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; CACHED_CAP];
-            let cached_len = (n as usize).min(CACHED_CAP);
-            let key: FreshTableKey = {
+            let (key, cached_len): (FreshTableKey, usize) = if let Some(hit_key) = fast_addr_key {
+                (hit_key, 0)
+            } else {
                 let _p2_thash = crate::phase2_prof::span(crate::phase2_prof::t::TBL_HASH);
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -7969,7 +8340,7 @@ impl State {
                     }
                     h.add(w);
                 }
-                (heap_ptr, n, h.0, h.1)
+                ((heap_ptr, n, h.0, h.1), (n as usize).min(CACHED_CAP))
             };
             let read_cached = |k: u32, byte_off: u64| -> [u32; 3] {
                 if (k as usize) < cached_len && byte_off == u64::from(k) * 32 {
@@ -7980,15 +8351,6 @@ impl State {
                     unsafe { ((table + byte_off) as *const [u32; 3]).read_unaligned() }
                 }
             };
-            let lazy_eligible = n <= SlotMask::CAP
-                && !group.has_high_used
-                && selected.iter().all(|&k| k < SlotMask::CAP);
-            let mut want_mask = group.used_mask;
-            if lazy_eligible {
-                for &k in selected.iter() {
-                    want_mask.set(k);
-                }
-            }
             let plan_ptr = std::ptr::from_ref(plan) as usize;
             let plan_slot = (plan_ptr, slot);
             let reader = (plan_ptr, slot, plan.direct.len(), TESTED_DEPTH.get().0);
@@ -8274,6 +8636,22 @@ impl State {
                             }
                         }
                     }
+                    if fast_addr_key.is_none()
+                        && let Some(bs) = block_snap
+                    {
+                        self.record_fresh_addr(
+                            addr_state_gen,
+                            addr_rec_id,
+                            list.buf_epoch(),
+                            list.write_epoch(),
+                            self.direct_table_gen,
+                            heap_ptr,
+                            table,
+                            n,
+                            bs,
+                            key,
+                        );
+                    }
                     made.push((slot, first * 32));
                     continue;
                 }
@@ -8467,6 +8845,22 @@ impl State {
                                 }
                             }
                         }
+                    }
+                    if fast_addr_key.is_none()
+                        && let Some(bs) = block_snap
+                    {
+                        self.record_fresh_addr(
+                            addr_state_gen,
+                            addr_rec_id,
+                            list.buf_epoch(),
+                            list.write_epoch(),
+                            self.direct_table_gen,
+                            heap_ptr,
+                            table,
+                            n,
+                            bs,
+                            key,
+                        );
                     }
                     made.push((slot, first * 32));
                     continue;
@@ -8789,6 +9183,22 @@ impl State {
                         known.put_static_plan(plan_slot, built_static);
                     }
                 }
+                if fast_addr_key.is_none()
+                    && let Some(bs) = block_snap
+                {
+                    self.record_fresh_addr(
+                        addr_state_gen,
+                        addr_rec_id,
+                        list.buf_epoch(),
+                        list.write_epoch(),
+                        self.direct_table_gen,
+                        heap_ptr,
+                        table,
+                        n,
+                        bs,
+                        key,
+                    );
+                }
                 made.push((slot, first * 32));
                 continue;
             }
@@ -8890,6 +9300,20 @@ impl State {
                 }
             }
             self.fresh_tables.insert(key, fresh_entry);
+            if let Some(bs) = block_snap {
+                self.record_fresh_addr(
+                    addr_state_gen,
+                    addr_rec_id,
+                    list.buf_epoch(),
+                    list.write_epoch(),
+                    self.direct_table_gen,
+                    heap_ptr,
+                    table,
+                    n,
+                    bs,
+                    key,
+                );
+            }
             made.push((slot, first * 32));
         }
         crate::host::flush_retired_tls();
@@ -9214,6 +9638,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        self.recycled_clean = false;
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -9325,6 +9750,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        self.recycled_clean = false;
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -9415,6 +9841,7 @@ impl State {
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
+        self.recycled_clean = false;
         self.window = None;
         self.fenced = false;
         self.batch = None;
@@ -9429,6 +9856,7 @@ impl State {
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
+        self.recycled_clean = false;
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
@@ -9453,8 +9881,9 @@ impl State {
             self.batch = None;
             self.fenced = false;
         }
-        // A draw after dispatches waits for them.
-        if kind != DISPATCH {
+        // 仅当当前批存在未同步 GPU 写入（`b.wrote == true`）时，非 dispatch 间接绘制才需要执行 `synced()`；
+        // 复用干净批槽位时绝不误清 `targets_clean_gen` 与 `direct_table_gen`，保全连续间接绘制表缓存。
+        if kind != DISPATCH && self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.synced();
         }
         let (id, offset) = (args.id(), args.offset(arguments));
@@ -9488,6 +9917,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        self.recycled_clean = false;
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
@@ -11156,7 +11586,7 @@ mod tests {
         const MIB: u64 = 1 << 20;
         let per_frame = 256 * MIB;
 
-        // 1. 非烘焙默认态：同步时间预算收敛至 24 ms，不再使用旧的 250 ms。
+        // 1. 非烘焙默认态：同步时间预算收敛至 5 ms，彻底斩断 32 ms 负反馈。
         let normal = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: None,
@@ -11171,9 +11601,9 @@ mod tests {
             remaining_ms: None,
         });
         assert_eq!(normal, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame));
-        assert!(normal.0 <= Duration::from_millis(32));
+        assert_eq!(normal.0, Duration::from_millis(5));
 
-        // 2. 非烘焙 catchup 态（on_time >= 1024）：仅放大字节上限 3x，时间上限不暴乘到 750 ms。
+        // 2. 非烘焙高积压态：既不放大时间也不放大 3× 字节，剩余到期纹理交由 `texture::ahead` 后台推进。
         let non_bake_catchup = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: None,
@@ -11189,11 +11619,11 @@ mod tests {
         });
         assert_eq!(
             non_bake_catchup,
-            (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame * 3)
+            (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame)
         );
-        assert!(non_bake_catchup.0 <= Duration::from_millis(32));
+        assert_eq!(non_bake_catchup.0, Duration::from_millis(5));
 
-        // catchup 显式关闭时，即便 on_time >= 1024 也不放大字节上限。
+        // catchup 显式关闭时同样恒定 5 ms + 1× 字节。
         let catchup_off = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: None,
@@ -11209,7 +11639,7 @@ mod tests {
         });
         assert_eq!(catchup_off, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame));
 
-        // 3. 显式 VICTORY_TEXTURE_STAGE_MS 覆盖语义：非烘焙态原样尊重且 catchup 不再乘 3。
+        // 3. 显式 VICTORY_TEXTURE_STAGE_MS 覆盖语义：非烘焙态原样尊重且字节不放大 3×。
         for explicit in [0u64, 16, 40, 120] {
             let plain = heap_texture_pass_budget(HeapTextureBudgetInput {
                 per_frame_bytes: per_frame,
@@ -11239,10 +11669,10 @@ mod tests {
                 spent_bytes: 0,
                 remaining_ms: None,
             });
-            assert_eq!(burst, (Duration::from_millis(explicit), per_frame * 3));
+            assert_eq!(burst, (Duration::from_millis(explicit), per_frame));
         }
 
-        // 4. 烘焙态（baking == true）：完整保留原有 250 ms / catchup 750 ms 高吞吐语义，不拖慢加载建世。
+        // 4. 烘焙态（baking == true）：完整保留原有 250 ms / catchup 750 ms 与 3× 字节高吞吐语义，零损伤角色面部烘焙。
         let bake_plain = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: None,
@@ -11291,7 +11721,7 @@ mod tests {
         });
         assert_eq!(bake_explicit, (Duration::from_millis(300), per_frame * 3));
 
-        // 5. early_textures 显式 pass_budget：烘焙与纯僵尸帧保持原值；真实 fresh 积压 (>=256) 时升级防饿死。
+        // 5. early_textures 显式 pass_budget：烘焙与非烘焙均原样尊重（不再反向抬升至 24/32 ms 或 3× 字节）。
         let early_bake = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: Some(16),
@@ -11316,29 +11746,13 @@ mod tests {
             frame_time_ms: 16,
             limited_host_ram: false,
             baking: false,
-            pass_budget: Some((12, 64 * MIB, false)),
+            pass_budget: Some((5, 64 * MIB, false)),
             spent_bytes: 10 * MIB,
             remaining_ms: None,
         });
-        assert_eq!(early_first, (Duration::from_millis(12), 74 * MIB));
+        assert_eq!(early_first, (Duration::from_millis(5), 74 * MIB));
 
-        // 5b. 真实 fresh >= 256 突发时：非受限内存正常帧升级至 24 ms，低帧率 (>=60 ms) 放宽至 32 ms；
-        //     16 GB 受限内存（limited_host_ram = true）即便低帧率也严守 <= 24 ms！
-        let early_surge_60fps = heap_texture_pass_budget(HeapTextureBudgetInput {
-            per_frame_bytes: per_frame,
-            explicit_span_ms: None,
-            catchup: true,
-            on_time: EARLY_CATCHUP_FRESH_THRESHOLD,
-            fresh_due: EARLY_CATCHUP_FRESH_THRESHOLD,
-            frame_time_ms: 16,
-            limited_host_ram: false,
-            baking: false,
-            pass_budget: Some((12, 64 * MIB, false)),
-            spent_bytes: 0,
-            remaining_ms: None,
-        });
-        assert_eq!(early_surge_60fps, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame * 3));
-
+        // 5b. 即使 fresh >= 256 且帧耗 >= 60 ms，非烘焙也不再反向抬升至 24/32 ms 或 3× 字节。
         let early_surge_low_fps = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: None,
@@ -11348,26 +11762,26 @@ mod tests {
             frame_time_ms: LOW_FPS_FRAME_MS_THRESHOLD,
             limited_host_ram: false,
             baking: false,
-            pass_budget: Some((12, 64 * MIB, false)),
+            pass_budget: Some((5, 64 * MIB, false)),
             spent_bytes: 0,
             remaining_ms: None,
         });
-        assert_eq!(early_surge_low_fps, (Duration::from_millis(LOW_FPS_TEXTURE_STAGE_MS), per_frame * 3));
+        assert_eq!(early_surge_low_fps, (Duration::from_millis(LOW_FPS_TEXTURE_STAGE_MS), 64 * MIB));
 
-        let early_surge_16gb = heap_texture_pass_budget(HeapTextureBudgetInput {
+        let non_bake_low_fps = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: None,
             catchup: true,
             on_time: 600,
             fresh_due: EARLY_CATCHUP_FRESH_THRESHOLD,
             frame_time_ms: 120,
-            limited_host_ram: true,
+            limited_host_ram: false,
             baking: false,
-            pass_budget: Some((12, 64 * MIB, false)),
+            pass_budget: None,
             spent_bytes: 0,
             remaining_ms: None,
         });
-        assert_eq!(early_surge_16gb, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame * 3));
+        assert_eq!(non_bake_low_fps, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame));
 
         // 5c. 续跑通道 `remaining_ms` 严格钳位 `heap_buffers` 耗时，防止超额。
         let continued = heap_texture_pass_budget(HeapTextureBudgetInput {
@@ -11381,9 +11795,9 @@ mod tests {
             baking: false,
             pass_budget: None,
             spent_bytes: 32 * MIB,
-            remaining_ms: Some(11),
+            remaining_ms: Some(3),
         });
-        assert_eq!(continued, (Duration::from_millis(11), per_frame * 3));
+        assert_eq!(continued, (Duration::from_millis(3), per_frame));
 
         // 6. 极端大值使用饱和乘法不溢出。
         let saturated = heap_texture_pass_budget(HeapTextureBudgetInput {
@@ -11972,35 +12386,95 @@ mod tests {
         assert!(should_prekick_heap_buffers(true, 100, 99, false));
         assert!(should_prekick_heap_buffers(true, 100, 98, false));
 
-        // 2. `#5504` `HeapPass` 完成戳仅在 `finish()` 后发布，未 `finish()` 前对其他线程保持未完成态，
-        //    单调递增不回退，且 `u64::MAX` 饱和不溢出。
-        let slot = AtomicU64::new(0);
-        assert!(!HeapPass::is_done(&slot, 0));
-        let p0 = HeapPass::begin(&slot, 0).expect("frame 0 must claim");
-        assert!(!HeapPass::is_done(&slot, 0), "stamp must not publish before finish()");
+        // 2. `HeapPass` 先原子抢占 `claimed` 再进 `WHOLE_PASS`：
+        //    持有期间同帧兄弟调用立即零阻塞返回 `None`，未 `finish()` 即 drop 时自动回滚 `claimed` 允许重试。
+        let claimed = AtomicU64::new(0);
+        let done = AtomicU64::new(0);
+        assert!(!HeapPass::is_done(&done, 0));
+        let p0 = HeapPass::begin(&claimed, &done, 0).expect("frame 0 must claim");
+        assert!(HeapPass::is_claimed(&claimed, 0));
+        assert!(!HeapPass::is_done(&done, 0), "stamp must not publish before finish()");
+        // 持锁期间兄弟调用无需等待锁即返回 None。
+        assert!(HeapPass::begin(&claimed, &done, 0).is_none());
         p0.finish();
-        assert!(HeapPass::is_done(&slot, 0));
-        assert!(HeapPass::begin(&slot, 0).is_none());
+        assert!(HeapPass::is_done(&done, 0));
+        assert!(HeapPass::begin(&claimed, &done, 0).is_none());
 
-        let p100 = HeapPass::begin(&slot, 100).expect("frame 100 must claim");
-        assert!(!HeapPass::is_done(&slot, 100));
+        let p100 = HeapPass::begin(&claimed, &done, 100).expect("frame 100 must claim");
+        assert!(!HeapPass::is_done(&done, 100));
+        assert!(HeapPass::begin(&claimed, &done, 100).is_none());
         p100.finish();
-        assert!(HeapPass::is_done(&slot, 100));
-        assert!(HeapPass::begin(&slot, 100).is_none());
+        assert!(HeapPass::is_done(&done, 100));
+        assert!(HeapPass::begin(&claimed, &done, 100).is_none());
         // 乱序迟到的旧帧 99 必须被拒绝且不得回退槽值导致帧 100 再次派发。
-        assert!(HeapPass::begin(&slot, 99).is_none());
-        assert!(HeapPass::begin(&slot, 100).is_none());
+        assert!(HeapPass::begin(&claimed, &done, 99).is_none());
+        assert!(HeapPass::begin(&claimed, &done, 100).is_none());
 
-        // 若未调用 `finish()` 即 drop（异常退出），不得污染完成戳。
+        // 若未调用 `finish()` 即 drop（异常退出），自动回滚 `claimed` 且不污染 `done`。
         {
-            let _aborted = HeapPass::begin(&slot, 101).expect("frame 101 must claim");
+            let _aborted = HeapPass::begin(&claimed, &done, 101).expect("frame 101 must claim");
+            assert!(HeapPass::begin(&claimed, &done, 101).is_none());
         }
-        assert!(!HeapPass::is_done(&slot, 101));
-        HeapPass::begin(&slot, 101).expect("frame 101 retry after drop").finish();
-        assert!(HeapPass::is_done(&slot, 101));
+        assert!(!HeapPass::is_done(&done, 101));
+        assert!(!HeapPass::is_claimed(&claimed, 101));
+        HeapPass::begin(&claimed, &done, 101).expect("frame 101 retry after drop").finish();
+        assert!(HeapPass::is_done(&done, 101));
 
-        HeapPass::begin(&slot, u64::MAX).expect("u64::MAX must claim").finish();
-        assert!(HeapPass::begin(&slot, u64::MAX).is_none());
+        HeapPass::begin(&claimed, &done, u64::MAX).expect("u64::MAX must claim").finish();
+        assert!(HeapPass::begin(&claimed, &done, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn state_recycled_clean_and_fresh_addr_cache_invariants() {
+        use super::{FreshTable, SlotMask, State};
+
+        // 1. 干净初始化与重复空复位走 `recycled_clean` 快径，且一旦有任何状态写入即标脏触发完整复位。
+        let mut st = State::new_for_pipeline(std::ptr::null());
+        assert!(st.recycled_clean);
+        let gen0 = st.reset_gen.0;
+        let tgen0 = st.direct_table_gen;
+        st.reset(std::ptr::null());
+        assert!(st.recycled_clean);
+        assert_eq!(st.reset_gen.0, gen0, "干净列表空复位不得重复推世代做整表清零");
+        assert_eq!(st.direct_table_gen, tgen0);
+
+        let empty_tables = st.take_dynamic();
+        assert!(empty_tables.dynamic.is_empty());
+        assert!(st.recycled_clean, "空列表 take_dynamic 保持干净态");
+
+        st.set_table(false, 1, 0x2000);
+        assert!(!st.recycled_clean);
+        st.reset(std::ptr::null());
+        assert!(st.recycled_clean);
+        assert_ne!(st.reset_gen.0, gen0, "脏列表复位必须执行完整复位并推进 reset_gen");
+        assert!(st.graphics.is_empty());
+
+        // 2. `fresh_addr_cache` 仅在覆盖块版本号与 epoch 全匹配且 `fresh_tables` 已完备时命中，块版本变更即失效。
+        let key = (0xABCDusize, 87u32, 0x1111u64, 0x2222u64);
+        let mut ft = FreshTable::new_on_miss(64, 0x4000);
+        ft.populated_all = true;
+        st.fresh_tables.insert(key, ft);
+        let snap = (10u32, 2u8, [3u64, 5, 0, 0, 0]);
+        st.record_fresh_addr(st.reset_gen.0, 7, 1, 2, st.direct_table_gen, 0xABCD, 0x4000, 87, snap, key);
+        assert_eq!(
+            st.lookup_fresh_addr(st.reset_gen.0, 7, 1, 2, st.direct_table_gen, 0xABCD, 0x4000, 87, snap, true, SlotMask::empty()),
+            Some(key)
+        );
+        // 任意覆盖块版本号变化 -> 立即失效。
+        let bumped = (10u32, 2u8, [3u64, 6, 0, 0, 0]);
+        assert_eq!(
+            st.lookup_fresh_addr(st.reset_gen.0, 7, 1, 2, st.direct_table_gen, 0xABCD, 0x4000, 87, bumped, true, SlotMask::empty()),
+            None
+        );
+        // `direct_table_gen` 递增（如 `synced()`）-> 立即失效。
+        st.synced();
+        assert_eq!(
+            st.lookup_fresh_addr(st.reset_gen.0, 7, 1, 2, st.direct_table_gen, 0xABCD, 0x4000, 87, snap, true, SlotMask::empty()),
+            None
+        );
+        // 3. 放置式描述符堆允许标题 CPU 字节直写绕过 API，必须禁用 `fresh_addr_cache`。
+        assert!(!State::can_use_fresh_addr_cache(true));
+        assert!(State::can_use_fresh_addr_cache(false));
     }
 
     #[test]

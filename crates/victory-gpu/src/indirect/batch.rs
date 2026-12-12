@@ -12,6 +12,8 @@
 //! What the records charge the list's budget is as for records clamped
 //! alone, times the executions that read them.
 
+use std::cell::RefCell;
+
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
@@ -283,6 +285,39 @@ fn enhanced() -> bool {
     })
 }
 
+thread_local! {
+    /// 线程局部缓存最近一次 `ID3D12GraphicsCommandList` 裸指针对应的 `ID3D12GraphicsCommandList7`：
+    /// 持有强 COM 引用保证裸地址在缓存存活期内绝不被回收复用（无 ABA 风险），免除每批重复 `QueryInterface`。
+    static LIST7_CACHE: RefCell<(usize, Option<ID3D12GraphicsCommandList7>)> = const { RefCell::new((0, None)) };
+}
+
+/// 清空当前线程的 `ID3D12GraphicsCommandList7` 缓存，防止命令列表重置/释放后滞留 COM 引用。
+#[inline]
+pub(crate) fn clear_list7_cache() {
+    let _ = LIST7_CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            *cache = (0, None);
+        }
+    });
+}
+
+/// 在开启增强屏障时按裸列表指针复用 TLS 中已转换的 `ID3D12GraphicsCommandList7`，零 `AddRef`/`QueryInterface` 执行闭包。
+#[inline]
+fn with_list7<R>(l: &ID3D12GraphicsCommandList, f: impl FnOnce(Option<&ID3D12GraphicsCommandList7>) -> R) -> R {
+    if !enhanced() {
+        return f(None);
+    }
+    let raw = l.as_raw() as usize;
+    LIST7_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 != raw {
+            cache.1 = l.cast::<ID3D12GraphicsCommandList7>().ok();
+            cache.0 = raw;
+        }
+        f(cache.1.as_ref())
+    })
+}
+
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
@@ -297,53 +332,54 @@ pub(super) fn record(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
-    let list7 = enhanced().then(|| l.cast::<ID3D12GraphicsCommandList7>().ok()).flatten();
-    // SAFETY: an open list; our root signature and pipeline; live buffers:
-    // the sources and the table are read in the common state (promoted).
-    unsafe {
-        if let Some(l7) = &list7 {
-            // Each batch clamps into its own slots of the scratch buffer: no
-            // earlier execution reads where this one writes, so only the
-            // title's writes are waited for (and not after its own wait).
-            if wait {
-                l.ResourceBarrier(&[uav_barrier()]);
+    with_list7(l, |list7| {
+        // SAFETY: an open list; our root signature and pipeline; live buffers:
+        // the sources and the table are read in the common state (promoted).
+        unsafe {
+            if let Some(l7) = list7 {
+                // Each batch clamps into its own slots of the scratch buffer: no
+                // earlier execution reads where this one writes, so only the
+                // title's writes are waited for (and not after its own wait).
+                if wait {
+                    l.ResourceBarrier(&[uav_barrier()]);
+                }
+                let _ = (l7, before);
+            } else {
+                let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+                l.ResourceBarrier(&first[usize::from(!wait)..]);
             }
-            let _ = (l7, before);
-        } else {
-            let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
-            l.ResourceBarrier(&first[usize::from(!wait)..]);
+            l.SetComputeRootSignature(&c.root);
+            l.SetPipelineState(&c.pso);
+            for (i, source) in sources.into_iter().enumerate() {
+                l.SetComputeRootShaderResourceView(i as u32, source);
+            }
+            l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+            l.Dispatch(JOBS.div_ceil(64), 1, 1);
+            // Nothing else the pass writes is read before the next full wait
+            // (the budget, by the next pass): only the records have to be there.
+            // An enhanced barrier waits for compute work only: draws already
+            // sent keep running (a state change waits for every stage on AMD).
+            if let Some(l7) = list7 {
+                let records = [D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                    pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+                    Offset: 0,
+                    Size: u64::MAX,
+                }];
+                l7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: records.as_ptr() },
+                }]);
+                drop(std::mem::ManuallyDrop::into_inner(records.into_iter().next().unwrap().pResource));
+            } else {
+                l.ResourceBarrier(&[after]);
+            }
         }
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
-        for (i, source) in sources.into_iter().enumerate() {
-            l.SetComputeRootShaderResourceView(i as u32, source);
-        }
-        l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
-        l.Dispatch(JOBS.div_ceil(64), 1, 1);
-        // Nothing else the pass writes is read before the next full wait
-        // (the budget, by the next pass): only the records have to be there.
-        // An enhanced barrier waits for compute work only: draws already
-        // sent keep running (a state change waits for every stage on AMD).
-        if let Some(l7) = &list7 {
-            let records = [D3D12_BUFFER_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-                pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
-                Offset: 0,
-                Size: u64::MAX,
-            }];
-            l7.Barrier(&[D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_BUFFER,
-                NumBarriers: 1,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: records.as_ptr() },
-            }]);
-            drop(std::mem::ManuallyDrop::into_inner(records.into_iter().next().unwrap().pResource));
-        } else {
-            l.ResourceBarrier(&[after]);
-        }
-    }
+    });
 }

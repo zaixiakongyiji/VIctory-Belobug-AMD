@@ -76,6 +76,12 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
+    /// 是否为放置于标题内存中的描述符堆（支持标题 CPU 字节级直写，不经描述符 API 拦截）。
+    #[inline]
+    pub(crate) fn is_placed(&self) -> bool {
+        self.memory.is_none()
+    }
+
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
@@ -153,6 +159,7 @@ fn mirror(handle: u64) {
     crate::port_descriptors::mark(handle);
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
+            host.bump_slot_block(index);
             host.mirror(index, handle, false);
         }
         return;
@@ -163,6 +170,7 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
+                host.bump_slot_block(index);
                 host.mirror(index, handle, false);
             }
         }
@@ -214,6 +222,14 @@ static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::s
 #[cfg(windows)]
 static SYNC_ROUND_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 无锁镜像：已完成的最新正式同步轮号（`SYNC_ROUNDS.0.1`），供 `SyncedHeaps::drop` 零锁快返与短自旋检查。
+#[cfg(windows)]
+static SYNC_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `SyncedHeaps::drop` 阻塞条件变量前的有界短自旋上限（微秒），避免即将完成的同步轮无谓陷入内核睡眠。
+#[cfg(windows)]
+const SYNC_DROP_SPIN_US: u128 = 100;
+
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
 #[cfg(windows)]
@@ -230,8 +246,14 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
-            // (The submitting thread waits for its rounds.)
-            let mut priority = crate::cores::Priority::new();
+            // 强制保底 `ABOVE_NORMAL`，避免 `VICTORY_HELPER_PRIORITY=0` 时被普通后台线程饿死拖慢 `victory-submit`。
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                // SAFETY: 仅提升当前 `victory-heap-sync` 线程优先级。
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            }
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             /// A round is over, however it ends.
             struct Over;
@@ -239,6 +261,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 fn drop(&mut self) {
                     let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
                     r.1 += 1;
+                    SYNC_DONE.store(r.1, std::sync::atomic::Ordering::Release);
                     SYNC_ROUND_PENDING.store(is_round_pending(r.0, r.1), std::sync::atomic::Ordering::Release);
                     drop(r);
                     SYNC_ROUNDS.1.notify_all();
@@ -271,7 +294,6 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                     }
                 }
                 drop(r);
-                priority.keep();
                 let _over = asked.then(|| {
                     last = std::time::Instant::now();
                     Over
@@ -396,16 +418,34 @@ pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
 #[cfg(windows)]
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
         let Some(mine) = self.0 else {
             return;
         };
+        // 已完成快路径：单次原子读零锁直返。
+        if SYNC_DONE.load(Acquire) >= mine {
+            return;
+        }
         let began = std::time::Instant::now();
+        // 有界 100 µs 短自旋，捕获即将落地的同步轮免去 Condvar 内核切换开销。
+        let mut spins = 0u32;
+        loop {
+            if SYNC_DONE.load(Acquire) >= mine {
+                SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                return;
+            }
+            spins += 1;
+            if spins & 63 == 0 && began.elapsed().as_micros() >= SYNC_DROP_SPIN_US {
+                break;
+            }
+            std::hint::spin_loop();
+        }
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
         while rounds.1 < mine {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }
         drop(rounds);
-        SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 }
 
@@ -872,7 +912,13 @@ fn sync_heaps_inner(early: bool, inline_copied_before: bool) {
                     records
                 };
                 let at = std::time::Instant::now();
+                let mut last_ver_blk = u32::MAX;
                 for &index in &changed {
+                    let blk = index >> 6;
+                    if blk != last_ver_blk {
+                        host.bump_slot_block_idx(blk);
+                        last_ver_blk = blk;
+                    }
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
                         records
@@ -1607,6 +1653,9 @@ struct Views {
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
     shape_index: FastViewMap<Shape, u32>,
+    /// `list` 中当前 `View::Constant` / `View::Placed` 条目数的增量计数，供 `views_kept()` O(1) 无锁发布。
+    constants: u64,
+    placed: u64,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1622,8 +1671,99 @@ static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> = std::sync::LazyLoc
         ownerless: std::collections::VecDeque::new(),
         shapes: Vec::new(),
         shape_index: FastViewMap::default(),
+        constants: 0,
+        placed: 0,
     })
 });
+
+/// `views_kept()` 零锁原子镜像：`[free_len, est_bytes, constants, placed, shapes_len]`。
+static VIEWS_KEEP_STATS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// 无主视图（`ownerless`）二次机会位图：分块惰性分配，仅存在无主视图时启用，热命中零锁置位。
+static HAS_OWNERLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const OWNERLESS_MARK_WORDS: usize = GEN_CHUNK_SIZE / 64;
+static OWNERLESS_MARK: [std::sync::atomic::AtomicPtr<
+    [std::sync::atomic::AtomicU64; OWNERLESS_MARK_WORDS],
+>; GEN_CHUNKS] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; GEN_CHUNKS];
+
+#[inline]
+fn ownerless_mark_chunk(chunk_idx: usize, alloc: bool) -> *const [std::sync::atomic::AtomicU64; OWNERLESS_MARK_WORDS] {
+    use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Release}};
+    let Some(slot) = OWNERLESS_MARK.get(chunk_idx) else {
+        return std::ptr::null();
+    };
+    let ptr = slot.load(Acquire);
+    if !ptr.is_null() || !alloc {
+        return ptr;
+    }
+    let boxed: Box<[AtomicU64; OWNERLESS_MARK_WORDS]> =
+        Box::new(std::array::from_fn(|_| AtomicU64::new(0)));
+    let raw = Box::into_raw(boxed);
+    match slot.compare_exchange(std::ptr::null_mut(), raw, Release, Acquire) {
+        Ok(_) => raw,
+        Err(existing) => {
+            // SAFETY: 刚分配尚未发布，竞争失败立即释放。
+            unsafe { drop(Box::from_raw(raw)) };
+            existing
+        }
+    }
+}
+
+/// 标记无主视图槽位 `i` 近期被命中复用（热读路径读优先，免脏缓存行）。
+#[inline]
+fn mark_ownerless_used(i: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !HAS_OWNERLESS.load(Relaxed) {
+        return;
+    }
+    let idx = i as usize;
+    let ptr = ownerless_mark_chunk(idx >> GEN_CHUNK_SHIFT, false);
+    if ptr.is_null() {
+        return;
+    }
+    let local = idx & (GEN_CHUNK_SIZE - 1);
+    let bit = 1u64 << (local & 63);
+    // SAFETY: `ptr` 指向永不释放的已发布分块。
+    let word = unsafe { &(*ptr)[local >> 6] };
+    if word.load(Relaxed) & bit == 0 {
+        word.fetch_or(bit, Relaxed);
+    }
+}
+
+/// 在持有 `VIEWS` 写锁期间读取并清除无主视图槽位 `i` 的二次机会标记。
+#[inline]
+fn take_ownerless_used(i: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let idx = i as usize;
+    let ptr = ownerless_mark_chunk(idx >> GEN_CHUNK_SHIFT, false);
+    if ptr.is_null() {
+        return false;
+    }
+    let local = idx & (GEN_CHUNK_SIZE - 1);
+    let bit = 1u64 << (local & 63);
+    // SAFETY: `ptr` 指向永不释放的已发布分块。
+    let word = unsafe { &(*ptr)[local >> 6] };
+    word.load(Relaxed) & bit != 0 && (word.fetch_and(!bit, Relaxed) & bit != 0)
+}
+
+/// 为新入队的无主视图槽位确保分块存在并清零其二次机会标记。
+#[inline]
+fn init_ownerless_mark(i: u32) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let idx = i as usize;
+    let ptr = ownerless_mark_chunk(idx >> GEN_CHUNK_SHIFT, true);
+    if ptr.is_null() {
+        return;
+    }
+    let local = idx & (GEN_CHUNK_SIZE - 1);
+    let bit = 1u64 << (local & 63);
+    // SAFETY: `ptr` 指向永不释放的已发布分块。
+    unsafe { (*ptr)[local >> 6].fetch_and(!bit, Relaxed) };
+    if !HAS_OWNERLESS.load(Relaxed) {
+        HAS_OWNERLESS.store(true, Release);
+    }
+}
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1720,6 +1860,23 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
 }
 
 impl Views {
+    /// 在持有 `VIEWS` 写锁期间 O(1) 发布 `VIEWS_KEEP_STATS`，供 `views_kept()` 零锁读取。
+    #[inline]
+    fn publish_keep_stats(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let each = size_of::<(View, u32)>() as u64;
+        let shape = size_of::<Shape>() as u64;
+        let bytes = self.list.capacity() as u64 * each
+            + self.index.len() as u64 * each * 3 / 2
+            + self.shapes.capacity() as u64 * shape
+            + self.shape_index.len() as u64 * shape * 3 / 2;
+        VIEWS_KEEP_STATS[0].store(self.free.len() as u64, Relaxed);
+        VIEWS_KEEP_STATS[1].store(bytes, Relaxed);
+        VIEWS_KEEP_STATS[2].store(self.constants, Relaxed);
+        VIEWS_KEEP_STATS[3].store(self.placed, Relaxed);
+        VIEWS_KEEP_STATS[4].store(self.shapes.len() as u64, Relaxed);
+    }
+
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
     fn shape(&mut self, shape: Shape) -> Option<u32> {
@@ -1732,6 +1889,7 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        self.publish_keep_stats();
         Some(at)
     }
 
@@ -1757,16 +1915,37 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        self.entry_with_cap(view, ownerless_cap())
+    }
+
+    fn entry_with_cap(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
         let fresh = ownerless && !self.index.contains_key(&view);
         let words = self.entry_made(view);
         if fresh {
-            let cap = ownerless_cap();
+            init_ownerless_mark(words[0]);
             self.ownerless.push_back((words[0], words[1]));
+            // 二次机会淘汰：近期复用过的活跃无主视图移至队尾获二次机会，防止开世界回跑触发重传抖动。
+            let mut second_chances = 0usize;
+            let max_chances = cap.min(64);
             while cap != 0 && self.ownerless.len() > cap {
                 let Some((i, generation)) = self.ownerless.pop_front() else { break };
+                let still_live = self
+                    .list
+                    .get(i as usize)
+                    .is_some_and(|(_, cur)| *cur == generation);
+                if !still_live {
+                    continue;
+                }
+                if second_chances < max_chances && take_ownerless_used(i) {
+                    second_chances += 1;
+                    self.ownerless.push_back((i, generation));
+                    continue;
+                }
                 self.free_ownerless(i, generation);
             }
+        } else if ownerless {
+            mark_ownerless_used(words[0]);
         }
         words
     }
@@ -1782,17 +1961,26 @@ impl Views {
         self.index.remove(&view);
         // 立即以 `Release` 清零存活世代，阻断所有线程通过 TLS 命中已回收槽位。
         clear_live(i);
+        let _ = take_ownerless_used(i);
         self.list[i as usize].1 = next_generation(generation);
         self.free.push(i);
+        self.publish_keep_stats();
     }
 
     fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
+                let is_const = matches!(view, View::Constant(..));
+                let is_placed = matches!(view, View::Placed(..));
                 let (i, generation) = match self.free.pop() {
                     Some(i) => {
                         let slot = &mut self.list[i as usize];
+                        match slot.0 {
+                            View::Constant(..) => self.constants = self.constants.saturating_sub(1),
+                            View::Placed(..) => self.placed = self.placed.saturating_sub(1),
+                            _ => {}
+                        }
                         slot.0 = view.clone();
                         // `forget`/`free_ownerless` 已推进世代至 `1..=GENERATIONS`；兜底保证存活世代绝不为 `0`。
                         if slot.1 == 0 || slot.1 > GENERATIONS {
@@ -1807,12 +1995,18 @@ impl Views {
                         (len as u32 - 1, 1)
                     }
                 };
+                if is_const {
+                    self.constants += 1;
+                } else if is_placed {
+                    self.placed += 1;
+                }
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
                 // 先完成 `self.list[i]` 写入，再在写锁内以 `Release` 发布存活世代。
                 publish_live(i, generation);
+                self.publish_keep_stats();
                 return [i, generation];
             }
         };
@@ -2144,9 +2338,11 @@ fn words_for(view: View) -> [u32; 2] {
         .ok()
         .flatten();
     if let Some(words) = cached_words {
+        mark_ownerless_used(words[0]);
         return words;
     }
     let words = if let Some(words) = views_read().entry_of(&view) {
+        mark_ownerless_used(words[0]);
         words
     } else {
         views_write().entry(view.clone())
@@ -2184,27 +2380,13 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = views_read();
-    let each = size_of::<(View, u32)>() as u64;
-    let shape = size_of::<Shape>() as u64;
-    let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
-        match view {
-            View::Constant(..) => constants += 1,
-            View::Placed(..) => placed += 1,
-            _ => {}
-        }
-    }
     [
-        views.list.len() as u64,
-        views.free.len() as u64,
-        views.list.capacity() as u64 * each
-            + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
-        constants,
-        placed,
-        views.shapes.len() as u64,
+        VIEWS_LEN.load(Relaxed),
+        VIEWS_KEEP_STATS[0].load(Relaxed),
+        VIEWS_KEEP_STATS[1].load(Relaxed),
+        VIEWS_KEEP_STATS[2].load(Relaxed),
+        VIEWS_KEEP_STATS[3].load(Relaxed),
+        VIEWS_KEEP_STATS[4].load(Relaxed),
         NAMED_WHOLE[0].load(Relaxed),
         NAMED_WHOLE[1].load(Relaxed),
     ]
@@ -2383,6 +2565,7 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    views.publish_keep_stats();
 }
 
 /// Lock-free liveness check for a descriptor record `(i, generation)`.
@@ -3939,5 +4122,98 @@ mod tests {
         assert!(!y2);
         assert_eq!((m2, d2), (40, 0));
         assert_eq!(drainer.pending_slots(), 0);
+    }
+
+    #[test]
+    fn views_kept_atomic_stats_and_ownerless_second_chance() {
+        let _serial = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut views = Views {
+            list: Vec::new(),
+            index: FastViewMap::default(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            ownerless: std::collections::VecDeque::new(),
+            shapes: Vec::new(),
+            shape_index: FastViewMap::default(),
+            constants: 0,
+            placed: 0,
+        };
+        let cap = 8usize;
+        let mut items = Vec::new();
+        for k in 0..cap {
+            let v = View::Constant(0x1000 + (k as u64) * 256, 256);
+            let words = views.entry_with_cap(v.clone(), cap);
+            items.push((v, words));
+        }
+        assert_eq!(views.constants, cap as u64);
+        assert_eq!(views.ownerless.len(), cap);
+        // 标记队首 0 号无主条目为近期热用，淘汰新条目时应给它二次机会并改为淘汰 1 号。
+        mark_ownerless_used(items[0].1[0]);
+        let extra_v = View::Constant(0x9000, 256);
+        let _extra = views.entry_with_cap(extra_v.clone(), cap);
+        assert!(views.index.contains_key(&items[0].0), "热用无主槽应获二次机会保留");
+        assert!(
+            !views.index.contains_key(&items[1].0),
+            "未标记热用的冷槽应优先淘汰"
+        );
+        assert!(views.index.contains_key(&extra_v));
+        // 新条先占槽 8 再把槽 1 推入 `free`，`list` 中仍有 9 个 Constant 槽（1 个空闲待复用），与原全表扫描口径一致。
+        let count_consts = |v: &Views| v.list.iter().filter(|(x, _)| matches!(x, View::Constant(..))).count() as u64;
+        assert_eq!(views.free.len(), 1);
+        assert_eq!(views.constants, count_consts(&views));
+        assert_eq!(views.constants, (cap + 1) as u64);
+        assert_eq!(VIEWS_KEEP_STATS[0].load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(VIEWS_KEEP_STATS[2].load(std::sync::atomic::Ordering::Relaxed), (cap + 1) as u64);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(views_kept()[4], (cap + 1) as u64);
+        // 复用被释放的槽 1 写入 `View::Placed`：`constants` 精确减回 `cap`，`placed` 增至 `1`，`free` 归零。
+        let _ = views.entry_with_cap(View::Placed(false, [0; 14], [0; 16]), cap + 2);
+        assert_eq!(views.free.len(), 0);
+        assert_eq!(views.constants, cap as u64);
+        assert_eq!(views.constants, count_consts(&views));
+        assert_eq!(views.placed, 1);
+        assert_eq!(VIEWS_KEEP_STATS[2].load(std::sync::atomic::Ordering::Relaxed), cap as u64);
+        assert_eq!(VIEWS_KEEP_STATS[3].load(std::sync::atomic::Ordering::Relaxed), 1);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(views_kept()[5], 1);
+        // 恢复全局 `VIEWS` 对应的存活世代与原子统计镜像，避免影响同进程其他测试。
+        let g = views_write();
+        for idx in 0..views.list.len() {
+            if let Some((v, generation)) = g.list.get(idx)
+                && g.index.get(v) == Some(&(idx as u32))
+            {
+                publish_live(idx as u32, *generation);
+            } else {
+                clear_live(idx as u32);
+            }
+        }
+        g.publish_keep_stats();
+    }
+
+    #[test]
+    fn heap_is_placed_distinguishes_placed_and_owned_heaps() {
+        let mut backing = vec![0u8; 64 * 32];
+        let address = backing.as_mut_ptr() as u64;
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 64,
+            flags: 0,
+            nodes: 1,
+        };
+        let mut h = std::ptr::null();
+        // 标准非放置堆（由宿主自管内存）
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        assert!(!heap(h).is_placed(), "宿主分配的常规描述符堆不应判为 placed");
+        release(h);
+
+        // 尺寸不匹配的非放置退化路径
+        assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
+        assert!(!heap(h).is_placed(), "placement 尺寸不匹配时不应判为 placed");
+        release(h);
+
+        // 放置于标题内存中的描述符堆
+        assert_eq!(create(desc, Placement { address, size: 64 * 32 }, &mut h), S_OK);
+        assert!(heap(h).is_placed(), "放置式描述符堆必须识别为 placed 以禁止跳过槽内容哈希");
+        release(h);
     }
 }

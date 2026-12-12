@@ -320,9 +320,34 @@ impl DynamicBits {
     }
 }
 
+/// `HostHeap::queue_texture` / `tabled_in` 写端 16 分片异步入队缓冲项，消除录制/同步线程对 `self.textures` 的锁争用。
+const TEX_PENDING_SHARDS: usize = 16;
+
+#[derive(Clone, Copy)]
+enum PendingTexWrite {
+    Written { index: u32, frame: u64, due: u64, seen: bool },
+    Remove { index: u32 },
+    TakeOutTabled { index: u32 },
+}
+
+#[repr(align(64))]
+struct PaddedTexPending(Mutex<Vec<PendingTexWrite>>);
+
+impl PaddedTexPending {
+    fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+    /// `VICTORY_SWEEP_PER_HEAP=1` 模式下原子认领帧戳（先抢占再进 `WHOLE_PASS`，消除兄弟线程陪等）。
+    pub(crate) buffer_claimed: std::sync::atomic::AtomicU64,
+    /// `changed` 缓冲变更位图单调版本号，供 `heap_buffer_pass` 同帧零变更快速跳过重复入队。
+    buffer_changes_seq: std::sync::atomic::AtomicU64,
+    /// 按 64 槽分块的标题槽位修改版本号（每写入/镜像/清零递增），供 `draw::State::tables` 免重哈希复用 `FreshTable`。
+    slot_block_ver: Vec<std::sync::atomic::AtomicU64>,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -423,6 +448,12 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// 写端 16 分片待合并缓冲队列（由 `heap_textures` 侧批量排空进 `textures`），彻底解除录制/同步线程锁争用。
+    tex_pending: Box<[PaddedTexPending]>,
+    /// `tex_pending` 待排空事件总数（空时 `drain_pending_textures` 零锁直退）。
+    tex_pending_count: std::sync::atomic::AtomicUsize,
+    /// `textures.writes` 无锁原子镜像，供 `texture_news()` 零锁读取。
+    texture_writes: std::sync::atomic::AtomicU64,
     /// Its slots ([`Queued`]).
     queued: std::sync::Arc<Queued>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
@@ -824,6 +855,7 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 /// so the slot is immediately re-queued for normal list upload instead of remaining
 /// permanently stuck on the flat grey `neutral` placeholder.
 static AHEAD_REQUEUE: Mutex<Vec<(usize, u32, u64, u64)>> = Mutex::new(Vec::new());
+static AHEAD_REQUEUE_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Zero-overhead atomic texture-lifecycle health telemetry (logged every 5s as `TEX_HEALTH`):
 /// `[0]` flip `make()` returned `None` (re-queued), `[1]` flip found unmapped (re-queued),
@@ -835,7 +867,9 @@ pub(crate) static TEX_HEALTH: [std::sync::atomic::AtomicU64; 7] =
 
 fn requeue_ahead(heap: usize, index: u32, handle: u64, key: u64) {
     TEX_HEALTH[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner()).push((heap, index, handle, key));
+    let mut pending = AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    pending.push((heap, index, handle, key));
+    AHEAD_REQUEUE_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Makes the slots whose new texture's upload has run
@@ -1166,6 +1200,7 @@ impl Spans {
 /// pass last took the ranges ([`page_written`]). Kept apart from
 /// [`REMAPPED`] so that what such writes do is counted by itself.
 static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static PAGE_WRITTEN_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Since the start: such ranges kept for a pass; ranges dropped because no
 /// pass took them; slots of placed textures that held bytes of them when a
@@ -1207,11 +1242,13 @@ pub(crate) fn page_written(at: usize, len: usize) {
         ranges.clear();
     }
     ranges.push((start, end));
+    PAGE_WRITTEN_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Title memory the runtime mapped, unmapped or is about to write since a
 /// texture pass last took the ranges ([`remapped`]).
 static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static REMAPPED_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The lowest start and the highest end of any span of [`Spans`] so far
 /// (the start is `u64::MAX` until there is one): what the runtime does to
@@ -1272,6 +1309,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
         ranges.clear();
     }
     ranges.push((start, end));
+    REMAPPED_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -1520,7 +1558,18 @@ impl TextureQueue {
         self.by_due.insert((new_due, index));
     }
 
+    #[cfg(test)]
     fn take_out(&mut self, index: u32) -> bool {
+        if self.take_out_keep_queued(index) {
+            self.queued.set(index, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 将 `index` 移出 `slots`/`by_due` 但暂不清除 `queued` 原子位，交由 `HostHeap` 持写端分片锁核对无在途 `Written` 后安全清位。
+    fn take_out_keep_queued(&mut self, index: u32) -> bool {
         if let Some(old) = self.slots.remove(&index) {
             if old.due != DORMANT_DUE {
                 self.by_due.remove(&(old.due, index));
@@ -1528,7 +1577,6 @@ impl TextureQueue {
             let (ow, op) = Self::count_delta(&old);
             self.waiting_mem -= ow;
             self.partly_count -= op;
-            self.queued.set(index, false);
             true
         } else {
             false
@@ -1580,6 +1628,7 @@ impl TextureQueue {
         )
     }
 
+    #[cfg(test)]
     fn remove(&mut self, index: u32) {
         self.take_out(index);
     }
@@ -1685,6 +1734,7 @@ impl TextureQueue {
     }
 
     /// Slot `index` is up to date: out of the queue until written again.
+    #[cfg(test)]
     fn done(&mut self, index: u32, write: u64) {
         if self.slots.get(&index).is_some_and(|w| w.write == write) {
             self.take_out(index);
@@ -1771,13 +1821,19 @@ impl TextureQueue {
         });
     }
 
-    /// 批量应用一轮 `heap_textures` 收集的队列状态变更（单锁提交）。
-    fn apply_batch(&mut self, ops: &[TextureQueueOp]) {
+    /// 批量应用一轮 `heap_textures` 收集的队列状态变更（单锁提交），同时收集被移出队列的槽位供调用方分片安全清 `queued`。
+    fn apply_batch_collect(&mut self, ops: &[TextureQueueOp], removed: &mut Vec<u32>) {
         for &op in ops {
             match op {
                 TextureQueueOp::Done { index, write, again } => match again {
                     Some((frame, mapped)) => self.partly(index, write, frame, mapped),
-                    None => self.done(index, write),
+                    None => {
+                        if self.slots.get(&index).is_some_and(|w| w.write == write)
+                            && self.take_out_keep_queued(index)
+                        {
+                            removed.push(index);
+                        }
+                    }
                 },
                 TextureQueueOp::Later { index, write, frame, most, zombie_most } => {
                     self.later_with_cap(index, write, frame, most, zombie_most);
@@ -1789,6 +1845,15 @@ impl TextureQueue {
                     self.hold(index, write, due);
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn apply_batch(&mut self, ops: &[TextureQueueOp]) {
+        let mut removed = Vec::new();
+        self.apply_batch_collect(ops, &mut removed);
+        for index in removed {
+            self.queued.set(index, false);
         }
     }
 
@@ -2357,6 +2422,11 @@ impl HostHeap {
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(0),
+            buffer_claimed: std::sync::atomic::AtomicU64::new(0),
+            buffer_changes_seq: std::sync::atomic::AtomicU64::new(0),
+            slot_block_ver: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
+                .map(|_| std::sync::atomic::AtomicU64::new(1))
+                .collect(),
             heap,
             cpu,
             gpu,
@@ -2392,6 +2462,13 @@ impl HostHeap {
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
+            tex_pending: if sampler {
+                Box::new([])
+            } else {
+                (0..TEX_PENDING_SHARDS).map(|_| PaddedTexPending::new()).collect()
+            },
+            tex_pending_count: std::sync::atomic::AtomicUsize::new(0),
+            texture_writes: std::sync::atomic::AtomicU64::new(0),
             queued,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -2597,24 +2674,202 @@ impl HostHeap {
         self.strides.as_ref().map(|s| &s.0)
     }
 
+    /// 缓冲槽集合变更单调序列号：每次 `self.changed.put` 递增，供 `heap_buffer_pass` 同帧无变更零开销短路。
+    #[inline]
+    pub(crate) fn buffer_changes_seq(&self) -> u64 {
+        self.buffer_changes_seq.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// 递增标题槽 `index` 所属 64 槽块的修改版本号，使覆盖该块的 `FreshTable` 地址级快路径失效。
+    #[inline]
+    pub(crate) fn bump_slot_block(&self, index: u32) {
+        self.bump_slot_block_idx(index >> 6);
+    }
+
+    /// 按 64 槽块号递增修改版本号。
+    #[inline]
+    pub(crate) fn bump_slot_block_idx(&self, block: u32) {
+        if let Some(ver) = self.slot_block_ver.get(block as usize) {
+            ver.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// 读取 `[first, first + n)` 所覆盖的全部 64 槽块版本号（最多 5 块，即 `n <= 256` 必可完整覆盖）。
+    #[inline]
+    pub(crate) fn read_slot_block_vers(&self, first: u32, n: u32) -> Option<(u32, u8, [u64; 5])> {
+        if n == 0 || self.slot_block_ver.is_empty() {
+            return None;
+        }
+        let last = first.checked_add(n - 1)?;
+        let b0 = first >> 6;
+        let b1 = last >> 6;
+        let count = (b1 - b0 + 1) as usize;
+        if count > 5 || (b1 as usize) >= self.slot_block_ver.len() {
+            return None;
+        }
+        let mut vers = [0u64; 5];
+        for (i, dst) in vers.iter_mut().take(count).enumerate() {
+            *dst = self.slot_block_ver[b0 as usize + i].load(std::sync::atomic::Ordering::Acquire);
+        }
+        Some((b0, count as u8, vers))
+    }
+
+    /// 返回 `tabled_fast[word_idx]` 在 `frame` 下保证处于 `copied_tabled` 宽限期内的 32 槽位图；
+    /// 位为 1 必满足 `copied_tabled == true`（零假阳），位为 0 回退单槽精确检查（零假阴）。
+    #[inline]
+    pub(crate) fn tabled_fast_mask(&self, word_idx: usize, frame: u64) -> u32 {
+        if !self.copied_waits() {
+            return 0;
+        }
+        let Some(entry) = self.tabled_fast.get(word_idx) else {
+            return 0;
+        };
+        let val = entry.load(std::sync::atomic::Ordering::Acquire);
+        let s_now = (val >> 32) as u32;
+        if s_now == 0 {
+            return 0;
+        }
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        if (now.wrapping_sub(s_now) & !TABLED_READ) <= COPIED_FRAMES {
+            val as u32
+        } else {
+            0
+        }
+    }
+
+    /// 写端向 16 分片 `tex_pending` 缓冲入队，避免录制/同步线程争抢 `self.textures` 全局锁。
+    /// 对 `Written` 在同一分片锁内同步置位 `self.queued` 并递增 `self.texture_writes`，保证零假阴与立即可见。
+    fn push_pending_tex(&self, index: u32, op: PendingTexWrite) {
+        if self.tex_pending.is_empty() {
+            return;
+        }
+        let is_written = matches!(op, PendingTexWrite::Written { .. });
+        let shard = &self.tex_pending[(index as usize) & (TEX_PENDING_SHARDS - 1)];
+        let mut q = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(op);
+        if is_written {
+            self.queued.set(index, true);
+        }
+        self.tex_pending_count.fetch_add(1, std::sync::atomic::Ordering::Release);
+        drop(q);
+        if is_written {
+            self.texture_writes.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// 持 `self.textures` 锁期间安全清除已移出队列槽位的 `queued` 标志：
+    /// 逐分片核对无并发新入队的 `Written` 后再清位，严格遵循 `textures -> shard` 锁序，零死锁、零假阴。
+    fn clear_queued_slots(&self, textures: &TextureQueue, slots: &[u32]) {
+        if slots.is_empty() {
+            return;
+        }
+        if self.tex_pending.is_empty() {
+            for &idx in slots {
+                if !textures.slots.contains_key(&idx) {
+                    self.queued.set(idx, false);
+                }
+            }
+            return;
+        }
+        let mut by_shard: [Vec<u32>; TEX_PENDING_SHARDS] = std::array::from_fn(|_| Vec::new());
+        for &idx in slots {
+            if !textures.slots.contains_key(&idx) {
+                by_shard[(idx as usize) & (TEX_PENDING_SHARDS - 1)].push(idx);
+            }
+        }
+        for (s, list) in by_shard.into_iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let q = self.tex_pending[s].0.lock().unwrap_or_else(|e| e.into_inner());
+            if q.is_empty() {
+                for idx in list {
+                    self.queued.set(idx, false);
+                }
+            } else {
+                for idx in list {
+                    if !q.iter().any(|op| matches!(op, PendingTexWrite::Written { index, .. } if *index == idx)) {
+                        self.queued.set(idx, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 持 `self.textures` 锁时批量排空 16 分片 `tex_pending` 至 `TextureQueue`，保持同槽严格 FIFO 语义。
+    fn drain_pending_textures(&self, textures: &mut TextureQueue) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if self.tex_pending.is_empty() || self.tex_pending_count.load(Acquire) == 0 {
+            return;
+        }
+        let mut removed: Vec<u32> = Vec::new();
+        for (s, shard) in self.tex_pending.iter().enumerate() {
+            if self.tex_pending_count.load(Acquire) == 0 {
+                break;
+            }
+            let taken = {
+                let mut q = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+                if q.is_empty() {
+                    continue;
+                }
+                let ops = std::mem::take(&mut *q);
+                self.tex_pending_count.fetch_sub(ops.len(), Release);
+                ops
+            };
+            removed.clear();
+            for op in taken {
+                match op {
+                    PendingTexWrite::Written { index, frame, due, seen } => {
+                        textures.written(index, frame, due, seen);
+                    }
+                    PendingTexWrite::Remove { index } => {
+                        textures.take_out_keep_queued(index);
+                        removed.push(index);
+                    }
+                    PendingTexWrite::TakeOutTabled { index } => {
+                        if textures.take_out_keep_queued(index) {
+                            TABLED_WRITES[1].fetch_add(1, Relaxed);
+                        }
+                        removed.push(index);
+                    }
+                }
+            }
+            if !removed.is_empty() {
+                let q = self.tex_pending[s].0.lock().unwrap_or_else(|e| e.into_inner());
+                for &idx in &removed {
+                    if !textures.slots.contains_key(&idx)
+                        && (q.is_empty()
+                            || !q.iter().any(|op| {
+                                matches!(op, PendingTexWrite::Written { index, .. } if *index == idx)
+                            }))
+                    {
+                        self.queued.set(idx, false);
+                    }
+                }
+            }
+        }
+    }
+
     /// Up to `max` title slots whose texture view is due at `frame`, each
     /// with its write number and snapshot metadata, plus O(due) queue counts
     /// and the real `partly + fresh` backlog count (`fresh_due`).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<DueSlot>, [u64; 5], usize) {
         let (due, census, fresh_due) = {
-            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            self.drain_pending_textures(&mut textures);
             textures.all_due_and_census(frame, max > 0)
         };
         (TextureQueue::in_order(due, max), census, fresh_due)
     }
 
-    /// A number that changes when a slot is written or made due anew, and
-    /// whether memory was noted since a pass last took the notes.
+    /// 无锁检查纹理队列写序列号及 `REMAPPED`/`PAGE_WRITTEN`/`AHEAD_REQUEUE` 原子非空镜像。
     pub(crate) fn texture_news(&self) -> (u64, bool) {
-        let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
-        let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        let ahead_retry = !AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || ahead_retry)
+        use std::sync::atomic::Ordering::Acquire;
+        let writes = self.texture_writes.load(Acquire);
+        let noted = REMAPPED_NONEMPTY.load(Acquire)
+            || PAGE_WRITTEN_NONEMPTY.load(Acquire)
+            || AHEAD_REQUEUE_NONEMPTY.load(Acquire);
+        (writes, noted)
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2622,7 +2877,8 @@ impl HostHeap {
     /// look): for the card accounting line
     /// (`crate::resource::card_accounting`).
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
-        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_pending_textures(&mut textures);
         textures
             .by_due
             .range(..=(frame, u32::MAX))
@@ -2639,21 +2895,33 @@ impl HostHeap {
             return;
         }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        textures.apply_batch(ops);
+        self.drain_pending_textures(&mut textures);
+        let mut removed = Vec::new();
+        textures.apply_batch_collect(ops, &mut removed);
+        self.clear_queued_slots(&textures, &removed);
     }
 
     #[cfg(test)]
     pub(crate) fn texture_slot_done(&self, index: u32, write: u64, again: Option<(u64, u64)>) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_pending_textures(&mut textures);
         match again {
             Some((frame, mapped)) => textures.partly(index, write, frame, mapped),
-            None => textures.done(index, write),
+            None => {
+                if textures.slots.get(&index).is_some_and(|w| w.write == write)
+                    && textures.take_out_keep_queued(index)
+                {
+                    self.clear_queued_slots(&textures, &[index]);
+                }
+            }
         }
     }
 
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).room(frame)
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_pending_textures(&mut textures);
+        textures.room(frame)
     }
 
     /// Takes the ranges of title memory the runtime mapped, unmapped or
@@ -2667,28 +2935,44 @@ impl HostHeap {
     /// shortcut: the ranges are kept in one place for all heaps; the heap
     /// whose pass runs first takes them (a title has one view heap).
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         self.texture_slots_page_written(frame);
         let mut requeued = 0usize;
-        {
+        if AHEAD_REQUEUE_NONEMPTY.load(Acquire) {
             let mut pending = AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner());
             if !pending.is_empty() {
                 let own = std::ptr::from_ref(self) as usize;
                 let (mine, rest): (Vec<_>, Vec<_>) = pending.drain(..).partition(|&(h, _, _, _)| h == own);
+                let rest_nonempty = !rest.is_empty();
                 *pending = rest;
+                AHEAD_REQUEUE_NONEMPTY.store(rest_nonempty, Release);
                 drop(pending);
                 if !mine.is_empty() {
                     let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                    self.drain_pending_textures(&mut textures);
                     for (_, index, handle, key) in mine {
                         if key != 0 && record_key(handle) == key && !self.tabled_lately(index, frame) {
                             textures.changed(index, frame, frame);
                             requeued += 1;
                         }
                     }
+                    if requeued > 0 {
+                        self.texture_writes.fetch_add(requeued as u64, Release);
+                    }
                 }
+            } else {
+                AHEAD_REQUEUE_NONEMPTY.store(false, Release);
             }
         }
-        let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        if !REMAPPED_NONEMPTY.load(Acquire) {
+            return requeued;
+        }
+        let mut ranges = {
+            let mut guard = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = std::mem::take(&mut *guard);
+            REMAPPED_NONEMPTY.store(false, Release);
+            taken
+        };
         if ranges.is_empty() {
             return requeued;
         }
@@ -2700,9 +2984,13 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+        if !slots.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            self.drain_pending_textures(&mut textures);
+            for &slot in &slots {
+                textures.changed(slot, frame, frame + 1);
+            }
+            self.texture_writes.fetch_add(slots.len() as u64, Release);
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len() + requeued
@@ -2725,9 +3013,13 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+        if !slots.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            self.drain_pending_textures(&mut textures);
+            for &slot in &slots {
+                textures.changed(slot, frame, frame + 1);
+            }
+            self.texture_writes.fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Release);
         }
         slots.len()
     }
@@ -2745,7 +3037,16 @@ impl HostHeap {
     /// are left to their draws. Counted either way; returns how many slots
     /// it made due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
-        let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if !PAGE_WRITTEN_NONEMPTY.load(Acquire) {
+            return 0;
+        }
+        let ranges = {
+            let mut guard = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = std::mem::take(&mut *guard);
+            PAGE_WRITTEN_NONEMPTY.store(false, Release);
+            taken
+        };
         if ranges.is_empty() {
             return 0;
         }
@@ -2756,7 +3057,7 @@ impl HostHeap {
     /// the slots that held bytes of them, those of them uploaded before,
     /// and those made due (the latter, if `due`).
     fn slots_written_under(&self, ranges: &[(u64, u64)], frame: u64, due: bool) -> [usize; 3] {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::{Relaxed, Release};
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
@@ -2766,6 +3067,7 @@ impl HostHeap {
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let held = slots.len();
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_pending_textures(&mut textures);
         // Uploaded before: out of the queue, or in it after an upload (in
         // part, or whole and being looked at again).
         slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.fingerprint != 0));
@@ -2777,6 +3079,9 @@ impl HostHeap {
         for &slot in &slots {
             textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
         }
+        if !slots.is_empty() {
+            self.texture_writes.fetch_add(slots.len() as u64, Release);
+        }
         [held, slots.len(), slots.len()]
     }
 
@@ -2785,6 +3090,7 @@ impl HostHeap {
     /// it views), so bringing that texture up to date takes no memory of
     /// the card.
     pub(crate) fn texture_slot_made_from(&self, index: u32, handle: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
         if index >= self.count {
             return false;
         }
@@ -2802,8 +3108,25 @@ impl HostHeap {
         if key == 0 || self.made.get(index) != Some(key) {
             return false;
         }
+        // 无锁快路径：`quick` 仅在描述符与 `kept`/`kept_raw` 全部发布后才 Release 写入 `key`，
+        // 命中时直接检查 `kept_raw != 0` 即可免去 `self.made.lock(index)` 与 `self.kept` 锁争用。
+        if quick_mirror()
+            && self
+                .quick
+                .get(index as usize)
+                .is_some_and(|k| k.load(Acquire) == key)
+        {
+            return self
+                .kept_raw
+                .get(index as usize)
+                .is_some_and(|r| r.load(Acquire) != 0);
+        }
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        self.made.get(index) == Some(key)
+            && self
+                .kept_raw
+                .get(index as usize)
+                .is_some_and(|r| r.load(Acquire) != 0)
     }
 
     /// Whether a texture of about `bytes` made for slot `index` would take
@@ -2867,9 +3190,13 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+        if !slots.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            self.drain_pending_textures(&mut textures);
+            for &slot in &slots {
+                textures.changed(slot, frame, frame + 1);
+            }
+            self.texture_writes.fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Release);
         }
         crate::tiles::STATS[10].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
         slots.len()
@@ -2918,6 +3245,7 @@ impl HostHeap {
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
                 self.keep(slot, kept);
+                self.bump_slot_block(slot);
                 remade += 1;
             }
         }
@@ -3036,6 +3364,7 @@ impl HostHeap {
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
                 self.keep(index, kept);
+                self.bump_slot_block(index);
             }
             stale
         };
@@ -3118,6 +3447,7 @@ impl HostHeap {
             self.slot_state_clear_bits(index, SLOT_IN_BUFFERS);
             if should_mark_buffer_changed(false, false, true, true, false) {
                 self.changed.put(index);
+                self.buffer_changes_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -3224,6 +3554,7 @@ impl HostHeap {
         self.clear_twin(index);
         let old_kept = self.keep_ref_swap(index, made.kept.as_ref());
         self.quick_is(index, key);
+        self.bump_slot_block(index);
         drop(held);
         if let Some(old) = old_kept {
             crate::host::retire_resource(old);
@@ -3354,6 +3685,7 @@ impl HostHeap {
             batch.flush(self);
             for &(idx, key) in &flushed_quick {
                 self.quick_is(idx, key);
+                self.bump_slot_block(idx);
             }
             drop(shard_guards);
             for old in to_retire.drain(..) {
@@ -3451,6 +3783,8 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                self.quick_is(f.index, f.key);
+                self.bump_slot_block(f.index);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3485,9 +3819,12 @@ impl HostHeap {
         if !requeue.is_empty() {
             let frame = crate::frame::current();
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            self.drain_pending_textures(&mut textures);
+            let n = requeue.len() as u64;
             for slot in requeue {
                 textures.changed(slot, frame, frame + 1);
             }
+            self.texture_writes.fetch_add(n, std::sync::atomic::Ordering::Release);
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
         flipped
@@ -3539,6 +3876,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.keep(index, kept);
+        self.bump_slot_block(index);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -3610,10 +3948,7 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() && self.queued.may(index) {
-                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                if textures.take_out(index) {
-                    TABLED_WRITES[1].fetch_add(1, Relaxed);
-                }
+                self.push_pending_tex(index, PendingTexWrite::TakeOutTabled { index });
             }
         }
     }
@@ -3650,7 +3985,6 @@ impl HostHeap {
         if !(texture && !read_now) && !self.queued.may(index) {
             return;
         }
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         if texture && !read_now {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3658,9 +3992,9 @@ impl HostHeap {
             } else {
                 0
             };
-            textures.written(index, frame, due, seen);
+            self.push_pending_tex(index, PendingTexWrite::Written { index, frame, due, seen });
         } else {
-            textures.remove(index);
+            self.push_pending_tex(index, PendingTexWrite::Remove { index });
         }
     }
 
@@ -3845,9 +4179,10 @@ impl HostHeap {
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             for &(slot, _) in &stale {
-                textures.remove(slot);
+                if self.queued.may(slot) {
+                    self.push_pending_tex(slot, PendingTexWrite::Remove { index: slot });
+                }
             }
         }
         let stride = view.and_then(view_stride);
@@ -3881,6 +4216,7 @@ impl HostHeap {
         };
         if should_mark_buffer_changed(stride.is_some(), newly_added, was_removed, seen, from_hbp) {
             self.changed.put(index);
+            self.buffer_changes_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         stale
     }
@@ -4290,6 +4626,7 @@ impl HostHeap {
             if clear_meta {
                 let _ = self.note_buffer(index, None, false);
             }
+            self.bump_slot_block(index);
             old
         };
         if let Some(res) = old {
@@ -5813,6 +6150,14 @@ impl HostHeap {
     /// New records the title copied into slots `slots` in `frame` wait for
     /// the draw that may read them through a table.
     pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) {
+        let mut last_blk = u32::MAX;
+        for &slot in &slots {
+            let blk = slot >> 6;
+            if blk != last_blk {
+                self.bump_slot_block_idx(blk);
+                last_blk = blk;
+            }
+        }
         self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, slots));
     }
 
@@ -5975,6 +6320,7 @@ impl HostHeap {
                 self.made.set(index, 0);
                 self.make_null_batched(index, batch, to_retire);
                 let _ = self.note_buffer(index, None, false);
+                self.bump_slot_block(index);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 let _ = self.note_buffer(index, None, false);
@@ -5984,6 +6330,7 @@ impl HostHeap {
         if shown == key {
             return (Some(view), Vec::new());
         }
+        self.bump_slot_block(index);
         // Views of other textures in the memory this one describes
         // are stale: their host slots read nothing from here on, and
         // let go of the host copies they held.
@@ -6165,8 +6512,7 @@ impl HostHeap {
             to_retire.push(old);
         }
         if self.queued.may(index) {
-            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            textures.remove(index);
+            self.push_pending_tex(index, PendingTexWrite::Remove { index });
         }
         if (state & SLOT_SPANNED) != 0 || !spans_quick() {
             SPANS_QUICK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6191,7 +6537,11 @@ impl HostHeap {
             self.slot_state_clear_bits(index, SLOT_IN_BUFFERS);
             if removed && !from_hbp {
                 self.changed.put(index);
+                self.buffer_changes_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
+        }
+        if shown != 0 || has_kept {
+            self.bump_slot_block(index);
         }
     }
 
@@ -6488,7 +6838,8 @@ impl HostHeap {
                     continue;
                 };
                 if view_stride(&view).is_none() {
-                    // 非缓冲视图（如纹理）直接走单槽 `mirror` 保留 `show_new_later`/`keep_views` 语义。
+                    // 非缓冲视图（含纹理）统一经 `raced` 走持 `Made` 锁的完整 `self.mirror()`，
+                    // 保证 `made`/`quick`/`kept`/`placed`/`strides`/描述符原子一致（内部 `queue_texture` 已走 16 分片无锁队列）。
                     raced.push((out_pos, index));
                     continue;
                 }
@@ -6751,6 +7102,7 @@ impl HostHeap {
                         batch.flush(self);
                         for &(idx, key) in &flushed_quick {
                             self.quick_is(idx, key);
+                            self.bump_slot_block(idx);
                         }
                         drop(shard_guards);
 
@@ -6821,7 +7173,8 @@ impl HostHeap {
     /// `index` at `frame`, in a few words (diagnostics).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn texture_slot_state(&self, index: u32, frame: u64) -> String {
-        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_pending_textures(&mut textures);
         match textures.slots.get(&index) {
             None => "not queued".into(),
             Some(w) => format!(
@@ -11882,6 +12235,50 @@ mod tests {
         }
         assert!(heap.buffer_slots().is_empty());
         crate::shadow::unregister(shadow_tag, backing_addr);
+    }
+
+    #[test]
+    fn slot_block_ver_tabled_fast_and_sharded_tex_pending() {
+        let Some(heap) = HostHeap::new(false, 256) else {
+            return; // no host GPU
+        };
+        // 1. 64 槽块版本号按覆盖块精确递增且超过 5 块返回 None。
+        let (b0, cnt, v0) = heap.read_slot_block_vers(60, 10).expect("spans 2 blocks");
+        assert_eq!((b0, cnt), (0, 2));
+        heap.bump_slot_block(65);
+        let (_, _, v1) = heap.read_slot_block_vers(60, 10).expect("spans 2 blocks");
+        assert_eq!(v1[0], v0[0]);
+        assert_eq!(v1[1], v0[1] + 1);
+        assert!(heap.read_slot_block_vers(0, 321).is_none());
+
+        // 2. `tabled_fast_mask` 严格对齐 `COPIED_FRAMES` 窗口（零假阳）。
+        heap.slots_tabled(32, 8, 100);
+        assert_eq!(heap.tabled_fast_mask(1, 100) & 0xFF, 0xFF);
+        assert_eq!(heap.tabled_fast_mask(1, 100 + u64::from(COPIED_FRAMES)) & 0xFF, 0xFF);
+        assert_eq!(heap.tabled_fast_mask(1, 100 + u64::from(COPIED_FRAMES) + 1), 0);
+
+        // 3. 分片 `tex_pending` 写端无锁递增 `texture_news()`、保持同槽 FIFO，且排空/移除后精准清 `queued`。
+        let w_before = heap.texture_news().0;
+        heap.queue_texture(7, true, false, 200);
+        assert!(heap.queued.may(7));
+        assert!(heap.texture_news().0 > w_before);
+        let (due, _, _) = heap.texture_slots_due(200, 16);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].index, 7);
+        // 排空后移除再写（同分片 FIFO：Remove -> Written），最终必须保留在队列且 `queued == true`。
+        heap.queue_texture(7, false, false, 201);
+        heap.queue_texture(7, true, false, 202);
+        let (due2, _, _) = heap.texture_slots_due(202, 16);
+        assert_eq!(due2.len(), 1);
+        assert_eq!(due2[0].index, 7);
+        assert!(heap.queued.may(7));
+        // 提交 `Done` 后应安全清除 `queued`。
+        heap.commit_texture_queue_ops(&[TextureQueueOp::Done {
+            index: 7,
+            write: due2[0].write,
+            again: None,
+        }]);
+        assert!(!heap.queued.may(7));
     }
 
     #[test]

@@ -209,6 +209,11 @@ fn sync_early() -> Option<std::time::Duration> {
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
+/// 无锁镜像：`SYNC_ROUNDS` 是否存在未完成的正式提交轮（`asked != done`）。
+/// 每次持 `SYNC_ROUNDS.0` 互斥锁修改 `(asked, done)` 时同步更新，供后台清扫/排空以单次原子读实现微秒级抢占让出。
+#[cfg(windows)]
+static SYNC_ROUND_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
 #[cfg(windows)]
@@ -232,12 +237,16 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             struct Over;
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                    let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                    r.1 += 1;
+                    SYNC_ROUND_PENDING.store(is_round_pending(r.0, r.1), std::sync::atomic::Ordering::Release);
+                    drop(r);
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
             // Between the rounds asked for, while submissions come.
             let mut last = std::time::Instant::now();
+            let mut last_kept_sweep: Option<std::time::Instant> = None;
             let mut copied_before_drainer = CopiedBeforeDrainer::default();
             loop {
                 let mut r = rounds();
@@ -286,8 +295,9 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                     {
                         copied_before_drainer.clear();
                     }
-                    if !has_pending_sync_round() {
+                    if should_run_kept_sweep(last_kept_sweep, std::time::Instant::now(), has_pending_sync_round()) {
                         let _ = std::panic::catch_unwind(sweep_heaps_kept);
+                        last_kept_sweep = Some(std::time::Instant::now());
                     }
                 }
                 crate::phase2_prof::flush_tls();
@@ -302,6 +312,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
     rounds.0 += 1;
     let mine = rounds.0;
+    SYNC_ROUND_PENDING.store(is_round_pending(rounds.0, rounds.1), std::sync::atomic::Ordering::Release);
     drop(rounds);
     SYNC_ROUNDS.1.notify_all();
     SyncedHeaps(Some(mine))
@@ -324,6 +335,7 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     }
     let asked = rounds.0 < mark;
     rounds.0 = rounds.0.max(mark);
+    SYNC_ROUND_PENDING.store(is_round_pending(rounds.0, rounds.1), std::sync::atomic::Ordering::Release);
     drop(rounds);
     if asked {
         SYNC_ROUNDS.1.notify_all();
@@ -351,6 +363,7 @@ pub(crate) fn round_after_now() -> u64 {
     let (round, ask) = crate::port_journal::round_after(rounds.0, rounds.1);
     if ask {
         rounds.0 = round;
+        SYNC_ROUND_PENDING.store(is_round_pending(rounds.0, rounds.1), std::sync::atomic::Ordering::Release);
         drop(rounds);
         SYNC_ROUNDS.1.notify_all();
         crate::port_journal::STATS[crate::port_journal::ROUNDS_ASKED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -512,11 +525,29 @@ fn is_round_pending(asked: u64, done: u64) -> bool {
     asked != done
 }
 
+/// 无锁查询是否存在待处理的正式 `heap_sync` 提交轮，供后台排空与 `kept` 清扫循环内即时让出。
 #[cfg(windows)]
 #[inline]
-fn has_pending_sync_round() -> bool {
-    let r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-    is_round_pending(r.0, r.1)
+pub(super) fn has_pending_sync_round() -> bool {
+    SYNC_ROUND_PENDING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// `victory-heap-sync` 后台调用 `sweep_heaps_kept` 的最小时间间隔（50 ms），避免每帧高频进入清扫。
+#[cfg(windows)]
+const KEPT_SWEEP_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// 判断当前后台空闲窗口是否满足最小节流间隔且无新提交轮等待，从而允许执行 `sweep_heaps_kept`。
+#[cfg(windows)]
+#[inline]
+fn should_run_kept_sweep(
+    last_sweep: Option<std::time::Instant>,
+    now: std::time::Instant,
+    pending_round: bool,
+) -> bool {
+    if pending_round {
+        return false;
+    }
+    last_sweep.is_none_or(|prev| now.saturating_duration_since(prev) >= KEPT_SWEEP_MIN_INTERVAL)
 }
 
 /// 在 `victory-heap-sync` 释放 `Over` 唤醒 `victory-submit` 后，分批排空等待满 `COPIED_GRACE` 帧的
@@ -539,6 +570,9 @@ fn drain_copied_before(drainer: &mut CopiedBeforeDrainer) {
     {
         let heaps = crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_HEAPS_R, &SHADER_HEAPS);
         for &(start, end, at) in heaps.iter() {
+            if has_pending_sync_round() {
+                break;
+            }
             // SAFETY: 持有 `SHADER_HEAPS` 读锁期间已注册堆存活（`Heap::drop` 须获取写锁）。
             let heap = unsafe { &*(at as *const Heap) };
             let (Some(Some(host)), Some(_), Some(step)) =
@@ -555,6 +589,9 @@ fn drain_copied_before(drainer: &mut CopiedBeforeDrainer) {
     }
     if skipped_total > 0 {
         SYNCED[4].fetch_add(skipped_total, Relaxed);
+    }
+    if has_pending_sync_round() {
+        return;
     }
     let mut total_ns = 0u64;
     let (mirrored, _, _) = drainer.drain_until_yield(
@@ -614,12 +651,18 @@ pub(crate) fn sync_heaps() {
 fn sweep_heaps_kept() {
     use std::sync::atomic::Ordering::{AcqRel, Relaxed};
     static LAST_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    if has_pending_sync_round() {
+        return;
+    }
     let frame = crate::frame::current();
     if LAST_FRAME.load(Relaxed) == frame || LAST_FRAME.swap(frame, AcqRel) == frame {
         return;
     }
     let heaps = crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_HEAPS_R, &SHADER_HEAPS);
     for &(start, _, at) in heaps.iter() {
+        if has_pending_sync_round() {
+            break;
+        }
         // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
         let heap = unsafe { &*(at as *const Heap) };
         if heap.samplers() {
@@ -667,7 +710,7 @@ fn sync_heaps_inner(early: bool, inline_copied_before: bool) {
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
         let (pages_a_job, records_a_job) = sync_jobs();
-        // 细粒度微批领块（16 槽），压平 4 线程 `mirror_chunk` 尾延迟与小轮次退化。
+        // 动态微批领块上限（32 槽），兼顾负载均衡与线程池派发开销。
         let make_grain = records_a_job.min(SYNC_MAKE_GRAIN).max(1);
         if !early && inline_copied_before {
             // 同步模式（`!sync_aside()`）：保持原位内联排空，并计入 `HS_MIRROR` / `spent[2]`。
@@ -933,18 +976,18 @@ fn sync_heaps_inner(early: bool, inline_copied_before: bool) {
         if !null_clear.is_empty() || !make.is_empty() {
             let phase = crate::timeline::span("the heaps' records: made");
             let _p2_mir = crate::phase2_prof::span(crate::phase2_prof::t::HS_MIRROR);
-            if !null_clear.is_empty() {
-                crate::land::each_view(true, null_clear.len().div_ceil(make_grain), &|n| {
-                    let chunk = null_clear.chunks(make_grain).nth(n).unwrap_or_default();
-                    host.clear_null_chunk(chunk, start, step);
-                });
-            }
-            if !make.is_empty() {
-                crate::land::each_view(true, make.len().div_ceil(make_grain), &|n| {
-                    let chunk = make.chunks(make_grain).nth(n).unwrap_or_default();
-                    host.mirror_chunk(chunk, start, step);
-                });
-            }
+            let (null_jobs, total_jobs) = fused_mirror_jobs(null_clear.len(), make.len(), make_grain);
+            crate::land::each_view(true, total_jobs, &|n| {
+                match fused_mirror_job_at(n, null_clear.len(), make.len(), null_jobs, make_grain) {
+                    Some(MirrorJob::NullClear(from, to)) => {
+                        host.clear_null_chunk(&null_clear[from..to], start, step);
+                    }
+                    Some(MirrorJob::Make(from, to)) => {
+                        host.mirror_chunk(&make[from..to], start, step);
+                    }
+                    None => {}
+                }
+            });
             phase.end();
         }
         spent[2] += since(began);
@@ -1064,9 +1107,47 @@ const SYNC_PAGES: usize = 8;
 #[cfg(windows)]
 const SYNC_AT_A_TIME: usize = 256;
 
-/// `sync_heaps` 镜像阶段动态微批领块上限（16 槽），压平 4 线程 `mirror_chunk` 尾延迟。
+/// `sync_heaps` 镜像阶段动态微批领块上限（32 槽），避免过细切分放大线程池派发开销。
 #[cfg(windows)]
-const SYNC_MAKE_GRAIN: usize = 16;
+const SYNC_MAKE_GRAIN: usize = 32;
+
+/// `sync_heaps_inner` 单次并行派发中单个作业的目标切片（前段 `null_clear`，后段 `make`）。
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MirrorJob {
+    NullClear(usize, usize),
+    Make(usize, usize),
+}
+
+/// 将 `null_clear` 与 `make` 融合为单次 `each_view` 派发的 `(null_jobs, total_jobs)` 作业数。
+#[cfg(windows)]
+#[inline]
+fn fused_mirror_jobs(null_len: usize, make_len: usize, grain: usize) -> (usize, usize) {
+    let g = grain.max(1);
+    let null_jobs = null_len.div_ceil(g);
+    let make_jobs = make_len.div_ceil(g);
+    (null_jobs, null_jobs + make_jobs)
+}
+
+/// 根据融合派发作业号 `job` 映射到 `null_clear` 或 `make` 的切片区间 `[from..to)`。
+#[cfg(windows)]
+#[inline]
+fn fused_mirror_job_at(
+    job: usize,
+    null_len: usize,
+    make_len: usize,
+    null_jobs: usize,
+    grain: usize,
+) -> Option<MirrorJob> {
+    let g = grain.max(1);
+    if job < null_jobs {
+        let from = job * g;
+        (from < null_len).then_some(MirrorJob::NullClear(from, (from + g).min(null_len)))
+    } else {
+        let from = (job - null_jobs) * g;
+        (from < make_len).then_some(MirrorJob::Make(from, (from + g).min(make_len)))
+    }
+}
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was
@@ -3669,7 +3750,7 @@ mod tests {
 
         // 1. 分批排空（64 槽/批）+ 新提交轮抢占让出 + `CopiedBatchStep::Yield` 并发前让出 + 空闲窗口续跑直至清零。
         assert_eq!(COPIED_BEFORE_BATCH, 64);
-        assert_eq!(SYNC_MAKE_GRAIN, 16);
+        assert_eq!(SYNC_MAKE_GRAIN, 32);
         let mut drainer = CopiedBeforeDrainer::default();
         drainer.enqueue(0x1000_0000, 0x1001_0000, 32, 0x1111, (0..200u32).collect());
         assert_eq!(drainer.pending_slots(), 200);
@@ -3750,6 +3831,113 @@ mod tests {
         // 3. 真实 `SHADER_HEAPS` 校验路径：未注册伪地址条目被安全丢弃且绝不解引用。
         drainer.enqueue(0x7fff_0000, 0x7fff_1000, 32, 0xdead_beef, vec![1, 2, 3]);
         drain_copied_before(&mut drainer);
+        assert_eq!(drainer.pending_slots(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fused_mirror_dispatch_and_kept_sweep_throttle_boundaries() {
+        assert_eq!(SYNC_MAKE_GRAIN, 32);
+
+        // 1. 双空边界：总作业数为 0。
+        assert_eq!(fused_mirror_jobs(0, 0, SYNC_MAKE_GRAIN), (0, 0));
+        assert_eq!(fused_mirror_job_at(0, 0, 0, 0, SYNC_MAKE_GRAIN), None);
+
+        // 2. 仅 `null_clear` / 仅 `make` 单侧边界。
+        let (nj, tj) = fused_mirror_jobs(33, 0, SYNC_MAKE_GRAIN);
+        assert_eq!((nj, tj), (2, 2));
+        assert_eq!(fused_mirror_job_at(0, 33, 0, nj, SYNC_MAKE_GRAIN), Some(MirrorJob::NullClear(0, 32)));
+        assert_eq!(fused_mirror_job_at(1, 33, 0, nj, SYNC_MAKE_GRAIN), Some(MirrorJob::NullClear(32, 33)));
+        assert_eq!(fused_mirror_job_at(2, 33, 0, nj, SYNC_MAKE_GRAIN), None);
+
+        let (nj, tj) = fused_mirror_jobs(0, 65, SYNC_MAKE_GRAIN);
+        assert_eq!((nj, tj), (0, 3));
+        assert_eq!(fused_mirror_job_at(0, 0, 65, nj, SYNC_MAKE_GRAIN), Some(MirrorJob::Make(0, 32)));
+        assert_eq!(fused_mirror_job_at(1, 0, 65, nj, SYNC_MAKE_GRAIN), Some(MirrorJob::Make(32, 64)));
+        assert_eq!(fused_mirror_job_at(2, 0, 65, nj, SYNC_MAKE_GRAIN), Some(MirrorJob::Make(64, 65)));
+        assert_eq!(fused_mirror_job_at(3, 0, 65, nj, SYNC_MAKE_GRAIN), None);
+
+        // 3. 混合融合派发：单次 `0..total_jobs` 精确无重无漏覆盖 `null_clear` 与 `make`。
+        for &(null_len, make_len, grain) in &[
+            (1usize, 1usize, 32usize),
+            (32, 32, 32),
+            (33, 65, 32),
+            (100, 17, 32),
+            (2, 3, 0),
+        ] {
+            let (null_jobs, total_jobs) = fused_mirror_jobs(null_len, make_len, grain);
+            let mut covered_null = 0usize;
+            let mut covered_make = 0usize;
+            for job in 0..total_jobs {
+                match fused_mirror_job_at(job, null_len, make_len, null_jobs, grain) {
+                    Some(MirrorJob::NullClear(from, to)) => {
+                        assert_eq!(from, covered_null);
+                        assert!(to > from && to <= null_len);
+                        covered_null = to;
+                    }
+                    Some(MirrorJob::Make(from, to)) => {
+                        assert_eq!(from, covered_make);
+                        assert!(to > from && to <= make_len);
+                        covered_make = to;
+                    }
+                    None => panic!("job {job} out of total {total_jobs} must map to a slice"),
+                }
+            }
+            assert_eq!(covered_null, null_len);
+            assert_eq!(covered_make, make_len);
+            assert_eq!(fused_mirror_job_at(total_jobs, null_len, make_len, null_jobs, grain), None);
+        }
+
+        // 4. `sweep_heaps_kept` 50 ms 最小间隔节流与 `has_pending_sync_round` 即时抑制。
+        assert_eq!(KEPT_SWEEP_MIN_INTERVAL, std::time::Duration::from_millis(50));
+        let t0 = std::time::Instant::now();
+        assert!(should_run_kept_sweep(None, t0, false));
+        assert!(!should_run_kept_sweep(None, t0, true));
+        assert!(!should_run_kept_sweep(
+            Some(t0),
+            t0 + std::time::Duration::from_millis(49),
+            false,
+        ));
+        assert!(should_run_kept_sweep(
+            Some(t0),
+            t0 + std::time::Duration::from_millis(50),
+            false,
+        ));
+        assert!(!should_run_kept_sweep(
+            Some(t0),
+            t0 + std::time::Duration::from_millis(200),
+            true,
+        ));
+
+        // 5. 多堆排空在堆间切换遇到新提交轮时立即让出并保留次堆全部待处理槽。
+        let mut drainer = CopiedBeforeDrainer::default();
+        drainer.enqueue(0x4000_0000, 0x4001_0000, 32, 0x4444, (0..32u32).collect());
+        drainer.enqueue(0x5000_0000, 0x5001_0000, 32, 0x5555, (0..40u32).collect());
+        let done_heaps = std::cell::Cell::new(0usize);
+        let (m1, d1, y1) = drainer.drain_until_yield(
+            COPIED_BEFORE_BATCH,
+            || done_heaps.get() >= 1,
+            |_, _, _, at, chunk| {
+                assert_eq!(at, 0x4444);
+                assert_eq!(chunk.len(), 32);
+                done_heaps.set(done_heaps.get() + 1);
+                CopiedBatchStep::Done
+            },
+        );
+        assert!(y1);
+        assert_eq!((m1, d1), (32, 0));
+        assert_eq!(drainer.pending_slots(), 40);
+        let (m2, d2, y2) = drainer.drain_until_yield(
+            COPIED_BEFORE_BATCH,
+            || false,
+            |_, _, _, at, chunk| {
+                assert_eq!(at, 0x5555);
+                assert_eq!(chunk.len(), 40);
+                CopiedBatchStep::Done
+            },
+        );
+        assert!(!y2);
+        assert_eq!((m2, d2), (40, 0));
         assert_eq!(drainer.pending_slots(), 0);
     }
 }

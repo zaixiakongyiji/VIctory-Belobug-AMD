@@ -32,6 +32,7 @@
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -779,7 +780,7 @@ impl Layout {
         linear_len: usize,
         row_pitch: usize,
         depth_pitch: usize,
-    ) -> Result<&Mip, Error> {
+    ) -> Result<(&Mip, usize), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
         if (self.desc.dimension == Dimension::Tex3d && slice != 0) || slice >= self.slices {
@@ -808,7 +809,7 @@ impl Layout {
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
-        Ok(m)
+        Ok((m, need))
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
@@ -827,7 +828,8 @@ impl Layout {
         } else {
             (dst.len(), src.len())
         };
-        let m = self.checked_mip::<DETILE>(tiled_len, mip, slice, linear_len, row_pitch, depth_pitch)?;
+        let (m, need) =
+            self.checked_mip::<DETILE>(tiled_len, mip, slice, linear_len, row_pitch, depth_pitch)?;
         if let Some(config) = self.render_xor {
             for y in 0..256 {
                 // X0 and X1 select adjacent dwords in both equations.
@@ -838,6 +840,7 @@ impl Layout {
             return Ok(());
         }
         let depth = m.depth;
+        let height = m.height as usize;
         let first = slice;
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
@@ -866,41 +869,101 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
-        for z in 0..depth {
-            let (s, inner) = self.split(first + z);
-            let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                if linear {
-                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
-                } else {
-                    let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    if let Some((run_bytes, offsets)) = &regular {
-                        match *run_bytes {
-                            8 => regular_row::<8, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
-                            16 => regular_row::<16, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
-                            32 => regular_row::<32, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
-                            _ => unreachable!(),
+
+        // 复制线性行区间 `u0..u1`（单位 `u = z * height + y`），写入相对起点 `dst_at` 的目标切片。
+        let copy_range = |dst: &mut [u8], dst_at: usize, u0: usize, u1: usize| {
+            let mut u = u0;
+            while u < u1 {
+                let z = u / height;
+                let y0 = u % height;
+                let y1 = height.min(y0 + (u1 - u));
+                let (s, inner) = self.split(first + z as u32);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                let z_base = z * depth_pitch;
+                for y in y0..y1 {
+                    let linear_row = z_base + y * row_pitch - dst_at;
+                    if linear {
+                        let tiled_row = base + (y as u64) * u64::from(m.pitch) * n as u64;
+                        copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
+                    } else {
+                        let tiled_row = (base + self.row(m, y as u32, inner)) as usize;
+                        if let Some((run_bytes, offsets)) = &regular {
+                            match *run_bytes {
+                                8 => regular_row::<8, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
+                                16 => regular_row::<16, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
+                                32 => regular_row::<32, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
+                                _ => unreachable!(),
+                            }
+                            continue;
                         }
-                        continue;
+                        match chunk_size {
+                            Some(8) if tiled_row.is_multiple_of(8) => {
+                                copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(16) if tiled_row.is_multiple_of(16) => {
+                                copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(32) if tiled_row.is_multiple_of(32) => {
+                                copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                        }
+                        copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
                     }
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
-                    }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
                 }
+                u += y1 - y0;
             }
+        };
+
+        // 仅对 >= 16 MiB 的 detile 按 `(z, y)` 线性行切分最多 4 路并发（受进程级辅助线程上限约束）；
+        // 小纹理与 tile 直接内联执行且不触碰全局原子计数，避免小纹理线程调度开销回归。
+        const PARALLEL_MIN_BYTES: usize = 16 << 20;
+        let units = depth as usize * height;
+        let unit_at = |u: usize| (u / height) * depth_pitch + (u % height) * row_pitch;
+        let total = units.saturating_mul(bytes);
+        let ordered = depth == 1 || depth_pitch >= (height - 1) * row_pitch + bytes;
+        let wanted = if DETILE && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(4)
+                .min(total / (2 << 20))
+                .min(units)
+        } else {
+            1
+        };
+        let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
+        let workers = 1 + helpers.0;
+        if workers <= 1 {
+            copy_range(dst, 0, 0, units);
+            return Ok(());
         }
+        let per_band = units.div_ceil(workers);
+        let end = need;
+        let copy_range = &copy_range;
+        std::thread::scope(|scope| {
+            let mut rest = &mut dst[..end];
+            let mut at = 0usize;
+            let mut u0 = 0usize;
+            while u0 < units {
+                let u1 = (u0 + per_band).min(units);
+                let band_end = if u1 < units { unit_at(u1) } else { end };
+                let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                rest = tail;
+                let band_start = at;
+                at = band_end;
+                let mut run = move || {
+                    copy_range(band, band_start, u0, u1);
+                };
+                if u1 < units {
+                    scope.spawn(run);
+                } else {
+                    // 最后一段由调用者线程直接执行，减少额外唤醒与切换。
+                    run();
+                }
+                u0 = u1;
+            }
+        });
+        drop(helpers);
         Ok(())
     }
 
@@ -933,6 +996,43 @@ impl Layout {
             .map(|i| (i >> shift) * self.alignment as usize + p.run_offsets[i & (per_tile - 1)])
             .collect();
         Some((bytes, Cow::Owned(offsets)))
+    }
+}
+
+/// 全进程并行 detile 共享的额外辅助线程上限（不含各调用者自身，合计最多 4 路并行）。
+const DETILE_HELPERS: usize = 3;
+
+/// 当前占用中的 [`DETILE_HELPERS`] 辅助线程数。
+static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+/// 辅助线程配额 RAII 守卫，Drop 时自动归还（panic 安全）。
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    /// 申请至多 `want` 条辅助线程；配额耗尽时返回 0 退回单线程内联。
+    fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        if want == 0 {
+            return Helpers(0, busy);
+        }
+        let mut now = busy.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, Ordering::AcqRel);
+        }
     }
 }
 
@@ -1784,5 +1884,225 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
+    }
+
+    fn verify_parallel_roundtrip(
+        desc: Desc,
+        mip: u32,
+        slice: u32,
+        extra_pitch: usize,
+        extra_depth_pitch: usize,
+        ready: &dyn Fn(),
+    ) {
+        let layout = Layout::new(&desc).expect("valid layout");
+        let m = &layout.mips[mip as usize];
+        let n = desc.element_bytes as usize;
+        let row_bytes = m.width as usize * n;
+        let row_pitch = row_bytes + extra_pitch;
+        let depth_pitch = row_pitch * m.height as usize + extra_depth_pitch;
+
+        let mut tiled = vec![0u8; layout.size as usize];
+        for (i, b) in tiled.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
+        }
+        let mut linear = vec![0xAAu8; depth_pitch * m.depth as usize];
+        ready();
+        layout
+            .detile(&tiled, mip, slice, &mut linear, row_pitch, depth_pitch)
+            .expect("detile");
+
+        // 抽样校验每个像素地址与标量 `Layout::offset` 一致。
+        let step_x = (m.width / 17).max(1);
+        let step_y = (m.height / 17).max(1);
+        for z in 0..m.depth {
+            let z_coord = if desc.dimension == Dimension::Tex3d {
+                z
+            } else {
+                slice
+            };
+            for y in (0..m.height).step_by(step_y as usize) {
+                for x in (0..m.width).step_by(step_x as usize) {
+                    let off = layout.offset(mip, x, y, z_coord).unwrap() as usize;
+                    let lin = z as usize * depth_pitch + y as usize * row_pitch + x as usize * n;
+                    assert_eq!(&linear[lin..lin + n], &tiled[off..off + n]);
+                }
+            }
+        }
+
+        // 单线程 tile 写回再并行 detile，逐字节验证往返相等且行/切片填充区未被污染。
+        let mut retiled = vec![0u8; layout.size as usize];
+        layout
+            .tile(&mut retiled, mip, slice, &linear, row_pitch, depth_pitch)
+            .expect("tile");
+        let mut redetiled = vec![0x55u8; depth_pitch * m.depth as usize];
+        layout
+            .detile(&retiled, mip, slice, &mut redetiled, row_pitch, depth_pitch)
+            .expect("re-detile");
+        for z in 0..m.depth as usize {
+            for y in 0..m.height as usize {
+                let off = z * depth_pitch + y * row_pitch;
+                assert_eq!(
+                    &redetiled[off..off + row_bytes],
+                    &linear[off..off + row_bytes]
+                );
+                assert!(linear[off + row_bytes..off + row_pitch].iter().all(|&b| b == 0xAA));
+                assert!(redetiled[off + row_bytes..off + row_pitch].iter().all(|&b| b == 0x55));
+            }
+            if extra_depth_pitch > 0 {
+                let pad_start = z * depth_pitch + m.height as usize * row_pitch;
+                assert!(linear[pad_start..pad_start + extra_depth_pitch].iter().all(|&b| b == 0xAA));
+                assert!(redetiled[pad_start..pad_start + extra_depth_pitch].iter().all(|&b| b == 0x55));
+            }
+        }
+    }
+
+    #[test]
+    fn detile_of_large_2d_and_3d_mips_bands_rows_across_slices() {
+        for extra_pitch in [0, 64] {
+            verify_parallel_roundtrip(
+                Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 2048,
+                    height: 2048,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                0,
+                0,
+                extra_pitch,
+                0,
+                &|| {},
+            );
+            verify_parallel_roundtrip(
+                Desc {
+                    dimension: Dimension::Tex3d,
+                    width: 256,
+                    height: 256,
+                    depth: 64,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                0,
+                0,
+                extra_pitch,
+                if extra_pitch > 0 { 128 } else { 0 },
+                &|| {},
+            );
+        }
+    }
+
+    #[test]
+    fn detile_helpers_are_bounded_across_callers() {
+        let busy = AtomicUsize::new(0);
+        let a = Helpers::take(&busy, 3);
+        assert_eq!(a.0, 3);
+        let b = Helpers::take(&busy, 3);
+        assert_eq!(b.0, 0, "配额耗尽时应退回单线程内联");
+        drop(a);
+        let c = Helpers::take(&busy, 2);
+        let d = Helpers::take(&busy, 3);
+        assert_eq!((c.0, d.0), (2, 1), "仅分配剩余可用配额");
+        drop((b, c, d));
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        let h = Helpers::take(&busy, 3);
+                        peak.fetch_max(busy.load(Ordering::SeqCst), Ordering::SeqCst);
+                        drop(h);
+                    }
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= DETILE_HELPERS);
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn large_detiles_at_once_share_the_helpers() {
+        let start = std::sync::Barrier::new(4);
+        let cases = [
+            (
+                Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 2048,
+                    height: 2048,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                0usize,
+                0usize,
+            ),
+            (
+                Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 2048,
+                    height: 2048,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_D,
+                },
+                64,
+                0,
+            ),
+            (
+                Desc {
+                    dimension: Dimension::Tex3d,
+                    width: 256,
+                    height: 256,
+                    depth: 64,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                0,
+                0,
+            ),
+            (
+                Desc {
+                    dimension: Dimension::Tex3d,
+                    width: 256,
+                    height: 256,
+                    depth: 64,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                64,
+                128,
+            ),
+        ];
+        std::thread::scope(|s| {
+            for (desc, extra_pitch, extra_depth_pitch) in cases {
+                let start = &start;
+                s.spawn(move || {
+                    verify_parallel_roundtrip(desc, 0, 0, extra_pitch, extra_depth_pitch, &|| {
+                        start.wait();
+                    });
+                });
+            }
+        });
+        assert_eq!(DETILE_HELPERS_BUSY.load(Ordering::SeqCst), 0);
     }
 }

@@ -925,7 +925,7 @@ impl Layout {
         let wanted = if DETILE && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
             std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
-                .min(4)
+                .min(1 + detile_helpers_limit())
                 .min(total / (2 << 20))
                 .min(units)
         } else {
@@ -999,24 +999,49 @@ impl Layout {
     }
 }
 
-/// 全进程并行 detile 共享的额外辅助线程上限（不含各调用者自身，合计最多 4 路并行）。
+/// 全进程并行 detile 共享的额外辅助线程默认上限（> 16 逻辑核时最多 3 条辅助线程，合计 4 路并行）。
 const DETILE_HELPERS: usize = 3;
+/// `<= 16` 逻辑核平台收敛为最多 2 条辅助线程，减少大纹理瞬态并发对关键渲染线程的抢占。
+const DETILE_HELPERS_COMPACT: usize = 2;
 
-/// 当前占用中的 [`DETILE_HELPERS`] 辅助线程数。
+/// 根据逻辑核数返回全进程并行 detile 辅助线程上限。
+const fn detile_helpers_limit_for(logical_cores: usize) -> usize {
+    if logical_cores <= 16 {
+        DETILE_HELPERS_COMPACT
+    } else {
+        DETILE_HELPERS
+    }
+}
+
+/// 当前主机生效的并行 detile 辅助线程上限。
+fn detile_helpers_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        detile_helpers_limit_for(cores)
+    })
+}
+
+/// 当前占用中的并行 detile 辅助线程数。
 static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
 
 /// 辅助线程配额 RAII 守卫，Drop 时自动归还（panic 安全）。
 struct Helpers<'a>(usize, &'a AtomicUsize);
 
 impl<'a> Helpers<'a> {
-    /// 申请至多 `want` 条辅助线程；配额耗尽时返回 0 退回单线程内联。
+    /// 按当前主机核数上限申请至多 `want` 条辅助线程；配额耗尽时返回 0 退回单线程内联。
     fn take(busy: &'a AtomicUsize, want: usize) -> Self {
-        if want == 0 {
+        Self::take_up_to(busy, want, detile_helpers_limit())
+    }
+
+    /// 在指定配额上限 `limit` 内申请至多 `want` 条辅助线程。
+    fn take_up_to(busy: &'a AtomicUsize, want: usize, limit: usize) -> Self {
+        if want == 0 || limit == 0 {
             return Helpers(0, busy);
         }
         let mut now = busy.load(Ordering::Relaxed);
         loop {
-            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            let n = want.min(limit.saturating_sub(now));
             if n == 0 {
                 return Helpers(0, busy);
             }
@@ -2000,18 +2025,33 @@ mod tests {
 
     #[test]
     fn detile_helpers_are_bounded_across_callers() {
+        assert_eq!(detile_helpers_limit_for(8), 2);
+        assert_eq!(detile_helpers_limit_for(12), 2);
+        assert_eq!(detile_helpers_limit_for(16), 2);
+        assert_eq!(detile_helpers_limit_for(24), 3);
+
         let busy = AtomicUsize::new(0);
-        let a = Helpers::take(&busy, 3);
+        // <= 16 逻辑核配额上限为 2。
+        let a = Helpers::take_up_to(&busy, 3, DETILE_HELPERS_COMPACT);
+        assert_eq!(a.0, 2);
+        let b = Helpers::take_up_to(&busy, 2, DETILE_HELPERS_COMPACT);
+        assert_eq!(b.0, 0, "配额耗尽时应退回单线程内联");
+        drop((a, b));
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+
+        // > 16 逻辑核配额上限为 3。
+        let a = Helpers::take_up_to(&busy, 3, DETILE_HELPERS);
         assert_eq!(a.0, 3);
-        let b = Helpers::take(&busy, 3);
+        let b = Helpers::take_up_to(&busy, 3, DETILE_HELPERS);
         assert_eq!(b.0, 0, "配额耗尽时应退回单线程内联");
         drop(a);
-        let c = Helpers::take(&busy, 2);
-        let d = Helpers::take(&busy, 3);
+        let c = Helpers::take_up_to(&busy, 2, DETILE_HELPERS);
+        let d = Helpers::take_up_to(&busy, 3, DETILE_HELPERS);
         assert_eq!((c.0, d.0), (2, 1), "仅分配剩余可用配额");
         drop((b, c, d));
         assert_eq!(busy.load(Ordering::SeqCst), 0);
 
+        let limit = detile_helpers_limit();
         let peak = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..8 {
@@ -2024,7 +2064,7 @@ mod tests {
                 });
             }
         });
-        assert!(peak.load(Ordering::SeqCst) <= DETILE_HELPERS);
+        assert!(peak.load(Ordering::SeqCst) <= limit);
         assert_eq!(busy.load(Ordering::SeqCst), 0);
     }
 

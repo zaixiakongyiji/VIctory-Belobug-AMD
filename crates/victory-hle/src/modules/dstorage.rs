@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -325,7 +324,7 @@ struct Files {
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = dstorage_workers();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
@@ -588,14 +587,57 @@ static FILE_READS: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// 当前工作线程正在分发的合并发盘读缓冲：`(文件对象地址, 起始文件偏移, 已读字节)`。
     static SPAN: std::cell::RefCell<Option<(usize, u64, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+    /// 供合并发盘读复用的线程局部容量缓冲，避免每次合并读重新分配并触发零页缺页。
+    static SPAN_POOL: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// 离开作用域时强制清空线程局部 `SPAN`，防止异常提前退出残留大缓冲。
+/// 离开作用域时清空线程局部 `SPAN`，并将不超过上限的容量缓冲归还 `SPAN_POOL` 复用。
 struct SpanGuard;
 
 impl Drop for SpanGuard {
     fn drop(&mut self) {
-        SPAN.set(None);
+        if let Some((_, _, mut buf)) = SPAN.take()
+            && buf.capacity() <= buffers::CAP
+        {
+            buf.clear();
+            SPAN_POOL.with_borrow_mut(|pool| {
+                if buf.capacity() > pool.capacity() {
+                    *pool = buf;
+                }
+            });
+        }
+    }
+}
+
+/// 根据逻辑核数计算 DirectStorage 默认工作线程数：`(n / 4).clamp(2, 4)`（8C/16T 为 4）。
+const fn default_workers_for(logical_cores: usize) -> usize {
+    let q = logical_cores / 4;
+    if q < 2 {
+        2
+    } else if q > 4 {
+        4
+    } else {
+        q
+    }
+}
+
+/// DirectStorage 实际工作线程数（支持 `VICTORY_DSTORAGE_WORKERS` 覆盖，范围 1..=32）。
+fn dstorage_workers() -> usize {
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        let default = std::thread::available_parallelism()
+            .map_or(4, |n| default_workers_for(n.get()));
+        std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default, |n| n.clamp(1, 32))
+    })
+}
+
+/// 锁外按需精准唤醒 `wake` 条空闲工作线程，消除 `notify_all()` 惊群抢核。
+fn notify_workers(scheduler: &Scheduler, wake: usize) {
+    for _ in 0..wake {
+        scheduler.work.notify_one();
     }
 }
 
@@ -609,6 +651,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// 当前在 `scheduler.work` 上休眠等待的空闲工作线程数。
+    idle_workers: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -651,6 +695,7 @@ struct Job {
     lane: u64,
     seq: u64,
     request: Request,
+    file: Option<FileRef>,
     note: Note,
     staging: u64,
 }
@@ -673,6 +718,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    idle_workers: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -687,7 +733,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = dstorage_workers();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -696,7 +742,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, "dstorage: workers (VICTORY_DSTORAGE_WORKERS)");
     });
     Some(scheduler)
 }
@@ -833,19 +879,29 @@ pub(crate) mod stream_log {
 
 /// A worker: runs the next read (or contiguous same-file run) of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    // 后台流式解压与 IO 降为 BELOW_NORMAL，避免与关键渲染/提交线程抢核。
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: 修改当前自建工作线程的调度优先级。
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(jobs) = lanes.start_merged() else {
+            lanes.idle_workers += 1;
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes.idle_workers -= 1;
             continue;
         };
         drop(lanes);
-        run_merged(scheduler, &jobs);
+        run_merged(scheduler, jobs);
         lanes = scheduler.lock();
     }
 }
 
-/// 单条子请求执行完毕后立即回写 status、释放 staging 并唤醒等待者，
+/// 单条子请求执行完毕后立即回写 status、释放 staging 并锁外按需唤醒等待者，
 /// 防止合并批次内后续请求延迟前序请求的状态可见性而引发并发影子页误读。
 fn finished(
     scheduler: &'static Scheduler,
@@ -856,17 +912,20 @@ fn finished(
     let mut lanes = scheduler.lock();
     lanes.finish(job, result);
     lanes.count(job, started);
-    if std::mem::take(&mut lanes.starved) {
-        scheduler.work.notify_all();
-    }
+    let wake = if std::mem::take(&mut lanes.starved) {
+        lanes.wake_count()
+    } else {
+        0
+    };
     drop(lanes);
+    notify_workers(scheduler, wake);
     scheduler.finished.notify_all();
 }
 
 /// 执行单条或同文件相邻合并的一组任务（[`Lanes::start_merged`]）：
 /// 若多条请求可合并，先一次性发盘读入线程局部 `SPAN`，再逐条执行分发/解压/写目标内存并立即回写 status 与释放 staging；
 /// 若合并发盘读失败（例如尾部越界 EOF），`SPAN` 保持为空并自动回退到每条独立发盘读，避免误伤前序合法请求。
-fn run_merged(scheduler: &'static Scheduler, jobs: &[Job]) {
+fn run_merged(scheduler: &'static Scheduler, jobs: Vec<Job>) {
     let _clear_span = SpanGuard;
     if jobs.len() > 1 {
         let (first, last) = (&jobs[0].request, &jobs[jobs.len() - 1].request);
@@ -878,7 +937,12 @@ fn run_merged(scheduler: &'static Scheduler, jobs: &[Job]) {
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(0);
         if span_len > 0 && (span_len as u64) <= MERGE_MAX {
-            let mut span = vec![0u8; span_len];
+            let mut span = SPAN_POOL.with_borrow_mut(std::mem::take);
+            if span.len() < span_len {
+                span.resize(span_len, 0);
+            } else {
+                span.truncate(span_len);
+            }
             let probe = Request {
                 options: 0,
                 offset: start,
@@ -889,21 +953,30 @@ fn run_merged(scheduler: &'static Scheduler, jobs: &[Job]) {
                 MERGED[0].fetch_add(1, Ordering::Relaxed);
                 MERGED[1].fetch_add(jobs.len() as u64, Ordering::Relaxed);
                 SPAN.set(Some((first.source as usize, start, span)));
+            } else if span.capacity() <= buffers::CAP {
+                span.clear();
+                SPAN_POOL.with_borrow_mut(|pool| {
+                    if span.capacity() > pool.capacity() {
+                        *pool = span;
+                    }
+                });
             }
         }
     }
-    for job in jobs {
+    for mut job in jobs {
         let started = std::time::Instant::now();
-        let traced = Traced::start(job);
+        let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
         reading.end();
         walls_request(&job.request, &result, started);
-        stream_log::request(job, started, &result);
+        stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
-            traced.end(job, &result);
+            traced.end(&job, &result);
         }
-        finished(scheduler, job, started, result);
+        // 在重新获取调度器锁之前释放文件句柄引用，避免在锁内触发最终 `CloseHandle`。
+        drop(job.file.take());
+        finished(scheduler, &job, started, result);
     }
     drop(_clear_span);
     say_merges();
@@ -980,7 +1053,7 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(_, Read { request, .. }) = lane.reads.front()?;
+        let request = lane.reads.front()?.1.request;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
@@ -988,6 +1061,61 @@ impl Lanes {
             return None;
         }
         self.take_front(id, class)
+    }
+
+    /// 估算当前所有未关闭队列中按合并规则划分的独立批次数（达到 `cap` 即提前停止）。
+    fn pending_batches(&self, cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        let merge_on = merges();
+        let mut batches = 0usize;
+        for lane in self.lanes.values() {
+            if lane.closed || lane.reads.is_empty() {
+                continue;
+            }
+            if !merge_on {
+                batches = batches.saturating_add(lane.reads.len());
+                if batches >= cap {
+                    return cap;
+                }
+                continue;
+            }
+            let mut iter = lane.reads.iter();
+            let Some((_, first)) = iter.next() else {
+                continue;
+            };
+            batches += 1;
+            if batches >= cap {
+                return cap;
+            }
+            let mut run_start = first.request.offset;
+            let mut last = &first.request;
+            for (_, read) in iter {
+                let next = &read.request;
+                let span_ok = next
+                    .offset
+                    .checked_add(u64::from(next.source_size))
+                    .and_then(|end| end.checked_sub(run_start))
+                    .is_some_and(|span| span <= MERGE_MAX);
+                if continues(last, next) && span_ok {
+                    last = next;
+                } else {
+                    batches += 1;
+                    if batches >= cap {
+                        return cap;
+                    }
+                    run_start = next.offset;
+                    last = next;
+                }
+            }
+        }
+        batches
+    }
+
+    /// 按待处理合并批次数与空闲工作线程数取小值，计算应精准唤醒的线程数量。
+    fn wake_count(&self) -> usize {
+        self.pending_batches(self.idle_workers)
     }
 
     /// 先按权重轮询取出队首任务，再连续吸纳同队列中同文件、间隔 `<= MERGE_GAP`、
@@ -1001,8 +1129,11 @@ impl Lanes {
         }
         loop {
             let last = &jobs[jobs.len() - 1].request;
-            let Some(&(_, Read { request: next, .. })) =
-                self.lanes.get(&id).and_then(|l| l.reads.front())
+            let Some(next) = self
+                .lanes
+                .get(&id)
+                .and_then(|l| l.reads.front())
+                .map(|(_, r)| r.request)
             else {
                 break;
             };
@@ -1013,10 +1144,11 @@ impl Lanes {
                 break;
             };
             let next_staging = staging_bytes(&next);
-            if !continues(last, &next)
-                || span > MERGE_MAX
-                || self.staged.saturating_add(next_staging) > self.staging
-            {
+            if !continues(last, &next) || span > MERGE_MAX {
+                break;
+            }
+            if self.staged.saturating_add(next_staging) > self.staging {
+                self.starved = true;
                 break;
             }
             let Some(job) = self.take_front(id, class) else {
@@ -1030,7 +1162,7 @@ impl Lanes {
     /// 弹出 `id` 队列队首读请求并登记运行态、staging 与公平调度时钟。
     fn take_front(&mut self, id: u64, class: usize) -> Option<Job> {
         let lane = self.lanes.get_mut(&id)?;
-        let (seq, Read { request, note }) = lane.reads.pop_front()?;
+        let (seq, Read { request, file, note }) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq);
         self.staged += staging;
@@ -1043,6 +1175,7 @@ impl Lanes {
             lane: id,
             seq,
             request,
+            file,
             note,
             staging,
         })
@@ -1165,9 +1298,12 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.reads.clear();
-    lane.statuses.clear(); // releases their arrays
+    // 在调度器锁外释放未启动命令，防止文件对象或状态数组的最后一次 Release 在锁内执行。
+    let dropped = (
+        std::mem::take(&mut lane.unsubmitted),
+        std::mem::take(&mut lane.reads),
+        std::mem::take(&mut lane.statuses),
+    );
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1175,7 +1311,9 @@ fn close_lane(id: u64) {
             .unwrap_or_else(|e| e.into_inner());
     }
     lanes.lanes.remove(&id);
+    drop(lanes);
     scheduler.finished.notify_all();
+    drop(dropped);
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1219,10 +1357,53 @@ enum Command {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
+    file: Option<FileRef>,
     note: Note,
+}
+
+/// 在请求入队至执行完成期间保活文件对象引用计数，防止标题提前 Release 导致悬垂读。
+struct FileRef {
+    file: *mut Instance<File>,
+    destination: usize,
+}
+
+impl FileRef {
+    /// 仅当请求以本模块文件对象为源且选项合法时增持引用计数。
+    fn of(request: &Request) -> Option<FileRef> {
+        if request.options & !(ZLIB | BCPACK | PAGE_DESTINATION) != 0 || request.source.is_null() {
+            return None;
+        }
+        let file = request.source.cast::<Instance<File>>().cast_mut();
+        add_ref_instance(file);
+        Some(FileRef {
+            file,
+            destination: request.destination as usize,
+        })
+    }
+}
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        if release(self.file) != 0 {
+            return;
+        }
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            let path = files
+                .iter()
+                .rev()
+                .find(|f| f.0 == self.file as usize)
+                .map_or("?", |f| f.1.as_str());
+            tracing::warn!(
+                path,
+                destination = format_args!("{:#x}", self.destination),
+                "dstorage: title released a file while a read was still in flight; kept alive until completion (first time only)"
+            );
+        });
+    }
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1448,8 +1629,9 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    let file = FileRef::of(&request);
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    queue(this, Command::Read(Read { request, file, note }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1508,7 +1690,10 @@ fn queue(this: QueueRef, command: Command) {
                 "dstorage: a queue full of commands that are not submitted submits itself"
             );
             lanes.submit(id, true);
-            scheduler.work.notify_all();
+            let wake = lanes.wake_count();
+            drop(lanes);
+            notify_workers(scheduler, wake);
+            lanes = scheduler.lock();
             continue;
         }
         lanes = scheduler
@@ -1520,10 +1705,14 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     lane.unsubmitted.push(command);
-    if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
+    let wake = if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
-        scheduler.work.notify_all();
-    }
+        lanes.wake_count()
+    } else {
+        0
+    };
+    drop(lanes);
+    notify_workers(scheduler, wake);
 }
 
 /// The title's submit, where its page lists become valid ([`half_submits`]):
@@ -1540,7 +1729,9 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
-    scheduler.work.notify_all();
+    let wake = lanes.wake_count();
+    drop(lanes);
+    notify_workers(scheduler, wake);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1585,23 +1776,34 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        // The compressed bytes aren't needed past here: not held while BCPack unpacks.
-        drop(source);
-        Cow::Owned(packed)
+    let read_len = if options & MEMORY_SOURCE != 0 {
+        0
     } else {
-        source
+        request.source_size as usize
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    buffers::with(&buffers::SOURCE, read_len, |read| {
+        let source = read_source(request, read).map_err(|hr| fail(hr, "reading the source"))?;
+        // 压缩链顺序与主机一致：先 zlib，再 BCPack。
+        let two_stage = bc != 0 && options & ZLIB != 0;
+        let packed_len = if two_stage {
+            request.intermediate_size as usize
+        } else {
+            0
+        };
+        buffers::with(&buffers::PACKED, packed_len, |packed| {
+            let source = if two_stage {
+                let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+                &packed[..n]
+            } else {
+                source
+            };
+            into_destination(request, size, |out| match tables {
+                Some(tables) => bcpack::decode(bc, source, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+            })
+        })
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1699,18 +1901,50 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// 每工作线程复用的流式缓冲（保留上限 16 MiB），避免高频压缩/分页读反复申请并触发内核零页缺页；
+/// 超出上限的单次超大请求仍独立分配并在完成后立即归还系统。
+mod buffers {
+    use std::cell::RefCell;
+    use std::thread::LocalKey;
+
+    pub(super) const CAP: usize = 16 << 20;
+
+    thread_local! {
+        pub(super) static SOURCE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        pub(super) static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        pub(super) static STAGING: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn with<R>(
+        kept: &'static LocalKey<RefCell<Vec<u8>>>,
+        len: usize,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> R {
+        if len == 0 {
+            return f(&mut []);
+        }
+        if len > CAP {
+            let mut big = vec![0u8; len];
+            return f(&mut big);
+        }
+        kept.with_borrow_mut(|buf| {
+            if buf.len() < len {
+                buf.resize(len, 0);
+            }
+            f(&mut buf[..len])
+        })
+    }
+}
+
+/// 压缩请求的源数据：内存源直接借用，文件源读入复用的 `read` 缓冲。
+fn read_source<'a>(request: &Request, read: &'a mut [u8]) -> Result<&'a [u8], HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        // SAFETY: 请求完成前标题保证源内存至少持有 `size` 字节。
+        return Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) });
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    read_into(request, read)?;
+    Ok(read)
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -1852,44 +2086,48 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
-    // A page the title has just made, or a view the host refuses for a moment (commit
-    // or address space short while a load maps many at once), can come right a little
-    // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
-    // about 1.5 s in all).
-    static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let retries = *RETRIES.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
-    });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
-    let mut tries = 0;
-    while !written && tries < retries {
-        std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
-        tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
-    }
-    if written {
-        super::xmem::pages_written(pages, offset, n);
-        if tries > 0 {
-            tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
+    buffers::with(&buffers::STAGING, len, |data| {
+        let n = fill(data)?;
+        if n > len {
+            return Err(E_INVALIDARG);
         }
-        Ok(())
-    } else {
-        let known = super::xmem::pages_known(pages, offset, len);
-        tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
-        // Said aloud: the title never reads a request's result
-        // (it only polls for completion), so a destination left unwritten
-        // is a model or texture that silently holds whatever its pages
-        // held before.
-        tracing::warn!(
-            offset,
-            len,
-            pages = pages.len(),
-            "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
-        );
-        Err(E_INVALIDARG)
-    }
+        // A page the title has just made, or a view the host refuses for a moment (commit
+        // or address space short while a load maps many at once), can come right a little
+        // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
+        // about 1.5 s in all).
+        static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let retries = *RETRIES.get_or_init(|| {
+            std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
+        });
+        let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+        let mut tries = 0;
+        while !written && tries < retries {
+            std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
+            tries += 1;
+            written = super::xmem::write_physical(pages, offset, &data[..n]);
+        }
+        if written {
+            super::xmem::pages_written(pages, offset, n);
+            if tries > 0 {
+                tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
+            }
+            Ok(())
+        } else {
+            let known = super::xmem::pages_known(pages, offset, len);
+            tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
+            // Said aloud: the title never reads a request's result
+            // (it only polls for completion), so a destination left unwritten
+            // is a model or texture that silently holds whatever its pages
+            // held before.
+            tracing::warn!(
+                offset,
+                len,
+                pages = pages.len(),
+                "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
+            );
+            Err(E_INVALIDARG)
+        }
+    })
 }
 
 /// The page numbers `list` holds now, one per 64 KiB of destination.
@@ -2408,6 +2646,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            idle_workers: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -2423,7 +2662,11 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read {
+            request: r,
+            file: None,
+            note,
+        }));
     }
 
     #[test]
@@ -2772,6 +3015,7 @@ mod tests {
             .unsubmitted
             .push(Command::Read(Read {
                 request: r,
+                file: None,
                 note: Note::default(),
             }));
     }
@@ -2998,5 +3242,79 @@ mod tests {
 
         void(queue, 0x40);
         assert_eq!(xmem::XMemFreePhysicalPages(1, phys_pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn default_workers_and_precise_wake_count_match_merged_batches() {
+        // 默认工作线程数按 `(n / 4).clamp(2, 4)` 收敛，8C/16T 为 4。
+        assert_eq!(default_workers_for(4), 2);
+        assert_eq!(default_workers_for(8), 2);
+        assert_eq!(default_workers_for(12), 3);
+        assert_eq!(default_workers_for(16), 4);
+        assert_eq!(default_workers_for(32), 4);
+
+        const FILE_A: usize = 0x1000;
+        const FILE_B: usize = 0x2000;
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(1, 64));
+        l.idle_workers = 4;
+
+        // 队列 0 放入 3 条可合并连续读（同文件且总跨度 <= MERGE_MAX），只应算 1 个独立批次。
+        let k: u32 = 64 << 10;
+        push_file_read(&mut l, 0, ZLIB, FILE_A, 0, k);
+        push_file_read(&mut l, 0, ZLIB, FILE_A, u64::from(k), k);
+        push_file_read(&mut l, 0, ZLIB, FILE_A, u64::from(2 * k) + MERGE_GAP, k);
+        l.submit(0, false);
+        assert_eq!(l.wake_count(), 1, "可合并的连续读应仅唤醒 1 条工作线程");
+
+        // 队列 0 再加 1 条异文件读、队列 1 加 1 条独立读 -> 合计 3 个独立批次。
+        push_file_read(&mut l, 0, ZLIB, FILE_B, 0, k);
+        push_file_read(&mut l, 1, ZLIB, FILE_A, 8 << 20, k);
+        l.submit(0, false);
+        l.submit(1, false);
+        assert_eq!(l.wake_count(), 3);
+
+        // 空闲线程少于批次数时受 `idle_workers` 约束。
+        l.idle_workers = 2;
+        assert_eq!(l.wake_count(), 2);
+        l.idle_workers = 0;
+        assert_eq!(l.wake_count(), 0);
+    }
+
+    #[test]
+    fn worker_tls_buffers_reuse_up_to_cap_and_release_file_ref_after_read() {
+        // 1. 验证 TLS 缓冲在 <= CAP 时复用底层分配，超过 CAP 时退回一次性分配。
+        let p1 = buffers::with(&buffers::SOURCE, 64 << 10, |s| {
+            s.fill(0xAB);
+            s.as_ptr() as usize
+        });
+        let p2 = buffers::with(&buffers::SOURCE, 32 << 10, |s| s.as_ptr() as usize);
+        assert_eq!(p1, p2, "<= CAP 收缩切片应复用同一线程局部缓冲");
+        buffers::with(&buffers::STAGING, 128 << 10, |s| assert_eq!(s.len(), 128 << 10));
+        buffers::with(&buffers::PACKED, buffers::CAP + 64, |s| assert_eq!(s.len(), buffers::CAP + 64));
+
+        // 2. 标题在入队后提前释放文件对象，FileRef 应保活文件直至读取完成。
+        let plain = pattern(65_536);
+        let packed = compress_zlib(&plain);
+        let (_dir, file) = file_with(&packed);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut inflated = vec![0u8; plain.len()];
+        let req = request(
+            ZLIB,
+            inflated.as_mut_ptr().cast(),
+            plain.len(),
+            file,
+            0,
+            packed.len(),
+        );
+        enqueue(queue, &req);
+        let left = release(file.cast::<Instance<File>>());
+        assert_eq!(left, 1, "请求未完成前 FileRef 应保活文件引用");
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(inflated, plain);
+        void(queue, 0x40);
     }
 }

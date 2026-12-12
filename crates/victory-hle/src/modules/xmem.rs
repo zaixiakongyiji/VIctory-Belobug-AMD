@@ -13,7 +13,7 @@ use std::ffi::c_void;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -473,6 +473,10 @@ struct Section {
     /// and is removed on drop (and automatically on process exit via
     /// `FILE_FLAG_DELETE_ON_CLOSE`).
     backing: Option<(std::fs::File, PathBuf)>,
+    /// 当前在 `PHYSICAL.views` 中引用该 Section 的活跃视图计数（供慢调用探针低开销观测）。
+    active_views: AtomicU32,
+    /// 是否属于 Port 1 就地堆候选 Section（32 位图形堆或 `VICTORY_PORT_ALL=1` 多页连续区）。
+    port1: AtomicBool,
 }
 
 impl Section {
@@ -542,7 +546,8 @@ impl Section {
             return true;
         }
         let file_backed = self.backing.is_some();
-        if !counted(Call::Commit, || commit(base, len, file_backed)) {
+        let meta = CallMeta::from_section(base, len, self, index, false, false);
+        if !counted_meta(Call::Commit, meta, || commit(base, len, file_backed)) {
             return false;
         }
         for p in pages {
@@ -596,7 +601,7 @@ struct Physical {
     views: BTreeMap<usize, (usize, Slice)>,
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
-    holes: HashMap<usize, usize>,
+    holes: BTreeMap<usize, usize>,
 }
 
 impl Physical {
@@ -610,6 +615,112 @@ impl Physical {
                 index: s.index + (at - base) / PAGE,
                 section: s.section.clone(),
             })
+    }
+
+    /// 登记新映射视图并同步维护所属 Section 的活跃视图数与 Port 1 标记。
+    fn insert_view(&mut self, base: usize, len: usize, slice: Slice) {
+        slice.section.active_views.fetch_add(1, Ordering::Relaxed);
+        if (base < FOUR_GIB && port_on()) || (len > PAGE && port_all_on()) {
+            slice.section.port1.store(true, Ordering::Relaxed);
+        }
+        if let Some((_, old)) = self.views.insert(base, (len, slice)) {
+            old.section.active_views.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 移除已映射视图并同步递减所属 Section 的活跃视图数。
+    fn remove_view(&mut self, base: usize) -> Option<(usize, Slice)> {
+        let removed = self.views.remove(&base)?;
+        removed.1.section.active_views.fetch_sub(1, Ordering::Relaxed);
+        Some(removed)
+    }
+
+    /// 已知某占位符洞是否恰好起始于 `at`。
+    fn hole_starts(&self, at: usize) -> bool {
+        self.holes.contains_key(&at)
+    }
+
+    /// 已知某占位符洞是否恰好结束于 `at`。
+    fn hole_ends(&self, at: usize) -> bool {
+        self.holes
+            .range(..at)
+            .next_back()
+            .is_some_and(|(&start, &len)| start.saturating_add(len) == at)
+    }
+
+    /// 移除与 `[base, end)` 相交的全部已知洞记录，返回是否存在重叠洞（用于判断是否需合并占位符）。
+    fn clear_holes_overlapping(&mut self, base: usize, end: usize) -> bool {
+        let first = self
+            .holes
+            .range(..=base)
+            .next_back()
+            .filter(|(start, len)| start.saturating_add(**len) > base)
+            .map(|(&start, _)| start);
+        let keys: Vec<usize> = first
+            .into_iter()
+            .chain(self.holes.range(base.saturating_add(1)..end).map(|(&start, _)| start))
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        for k in keys {
+            self.holes.remove(&k);
+        }
+        true
+    }
+
+    /// 统计与 `[base, base + len)` 重叠的视图数量（达到 `cap` 即停止，用于自适应锁预算控制）。
+    fn count_views_in(&self, base: usize, len: usize, cap: usize) -> usize {
+        if len == 0 || cap == 0 {
+            return 0;
+        }
+        let end = base.saturating_add(len);
+        let mut count = 0usize;
+        if self
+            .views
+            .range(..=base)
+            .next_back()
+            .is_some_and(|(&at, &(size, _))| at.saturating_add(size) > base)
+        {
+            count += 1;
+            if count >= cap {
+                return count;
+            }
+        }
+        for _ in self.views.range(base.saturating_add(1)..end) {
+            count += 1;
+            if count >= cap {
+                return count;
+            }
+        }
+        count
+    }
+
+    /// 统计完全落入 `[base, base + len)` 内部的既有视图数（`at >= base && at + size <= end`），至多计数到 `cap`。
+    /// 判定口径与 `unmap_excess_views_yielding` 严格一致，避免跨边界视图导致让锁循环空转。
+    fn count_interior_views_in(&self, base: usize, len: usize, cap: usize) -> usize {
+        if len == 0 || cap == 0 {
+            return 0;
+        }
+        let end = base.saturating_add(len);
+        let mut count = 0usize;
+        for (&at, &(size, _)) in self.views.range(base..end) {
+            if at >= base && at.saturating_add(size) <= end {
+                count += 1;
+                if count >= cap {
+                    return count;
+                }
+            }
+        }
+        count
+    }
+
+    /// 判断 `at` 是否严格落入某条既有视图内部（`vbase < at < vbase + vlen`）。
+    fn splits_existing_view(&self, at: usize) -> bool {
+        self.views
+            .range(..at)
+            .next_back()
+            .is_some_and(|(&vbase, &(vlen, _))| vbase < at && at < vbase.saturating_add(vlen))
     }
 }
 
@@ -708,9 +819,41 @@ pub(crate) fn stream_notice() -> bool {
 /// The views, changed by the title's mapping calls; held for as long as
 /// those take (the host maps, commits and unmaps under it).
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
+/// 当前阻塞等待 `PHYSICAL` 锁的线程数，用于多批循环放锁后反插队让出。
+static PHYSICAL_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 fn physical() -> MutexGuard<'static, Physical> {
+    if let Ok(guard) = PHYSICAL.try_lock() {
+        return guard;
+    }
+    PHYSICAL_WAITERS.fetch_add(1, Ordering::Acquire);
+    struct WaitGuard;
+    impl Drop for WaitGuard {
+        fn drop(&mut self) {
+            PHYSICAL_WAITERS.fetch_sub(1, Ordering::Release);
+        }
+    }
+    let _waiting = WaitGuard;
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 获取 `PHYSICAL` 锁，并在开启流式日志时将锁等待耗时累计至 `costed.waited`。
+fn lock_physical(costed: &mut Option<Costed>) -> MutexGuard<'static, Physical> {
+    if let Some(c) = costed.as_mut() {
+        let started = std::time::Instant::now();
+        let guard = physical();
+        c.waited = c.waited.saturating_add(started.elapsed().as_nanos() as u64);
+        guard
+    } else {
+        physical()
+    }
+}
+
+/// 若有其他线程正排队等待 `PHYSICAL`，在批次放锁后主动让出时间片，防止 Windows SRWLOCK 热核插队。
+fn yield_if_physical_contended() {
+    if PHYSICAL_WAITERS.load(Ordering::Acquire) > 0 {
+        std::thread::yield_now();
+    }
 }
 
 /// The title's pages. Apart from the views: DirectStorage looks pages up at
@@ -772,6 +915,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         backing,
+        active_views: AtomicU32::new(0),
+        port1: AtomicBool::new(false),
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -1339,6 +1484,7 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
 static MAPPING: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
 
 pub(crate) fn map_costs() -> Option<String> {
+    probe::flush_summary();
     let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
     let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
     (n[0] + n[5] > 0).then(|| {
@@ -1361,22 +1507,336 @@ enum Call {
     Commit = 13,
 }
 
-/// Runs `f`, a system call, and counts it while the streaming log is on.
-fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
-    if !super::dstorage::stream_log::on() {
+impl Call {
+    fn op_id(self) -> u8 {
+        match self {
+            Call::Unmap => 0,
+            Call::Map => 1,
+            Call::Split => 2,
+            Call::Commit => 3,
+        }
+    }
+}
+
+/// 供零热路径开销慢调用探针携带的栈上轻量元数据（纯 `Copy`，无分配/无引用计数克隆）。
+#[derive(Clone, Copy, Default)]
+struct CallMeta {
+    at: usize,
+    len: usize,
+    section_handle: usize,
+    section_offset: u64,
+    section_views: u32,
+    /// bit0=had, bit1=own, bit2=file_backed, bit3=is_port1
+    flags: u8,
+}
+
+impl CallMeta {
+    fn addr(at: usize, len: usize) -> Self {
+        Self { at, len, ..Default::default() }
+    }
+
+    fn from_section(at: usize, len: usize, section: &Section, index: usize, had: bool, own: bool) -> Self {
+        let flags = u8::from(had)
+            | (u8::from(own) << 1)
+            | (u8::from(section.backing.is_some()) << 2)
+            | (u8::from(section.port1.load(Ordering::Relaxed)) << 3);
+        Self {
+            at,
+            len,
+            section_handle: section.handle as usize,
+            section_offset: (index * PAGE) as u64,
+            section_views: section.active_views.load(Ordering::Relaxed),
+            flags,
+        }
+    }
+
+    fn from_slice(at: usize, len: usize, slice: Option<&Slice>, had: bool, own: bool) -> Self {
+        match slice {
+            Some(s) => Self::from_section(at, len, &s.section, s.index, had, own),
+            None => Self {
+                at,
+                len,
+                flags: u8::from(had) | (u8::from(own) << 1),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// 慢调用探针：仅当 `VICTORY_XMEM_PROBE_US > 0` 且单次系统调用耗时 `>= threshold_us` 时通过
+/// `try_lock()` 记录环形样本与聚合摘要；默认关闭（0）下热路径零计时、零锁、零分配。
+mod probe {
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+
+    use super::{Call, CallMeta};
+
+    pub(super) const CALLER_OTHER: u8 = 0;
+    pub(super) const CALLER_MAP_PAGES: u8 = 1;
+    pub(super) const CALLER_MAP_ALIASES: u8 = 2;
+    pub(super) const CALLER_SCATTER: u8 = 3;
+    pub(super) const CALLER_UNMAP: u8 = 4;
+    pub(super) const CALLER_MAP_ALIAS: u8 = 5;
+
+    thread_local! {
+        static CALLER: Cell<u8> = const { Cell::new(CALLER_OTHER) };
+    }
+
+    /// 线程局部调用源守卫，退出时自动还原外层调用源。
+    pub(super) struct CallerGuard(u8);
+
+    impl CallerGuard {
+        pub(super) fn enter(caller: u8) -> Self {
+            if threshold_us() == 0 {
+                return Self(CALLER_OTHER);
+            }
+            let prev = CALLER.with(|c| c.replace(caller));
+            Self(prev)
+        }
+    }
+
+    impl Drop for CallerGuard {
+        fn drop(&mut self) {
+            if threshold_us() != 0 {
+                CALLER.with(|c| c.set(self.0));
+            }
+        }
+    }
+
+    pub(super) fn threshold_us() -> u64 {
+        static US: LazyLock<u64> = LazyLock::new(|| {
+            std::env::var("VICTORY_XMEM_PROBE_US")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        });
+        *US
+    }
+
+    fn stack_enabled() -> bool {
+        static ON: LazyLock<bool> = LazyLock::new(|| {
+            std::env::var("VICTORY_XMEM_PROBE_STACK").is_ok_and(|v| v.trim() == "1")
+        });
+        *ON
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct SlowCallSample {
+        pub(super) op: u8,
+        pub(super) caller: u8,
+        pub(super) flags: u8,
+        pub(super) cpu_id: u32,
+        pub(super) tid: u32,
+        pub(super) section_handle: usize,
+        pub(super) section_views: u32,
+        pub(super) at: usize,
+        pub(super) len: usize,
+        pub(super) section_offset: u64,
+        pub(super) elapsed_us: u32,
+    }
+
+    const RING_CAP: usize = 512;
+
+    #[derive(Default)]
+    struct Bucket {
+        count: u64,
+        sum_us: u64,
+        max_us: u32,
+    }
+
+    struct State {
+        ring: VecDeque<SlowCallSample>,
+        /// 分组键：`(section_handle, is_port1, op_id, len_pages_bucket)`。
+        buckets: BTreeMap<(usize, bool, u8, u32), Bucket>,
+        dropped: u64,
+        last_flush: Instant,
+    }
+
+    static PROBE: LazyLock<Mutex<State>> = LazyLock::new(|| {
+        Mutex::new(State {
+            ring: VecDeque::with_capacity(RING_CAP),
+            buckets: BTreeMap::new(),
+            dropped: 0,
+            last_flush: Instant::now(),
+        })
+    });
+    static STACK_CAPTURES: AtomicU64 = AtomicU64::new(0);
+
+    fn op_name(op: u8) -> &'static str {
+        match op {
+            0 => "Unmap",
+            1 => "Map",
+            2 => "Split",
+            3 => "Commit",
+            _ => "Other",
+        }
+    }
+
+    fn caller_name(caller: u8) -> &'static str {
+        match caller {
+            CALLER_MAP_PAGES => "XMemMapPhysicalPages",
+            CALLER_MAP_ALIASES => "map_aliases",
+            CALLER_SCATTER => "scatter",
+            CALLER_UNMAP => "unmap",
+            CALLER_MAP_ALIAS => "map_alias",
+            _ => "other",
+        }
+    }
+
+    pub(super) fn record(call: Call, meta: CallMeta, elapsed_us: u64) {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessorNumber, GetCurrentThreadId};
+        // SAFETY: 读取当前线程 ID 与处理器编号，无副作用。
+        let (cpu_id, tid) = unsafe { (GetCurrentProcessorNumber(), GetCurrentThreadId()) };
+        let sample = SlowCallSample {
+            op: call.op_id(),
+            caller: CALLER.with(Cell::get),
+            flags: meta.flags,
+            cpu_id,
+            tid,
+            section_handle: meta.section_handle,
+            section_views: meta.section_views,
+            at: meta.at,
+            len: meta.len,
+            section_offset: meta.section_offset,
+            elapsed_us: elapsed_us.min(u32::MAX as u64) as u32,
+        };
+        let mut flush_now: Option<(Vec<((usize, bool, u8, u32), Bucket)>, Option<SlowCallSample>, u64)> = None;
+        if let Ok(mut st) = PROBE.try_lock() {
+            if st.ring.len() == RING_CAP {
+                st.ring.pop_front();
+                st.dropped = st.dropped.saturating_add(1);
+            }
+            st.ring.push_back(sample);
+            let is_port1 = (sample.flags & 0x8) != 0;
+            let pages_bucket = ((sample.len / super::PAGE) as u32).next_power_of_two();
+            let b = st
+                .buckets
+                .entry((sample.section_handle, is_port1, sample.op, pages_bucket))
+                .or_default();
+            b.count += 1;
+            b.sum_us += u64::from(sample.elapsed_us);
+            b.max_us = b.max_us.max(sample.elapsed_us);
+            if !super::super::dstorage::stream_log::on() && st.last_flush.elapsed().as_secs() >= 1 {
+                flush_now = take_summary(&mut st);
+            }
+        }
+        if let Some((buckets, worst, dropped)) = flush_now {
+            emit_summary(buckets, worst, dropped);
+        }
+        if stack_enabled() && STACK_CAPTURES.fetch_add(1, Ordering::Relaxed) < 16 {
+            let bt = std::backtrace::Backtrace::force_capture();
+            tracing::info!(
+                op = op_name(sample.op),
+                caller = caller_name(sample.caller),
+                section = format_args!("{:#x}", sample.section_handle),
+                is_port1 = (sample.flags & 0x8) != 0,
+                views = sample.section_views,
+                at = format_args!("{:#x}", sample.at),
+                len = sample.len,
+                offset = format_args!("{:#x}", sample.section_offset),
+                elapsed_us = sample.elapsed_us,
+                cpu_id = sample.cpu_id,
+                tid = sample.tid,
+                backtrace = %bt,
+                "xmem slow-call probe stack (VICTORY_XMEM_PROBE_STACK)"
+            );
+        }
+    }
+
+    fn take_summary(
+        st: &mut State,
+    ) -> Option<(Vec<((usize, bool, u8, u32), Bucket)>, Option<SlowCallSample>, u64)> {
+        if st.buckets.is_empty() {
+            return None;
+        }
+        st.last_flush = Instant::now();
+        let worst = st.ring.iter().copied().max_by_key(|s| s.elapsed_us);
+        st.ring.clear();
+        let buckets: Vec<_> = std::mem::take(&mut st.buckets).into_iter().collect();
+        let dropped = std::mem::take(&mut st.dropped);
+        Some((buckets, worst, dropped))
+    }
+
+    fn emit_summary(
+        buckets: Vec<((usize, bool, u8, u32), Bucket)>,
+        worst: Option<SlowCallSample>,
+        dropped: u64,
+    ) {
+        let mut parts = Vec::with_capacity(buckets.len());
+        for ((sec, is_port1, op, pg_bkt), b) in buckets {
+            let avg = b.sum_us / b.count.max(1);
+            parts.push(format!(
+                "{}(sec={sec:#x},p1={},pg<={pg_bkt}):n={} avg={}us max={}us",
+                op_name(op),
+                u8::from(is_port1),
+                b.count,
+                avg,
+                b.max_us
+            ));
+        }
+        if let Some(w) = worst {
+            tracing::info!(
+                threshold_us = threshold_us(),
+                dropped,
+                worst_op = op_name(w.op),
+                worst_caller = caller_name(w.caller),
+                worst_us = w.elapsed_us,
+                worst_sec = format_args!("{:#x}", w.section_handle),
+                worst_p1 = (w.flags & 0x8) != 0,
+                worst_views = w.section_views,
+                worst_at = format_args!("{:#x}", w.at),
+                worst_len = w.len,
+                worst_off = format_args!("{:#x}", w.section_offset),
+                worst_flags = format_args!("{:#x}", w.flags),
+                worst_cpu = w.cpu_id,
+                worst_tid = w.tid,
+                summary = parts.join(" | "),
+                "xmem slow-call probe (VICTORY_XMEM_PROBE_US)"
+            );
+        }
+    }
+
+    pub(super) fn flush_summary() {
+        if threshold_us() == 0 {
+            return;
+        }
+        let taken = PROBE.try_lock().ok().and_then(|mut st| take_summary(&mut st));
+        if let Some((buckets, worst, dropped)) = taken {
+            emit_summary(buckets, worst, dropped);
+        }
+    }
+}
+
+/// Runs `f`, a system call, and counts it while the streaming log or slow probe is on.
+fn counted_meta<T>(call: Call, meta: CallMeta, f: impl FnOnce() -> T) -> T {
+    let log_on = super::dstorage::stream_log::on();
+    let probe_us = probe::threshold_us();
+    if !log_on && probe_us == 0 {
         return f();
     }
     let started = std::time::Instant::now();
     let done = f();
-    MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
-    MAPPING[call as usize + 1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let ns = started.elapsed().as_nanos() as u64;
+    if log_on {
+        MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
+        MAPPING[call as usize + 1].fetch_add(ns, Ordering::Relaxed);
+    }
+    if probe_us > 0 {
+        let us = ns / 1_000;
+        if us >= probe_us {
+            probe::record(call, meta, us);
+        }
+    }
     done
 }
 
 /// Counts a mapping call when dropped.
 struct Costed {
     started: std::time::Instant,
-    /// `None`: a copy of mappings.
+    /// `None`: a copy of mappings (`map_alias` / `map_aliases`).
     pages: Option<usize>,
     waited: u64,
 }
@@ -1393,6 +1853,8 @@ impl Drop for Costed {
         let Some(pages) = self.pages else {
             MAPPING[5].fetch_add(1, Ordering::Relaxed);
             MAPPING[6].fetch_add(ns, Ordering::Relaxed);
+            // 补齐 `map_alias` / `map_aliases` 的 `PHYSICAL` 锁等待累计统计。
+            MAPPING[4].fetch_add(self.waited, Ordering::Relaxed);
             return;
         };
         for (i, n) in [1, pages as u64, ns].into_iter().enumerate() {
@@ -1428,12 +1890,20 @@ fn lean() -> bool {
 /// thread that is below normal to above it (`VICTORY_STREAM_PRIORITY=0`:
 /// left as the title set it).
 pub(crate) fn lift_thread() {
+    use std::cell::Cell;
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
     static ON: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("VICTORY_STREAM_PRIORITY").is_none_or(|v| v != "0"));
     if !*ON {
+        return;
+    }
+    // 线程局部缓存，避免每批映射重复触发 `GetThreadPriority` 系统调用。
+    thread_local! {
+        static LIFTED: Cell<bool> = const { Cell::new(false) };
+    }
+    if LIFTED.with(Cell::get) {
         return;
     }
     // SAFETY: plain calls on this thread.
@@ -1443,12 +1913,20 @@ pub(crate) fn lift_thread() {
             SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
+    LIFTED.with(|c| c.set(true));
 }
 
-/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
-/// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
+/// 是否开启全范围 Port 1（`VICTORY_PORT_ALL=1`）。
+fn port_all_on() -> bool {
+    static ALL: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_ALL").is_ok_and(|v| v.trim() == "1"));
+    *ALL
+}
+
+/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1` 或 `VICTORY_PORT_ALL=1`): read here for xmem's part, [`arrange`].
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1") || port_all_on()
+    });
     *ON
 }
 
@@ -1501,6 +1979,7 @@ fn arrange(base: usize, pages: &[usize]) {
         }
         return;
     }
+    section.port1.store(true, Ordering::Relaxed);
     let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
     // Which number has which slice of the section.
     let mut owner: HashMap<usize, usize> = table
@@ -1611,89 +2090,144 @@ fn run_already_mapped(physical: &Physical, base: usize, run: usize, first: &Slic
     })
 }
 
-/// 过滤掉无需变更的映射项：在 `map_same_skip()` 启用时跳过已映射到目标物理页的项，
-/// 同时跳过目标页本就未映射的解映射项，避免为全无操作批次获取 `MAPPING.write()`。
+/// 过滤无需变更的映射项（支持单页与多页 `Op`）：
+/// - `map_same_skip()` 开启时跳过已映射到目标连续物理切片的项（`< FOUR_GIB` 严守 Port 1 单视图不变量）；
+/// - `>= FOUR_GIB` 多页项若首尾已有匹配页且切点不劈开既有视图，则修剪已匹配两端压缩系统调用；
+/// - 跳过目标区间本就无映射视图的解映射项，避免为全无操作批次获取 `MAPPING.write()`。
 fn filter_noop_ops(physical: &Physical, ops: &mut Vec<Op>) {
     let skip_same = map_same_skip();
     let mut skipped_same = 0u64;
-    ops.retain(|op| match &op.slice {
+    ops.retain_mut(|op| match op.slice.as_mut() {
         Some(want) if skip_same => {
-            if shows_slice(physical, op.at, want) {
-                skipped_same += 1;
-                false
-            } else {
-                true
+            let pages = op.len / PAGE;
+            if run_already_mapped(physical, op.at, pages, want) {
+                skipped_same += pages as u64;
+                return false;
             }
+            if pages > 1 && op.at >= FOUR_GIB {
+                let mut lead = 0usize;
+                while lead < pages {
+                    let s = Slice {
+                        section: want.section.clone(),
+                        index: want.index + lead,
+                    };
+                    if !shows_slice(physical, op.at + lead * PAGE, &s) {
+                        break;
+                    }
+                    lead += 1;
+                }
+                while lead > 0 && physical.splits_existing_view(op.at + lead * PAGE) {
+                    lead -= 1;
+                }
+                let mut tail = 0usize;
+                while lead + tail < pages {
+                    let idx = pages - 1 - tail;
+                    let s = Slice {
+                        section: want.section.clone(),
+                        index: want.index + idx,
+                    };
+                    if !shows_slice(physical, op.at + idx * PAGE, &s) {
+                        break;
+                    }
+                    tail += 1;
+                }
+                while tail > 0 && physical.splits_existing_view(op.at + (pages - tail) * PAGE) {
+                    tail -= 1;
+                }
+                if lead + tail >= pages {
+                    skipped_same += pages as u64;
+                    return false;
+                }
+                if lead > 0 {
+                    op.at += lead * PAGE;
+                    op.len -= lead * PAGE;
+                    want.index += lead;
+                    skipped_same += lead as u64;
+                }
+                if tail > 0 {
+                    op.len -= tail * PAGE;
+                    skipped_same += tail as u64;
+                }
+            }
+            true
         }
         Some(_) => true,
-        None => has_view_in(physical, op.at, PAGE),
+        None => has_view_in(physical, op.at, op.len),
     });
     if skipped_same > 0 {
         MAP_SAME.fetch_add(skipped_same, Ordering::Relaxed);
     }
 }
 
-/// Applies a batch of single-page mapping ops within `[range_base, range_end)`:
-/// unmaps any existing multi-page view (`size > PAGE`) overlapping a changed op
-/// once (preventing O(n^2) view splitting), skips unchanged single-page views
-/// under `map_same_skip()`, and runs the remaining ops via `change()`.
-fn apply_single_page_ops(
-    physical: &mut Physical,
-    range_base: usize,
-    range_end: usize,
-    ops: Vec<Op>,
-) -> bool {
-    if ops.is_empty() {
-        return true;
+/// 当 `[base, base + len)` 内存在超过 `max_remaining` 块内部既有视图时，
+/// 按自适应批预算分段卸载并释放 `PHYSICAL` 与 `MAPPING.write()` 让出锁窗口，
+/// 直至剩余内部视图数 `<= max_remaining.min(adaptive_group())` 后持 `PHYSICAL` 与累计卸载数返回，
+/// 确保 `< 4 GiB` Port 1 最终仍可一次性整段多页映射且绝不因预算波动死循环。
+fn unmap_excess_views_yielding(
+    mut physical: MutexGuard<'static, Physical>,
+    base: usize,
+    len: usize,
+    max_remaining: usize,
+    costed: &mut Option<Costed>,
+) -> (MutexGuard<'static, Physical>, usize) {
+    if len == 0 {
+        return (physical, 0);
     }
-    let skip_same = map_same_skip();
-    let mut multi_hits: Vec<(usize, usize)> = Vec::new();
-    for op in &ops {
-        let unchanged = skip_same
-            && op
-                .slice
-                .as_ref()
-                .is_some_and(|want| shows_slice(physical, op.at, want));
-        if unchanged {
-            continue;
+    let end = base.saturating_add(len);
+    let target = max_remaining.max(MIN_GROUP);
+    let mut total_unmapped = 0usize;
+    loop {
+        let stop_at = target.min(adaptive_group());
+        let interior: Vec<usize> = physical
+            .views
+            .range(base..end)
+            .filter_map(|(&at, &(size, _))| (at >= base && at.saturating_add(size) <= end).then_some(at))
+            .take(stop_at + 1)
+            .collect();
+        if interior.len() <= stop_at {
+            return (physical, total_unmapped);
         }
-        if let Some((&vbase, &(vlen, _))) = physical.views.range(..=op.at).next_back()
-            && op.at < vbase + vlen
-            && vlen > PAGE
-        {
-            let cut_start = vbase.max(range_base);
-            let cut_end = (vbase + vlen).min(range_end);
-            if cut_start < cut_end {
-                multi_hits.push((cut_start, cut_end));
+        let take_n = stop_at.max(1);
+        let mut to_forget: Vec<(usize, usize, Slice)> = Vec::with_capacity(take_n);
+        let mut unmapping_ranges: Vec<(usize, usize)> = Vec::with_capacity(take_n);
+        let mut batch: Vec<Op> = Vec::with_capacity(take_n);
+        for at in interior.into_iter().take(take_n) {
+            if let Some((size, slice)) = physical.remove_view(at) {
+                physical.holes.remove(&at);
+                unmapping_ranges.push((at, size));
+                to_forget.push((at, size, slice.clone()));
+                batch.push(Op::new_unmap(at, size, slice));
             }
         }
-    }
-    if !multi_hits.is_empty() {
-        multi_hits.sort_unstable();
-        multi_hits.dedup();
-        for (a, b) in multi_hits {
-            unmap(physical, a, b - a);
+        if batch.is_empty() {
+            return (physical, total_unmapped);
         }
+        total_unmapped += batch.len();
+        {
+            let mut shown = shown_mut();
+            for (at, size, slice) in &to_forget {
+                shown.forget(*at, *size, slice);
+            }
+        }
+        let unmap_runs = coalesce_ranges(&mut unmapping_ranges);
+        {
+            let _changing = victory_gpu::title_memory_remapping();
+            if !unmap_runs.is_empty() {
+                victory_gpu::title_memory_unmapping_batch(&unmap_runs);
+            }
+            let started = std::time::Instant::now();
+            let count = batch.len();
+            for (op, done) in pool::all(batch) {
+                if done {
+                    physical.holes.insert(op.at, op.len);
+                }
+            }
+            record_op_ema(started.elapsed().as_nanos() as u64, count);
+        }
+        drop(physical);
+        yield_if_physical_contended();
+        physical = lock_physical(costed);
     }
-    let filtered: Vec<Op> = if skip_same {
-        let before = ops.len();
-        let kept: Vec<Op> = ops
-            .into_iter()
-            .filter(|op| {
-                !op.slice
-                    .as_ref()
-                    .is_some_and(|want| shows_slice(physical, op.at, want))
-            })
-            .collect();
-        MAP_SAME.fetch_add((before - kept.len()) as u64, Ordering::Relaxed);
-        kept
-    } else {
-        ops
-    };
-    if filtered.is_empty() {
-        return true;
-    }
-    change(physical, filtered)
 }
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
@@ -1706,6 +2240,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     if n == 0 {
         return address;
     }
+    let _caller = probe::CallerGuard::enter(probe::CALLER_MAP_PAGES);
     let base = address as usize;
     lift_thread();
     // Read before any lock is taken: a fault in title memory may wait for
@@ -1721,24 +2256,16 @@ pub extern "system" fn XMemMapPhysicalPages(
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
     let Some(pages) = pages else {
-        // 大范围解映射按 `GROUP`（64 页）分块让出 `PHYSICAL` 与 `MAPPING.write()`，
-        // 避免切区批量卸载期间长期饿死标题渲染线程的 `CopyPageMappingsBatchX`；
+        // 大范围解映射按 `adaptive_group()` 分块让出 `PHYSICAL` 与 `MAPPING.write()`，
         // 若某多页视图横跨分块右边界，则顺延至该视图末尾（上限 `total_end`）避免无谓拆分再卸载。
         let total_end = base + n * PAGE;
         let aligned = base.is_multiple_of(PAGE);
         let mut offset = 0usize;
-        let mut first_chunk = true;
         while offset < n {
-            let chunk_pages = (n - offset).min(GROUP);
+            let chunk_pages = (n - offset).min(adaptive_group());
             let chunk_base = base + offset * PAGE;
             let mut end = chunk_base + chunk_pages * PAGE;
-            let mut physical = physical();
-            if first_chunk {
-                if let Some(costed) = &mut costed {
-                    costed.waited = costed.started.elapsed().as_nanos() as u64;
-                }
-                first_chunk = false;
-            }
+            let mut physical = lock_physical(&mut costed);
             if has_view_in(&physical, chunk_base, end - chunk_base) {
                 if aligned
                     && end < total_end
@@ -1753,6 +2280,8 @@ pub extern "system" fn XMemMapPhysicalPages(
             } else {
                 offset += chunk_pages;
             }
+            drop(physical);
+            yield_if_physical_contended();
         }
         return address;
     };
@@ -1762,10 +2291,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     };
     let all_known = slices.iter().all(Option::is_some);
     if !all_known || !base.is_multiple_of(PAGE) {
-        let mut physical = physical();
-        if let Some(costed) = &mut costed {
-            costed.waited = costed.started.elapsed().as_nanos() as u64;
-        }
+        let (mut physical, _) =
+            unmap_excess_views_yielding(lock_physical(&mut costed), base, n * PAGE, adaptive_group(), &mut costed);
         // Until the pages are mapped again: `unmap` takes whole views away and
         // maps what stays of them again, and a mapped view is a reservation
         // until it is committed. A read of title memory in place must not fall
@@ -1820,18 +2347,14 @@ pub extern "system" fn XMemMapPhysicalPages(
     let all_single = runs.iter().all(|&(_, run, _)| run == 1);
 
     // Pure non-contiguous page batch: release `PHYSICAL` and `MAPPING.write()`
-    // between `GROUP`-sized chunks (matching `scatter`) even on 1 map thread
-    // so large texture mappings never monopolize the mapping lock.
+    // between `adaptive_group()`-sized chunks so large texture mappings never monopolize locks.
     if all_single && n >= 3 {
-        let mut first_chunk = true;
-        for chunk in runs.chunks(GROUP) {
-            let mut physical = physical();
-            if first_chunk {
-                if let Some(costed) = &mut costed {
-                    costed.waited = costed.started.elapsed().as_nanos() as u64;
-                }
-                first_chunk = false;
-            }
+        let mut idx = 0usize;
+        while idx < runs.len() {
+            let chunk_len = adaptive_group().min(runs.len() - idx);
+            let chunk = &runs[idx..idx + chunk_len];
+            idx += chunk_len;
+            let mut physical = lock_physical(&mut costed);
             if skip_same
                 && chunk
                     .iter()
@@ -1840,39 +2363,33 @@ pub extern "system" fn XMemMapPhysicalPages(
                 MAP_SAME.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 continue;
             }
-            let _changing = victory_gpu::title_memory_remapping();
             let ops: Vec<Op> = chunk
                 .iter()
                 .map(|(off, _, slice)| Op::new(base + off * PAGE, Some(slice.clone())))
                 .collect();
-            let c_base = base + chunk[0].0 * PAGE;
-            let c_end = base + (chunk[chunk.len() - 1].0 + 1) * PAGE;
-            if !apply_single_page_ops(&mut physical, c_base, c_end, ops) {
+            // 直接经 `change()` 在单次 `MAPPING.write()` 内合并卸载跨边界大视图并重映，杜绝并发读空洞。
+            if !change(&mut physical, ops) {
                 return std::ptr::null_mut();
             }
+            drop(physical);
+            yield_if_physical_contended();
         }
         return address;
     }
 
-    // 混合长段按每窗约 `GROUP`（64）页分批持锁（单段超 `GROUP` 时整段保留单视图以守住 Port 1），
-    // 在窗口间释放 `PHYSICAL` 与 `MAPPING.write()`，消除大跨度流式映射对主线程的锁饥饿。
+    // 混合长段按每窗约 `adaptive_group()` 页分批持锁（单段超预算时整段保留单视图以守住 Port 1），
+    // 若单个大连续段下存在大量历史碎视图则先分段放锁卸载，在窗口间释放 `PHYSICAL` 与 `MAPPING.write()`。
     let mut run_idx = 0usize;
-    let mut first_lock = true;
     while run_idx < runs.len() {
+        let budget = adaptive_group();
         let start_idx = run_idx;
         let mut window_pages = 0usize;
-        while run_idx < runs.len() && (window_pages == 0 || window_pages + runs[run_idx].1 <= GROUP) {
+        while run_idx < runs.len() && (window_pages == 0 || window_pages + runs[run_idx].1 <= budget) {
             window_pages += runs[run_idx].1;
             run_idx += 1;
         }
         let window = &runs[start_idx..run_idx];
-        let mut physical = physical();
-        if first_lock {
-            if let Some(costed) = &mut costed {
-                costed.waited = costed.started.elapsed().as_nanos() as u64;
-            }
-            first_lock = false;
-        }
+        let mut physical = lock_physical(&mut costed);
         if skip_same
             && window
                 .iter()
@@ -1882,16 +2399,12 @@ pub extern "system" fn XMemMapPhysicalPages(
             continue;
         }
 
-        let _changing = victory_gpu::title_memory_remapping();
         let mut pending_singles: Vec<Op> = Vec::new();
         let flush_singles = |physical: &mut Physical, pending: &mut Vec<Op>| -> bool {
             if pending.is_empty() {
                 return true;
             }
-            let chunk = std::mem::take(pending);
-            let c_base = chunk[0].at;
-            let c_end = chunk[chunk.len() - 1].at + PAGE;
-            apply_single_page_ops(physical, c_base, c_end, chunk)
+            change(physical, std::mem::take(pending))
         };
 
         for (off, run, first) in window {
@@ -1907,14 +2420,19 @@ pub extern "system" fn XMemMapPhysicalPages(
                 MAP_SAME.fetch_add(*run as u64, Ordering::Relaxed);
                 continue;
             }
-            unmap(&mut physical, r_base, *run * PAGE);
-            if !map(&mut physical, r_base, *run * PAGE, first.clone()) {
+            let run_len = *run * PAGE;
+            (physical, _) = unmap_excess_views_yielding(physical, r_base, run_len, adaptive_group(), &mut costed);
+            let _changing = victory_gpu::title_memory_remapping();
+            unmap(&mut physical, r_base, run_len);
+            if !map(&mut physical, r_base, run_len, first.clone()) {
                 return std::ptr::null_mut();
             }
         }
         if !flush_singles(&mut physical, &mut pending_singles) {
             return std::ptr::null_mut();
         }
+        drop(physical);
+        yield_if_physical_contended();
     }
     address
 }
@@ -1960,144 +2478,387 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     1
 }
 
+/// 检查 `[start, end)` 与本批已修改区间 `touched` 的最早重叠点：
+/// - `None` 表示完全无重叠；
+/// - `Some(0)` 表示起址即落入已修改区间，当前批必须立即截断提交；
+/// - `Some(avail)` 表示在交界之前仍有 `avail` 字节安全可用。
+fn earliest_touched_overlap(touched: &[(usize, usize)], start: usize, end: usize) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for &(a, b) in touched {
+        if start < b && a < end {
+            let dist = a.saturating_sub(start);
+            best = Some(best.map_or(dist, |cur| cur.min(dist)));
+            if dist == 0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// 锁外静态预合并相邻且连续的 `(to, from, len)` 区间，跳过零长项。
+fn pre_coalesce_alias_ranges(ranges: &[(u64, u64, u64)]) -> Vec<(usize, Option<usize>, usize)> {
+    let mut out: Vec<(usize, Option<usize>, usize)> = Vec::with_capacity(ranges.len());
+    for &(to_u64, from_u64, len_u64) in ranges {
+        let len = len_u64 as usize;
+        if len == 0 {
+            continue;
+        }
+        let to = to_u64 as usize;
+        let from = (from_u64 != 0).then_some(from_u64 as usize);
+        if let Some((prev_to, prev_from, prev_len)) = out.last_mut()
+            && prev_to.saturating_add(*prev_len) == to
+            && match (*prev_from, from) {
+                (None, None) => true,
+                (Some(pf), Some(f)) => pf.saturating_add(*prev_len) == f,
+                _ => false,
+            }
+        {
+            *prev_len = prev_len.saturating_add(len);
+            continue;
+        }
+        out.push((to, from, len));
+    }
+    out
+}
+
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
 /// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`):
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
-/// heap. Page by page; false if a source page is not mapped physical memory.
+/// heap. 64 KiB 对齐时直接走多页合并路径，未对齐回退亦合并同 Section 连续物理切片。
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
-    let (to, from, len) = (to as usize, from as usize, len as usize);
-    if len == 0 {
+    let (to_u, from_u, len_u) = (to as usize, from as usize, len as usize);
+    if len_u == 0 {
         return true;
     }
-    let _costed = Costed::begin(None);
+    if to_u.is_multiple_of(PAGE) && len_u.is_multiple_of(PAGE) && (from_u == 0 || from_u.is_multiple_of(PAGE)) {
+        return map_aliases(&[(to, from, len)]);
+    }
+    let _caller = probe::CallerGuard::enter(probe::CALLER_MAP_ALIAS);
+    let mut costed = Costed::begin(None);
     let _busy = Busy::begin();
-    let mut physical = physical();
-    if from == 0 {
-        if !has_view_in(&physical, to, len) {
-            return true;
-        }
-    } else if map_same_skip()
-        && to.is_multiple_of(PAGE)
-        && from.is_multiple_of(PAGE)
-        && len.is_multiple_of(PAGE)
-        && (0..len).step_by(PAGE).all(|k| {
-            physical
-                .slice_at(from + k)
-                .is_some_and(|slice| shows_slice(&physical, to + k, &slice))
-        })
-    {
-        MAP_SAME.fetch_add((len / PAGE) as u64, Ordering::Relaxed);
+    let mut physical = lock_physical(&mut costed);
+    if from_u == 0 && !has_view_in(&physical, to_u, len_u) {
         return true;
     }
-    // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
-        }
-        let at = from + k;
-        let Some(slice) = physical.slice_at(at) else {
+    unmap(&mut physical, to_u, len_u);
+    if from_u == 0 {
+        return true;
+    }
+    let mut k = 0usize;
+    while k < len_u {
+        let Some(first) = physical.slice_at(from_u + k) else {
             return false;
         };
-        if !map(&mut physical, to + k, PAGE, slice) {
+        let mut run = PAGE.min(len_u - k);
+        while k + run < len_u {
+            let next_len = PAGE.min(len_u - (k + run));
+            if next_len != PAGE {
+                break;
+            }
+            let Some(next) = physical.slice_at(from_u + k + run) else {
+                break;
+            };
+            if !Arc::ptr_eq(&next.section, &first.section) || next.index != first.index + run / PAGE {
+                break;
+            }
+            run += PAGE;
+        }
+        if !map(&mut physical, to_u + k, run, first) {
             return false;
         }
+        k += run;
     }
     true
 }
 
-/// [`map_alias`] of many ranges, in order.
+/// [`map_alias`] of many ranges, in order: 扫描 `physical.views` 贪心合并同 Section 连续虚拟/物理页为多页 `Op`，
+/// 维护区间级 `touched` 冲突截断，并按 `adaptive_group()` 自适应分批让出 `PHYSICAL` 与 `MAPPING.write()`。
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
-    let _costed = Costed::begin(None);
+    if ranges.is_empty() {
+        return true;
+    }
+    let _caller = probe::CallerGuard::enter(probe::CALLER_MAP_ALIASES);
+    let mut costed = Costed::begin(None);
     lift_thread();
-    // By the page: the address, and the one whose page it is to show.
-    if ranges.iter().any(|&(_, _, len)| !(len as usize).is_multiple_of(PAGE)) {
+    if ranges.iter().any(|&(to, from, len)| {
+        let (t, f, l) = (to as usize, from as usize, len as usize);
+        l > 0 && (!l.is_multiple_of(PAGE) || !t.is_multiple_of(PAGE) || (f != 0 && !f.is_multiple_of(PAGE)))
+    }) {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
-    let pages: Vec<(usize, Option<usize>)> = ranges
-        .iter()
-        .flat_map(|&(to, from, len)| {
-            (0..len as usize).step_by(PAGE).map(move |k| (to as usize + k, (from != 0).then_some(from as usize + k)))
-        })
-        .collect();
-    if pages.iter().any(|p| !p.0.is_multiple_of(PAGE) || p.1.is_some_and(|from| !from.is_multiple_of(PAGE))) {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
+    let merged = pre_coalesce_alias_ranges(ranges);
+    if merged.is_empty() {
+        return true;
     }
     let mut ok = true;
-    let mut at = 0;
-    while at < pages.len() {
+    let mut r_idx = 0usize;
+    let mut r_off = 0usize;
+    // 复用批缓冲，避免每次加锁循环反复堆分配。
+    let mut ops: Vec<Op> = Vec::with_capacity(GROUP);
+    let mut touched: Vec<(usize, usize)> = Vec::with_capacity(GROUP);
+
+    while r_idx < merged.len() {
         let _busy = Busy::begin();
-        let mut physical = physical();
-        let mut ops: Vec<Op> = Vec::new();
-        let mut touched = std::collections::HashSet::new();
-        for &(to, from) in &pages[at..] {
-            // A page the group changes already, or one it would be mapped
-            // from: after it.
-            if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
+        let mut physical = lock_physical(&mut costed);
+        let mut max_ops = adaptive_group();
+        ops.clear();
+        touched.clear();
+        let mut cost_used = 0usize;
+
+        while r_idx < merged.len() {
+            let (base_to, base_from, total_len) = merged[r_idx];
+            if r_off >= total_len {
+                r_idx += 1;
+                r_off = 0;
+                continue;
+            }
+            let cur_to = base_to + r_off;
+            let rem = total_len - r_off;
+            let cur_from = base_from.map(|f| f + r_off);
+
+            let mut avail = match earliest_touched_overlap(&touched, cur_to, cur_to + rem) {
+                Some(0) => break,
+                Some(cut) => cut,
+                None => rem,
+            };
+            if let Some(f) = cur_from {
+                avail = match earliest_touched_overlap(&touched, f, f + avail) {
+                    Some(0) => break,
+                    Some(cut) => avail.min(cut),
+                    None => avail,
+                };
+                // 前向自重叠拷贝（`from < to < from + avail`）时截断到 `to - from`，
+                // 确保后续页在批提交后再读取前序页写入的新映射，100% 保持逐页顺序语义。
+                if f < cur_to && f.saturating_add(avail) > cur_to {
+                    avail = avail.min(cur_to - f);
+                }
+            }
+            if avail == 0 {
                 break;
             }
-            let slice = from.map(|from| physical.slice_at(from));
-            ok &= !matches!(slice, Some(None));
-            touched.insert(to);
-            ops.push(Op::new(to, slice.flatten()));
-            at += 1;
+
+            // 按 `physical.views` 一次解析一段连续物理切片（或空洞/解映射段）。
+            let (piece_len, piece_slice, missing_source) = match cur_from {
+                None => (avail, None, false),
+                Some(f) => {
+                    if let Some((&vbase, (vlen, vslice))) = physical
+                        .views
+                        .range(..=f)
+                        .next_back()
+                        .filter(|(vb, (vl, _))| f < **vb + *vl)
+                    {
+                        let len = avail.min(vbase + *vlen - f);
+                        let slice = Slice {
+                            section: vslice.section.clone(),
+                            index: vslice.index + (f - vbase) / PAGE,
+                        };
+                        (len, Some(slice), false)
+                    } else {
+                        let next_v = physical
+                            .views
+                            .range(f + 1..f + avail)
+                            .next()
+                            .map(|(&vb, _)| vb);
+                        let gap_len = next_v.map_or(avail, |vb| vb - f);
+                        (gap_len, None, true)
+                    }
+                }
+            };
+
+            // 若当前单段目的区存在超过本批预算的严格内部碎视图（口径与 `unmap_excess_views_yielding` 一致），且不与来源区重叠：
+            // 先提交已有 `ops`（如有），再分段放锁剥离多余内部碎视图；仅在实际卸下视图后刷新预算并重解此段。
+            let source_overlaps_dest =
+                cur_from.is_some_and(|f| f < cur_to + piece_len && cur_to < f + piece_len);
+            let skip_unchanged = map_same_skip()
+                && piece_slice
+                    .as_ref()
+                    .is_some_and(|s| run_already_mapped(&physical, cur_to, piece_len / PAGE, s));
+            let interior_views = if skip_unchanged {
+                0
+            } else {
+                physical.count_interior_views_in(cur_to, piece_len, max_ops + 1)
+            };
+            if interior_views > max_ops && !source_overlaps_dest {
+                if !ops.is_empty() {
+                    break;
+                }
+                let unmapped;
+                (physical, unmapped) =
+                    unmap_excess_views_yielding(physical, cur_to, piece_len, max_ops, &mut costed);
+                max_ops = adaptive_group();
+                if unmapped > 0 {
+                    continue;
+                }
+            }
+            let existing_views = if skip_unchanged {
+                0
+            } else {
+                physical.count_views_in(cur_to, piece_len, max_ops + 1)
+            };
+            let piece_cost = existing_views.max(1);
+
+            // 尝试与本批前一个 `Op` 贪心合并为更大连续多页视图（同为解映射或同 Section 物理页同步递增）。
+            let can_merge = ops.last().is_some_and(|last| {
+                last.at + last.len == cur_to
+                    && match (&last.slice, &piece_slice) {
+                        (None, None) => true,
+                        (Some(ls), Some(ps)) => {
+                            Arc::ptr_eq(&ls.section, &ps.section) && ps.index == ls.index + last.len / PAGE
+                        }
+                        _ => false,
+                    }
+            });
+
+            if can_merge {
+                // 目的区 >= 4 GiB 时防止单批内累积碎视图卸载突破自适应预算；< 4 GiB 强制合段保住 Port 1。
+                if cur_to >= FOUR_GIB && cost_used + piece_cost > max_ops && !ops.is_empty() {
+                    break;
+                }
+                if missing_source {
+                    ok = false;
+                }
+                if let Some(last) = ops.last_mut() {
+                    last.len += piece_len;
+                }
+                if let Some((_, t_end)) = touched.last_mut()
+                    && *t_end == cur_to
+                {
+                    *t_end = cur_to + piece_len;
+                } else {
+                    touched.push((cur_to, cur_to + piece_len));
+                }
+                cost_used += existing_views;
+                r_off += piece_len;
+                continue;
+            }
+
+            if !ops.is_empty() && cost_used + piece_cost > max_ops {
+                break;
+            }
+            if missing_source {
+                ok = false;
+            }
+            ops.push(Op::new_run(cur_to, piece_len, piece_slice));
+            touched.push((cur_to, cur_to + piece_len));
+            cost_used += piece_cost;
+            r_off += piece_len;
         }
-        filter_noop_ops(&physical, &mut ops);
-        if ops.is_empty() {
-            continue;
+
+        if !ops.is_empty() {
+            let batch = std::mem::take(&mut ops);
+            ok &= change(&mut physical, batch);
+            ops = Vec::with_capacity(GROUP);
         }
-        let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
+        drop(physical);
+        yield_if_physical_contended();
     }
     ok
 }
 
 /// Maps (page number not 0) or unmaps each address; false if a page is not
 /// the title's or the host refuses one.
+/// 在 `PHYSICAL` 锁外一次性查 `PAGES.read()` 并复用 `ops`/`touched` 缓冲，避免锁内查表与逐块克隆 `Arc<Section>`。
 fn scatter(wanted: &[(usize, usize)]) -> bool {
+    let _caller = probe::CallerGuard::enter(probe::CALLER_SCATTER);
+    let mut costed = Costed::begin(Some(wanted.len()));
     let mut ok = true;
-    let mut at = 0;
-    while at < wanted.len() {
-        let _busy = Busy::begin();
-        let mut costed = Costed::begin(None);
-        let mut ops: Vec<Op> = Vec::new();
-        let mut physical = physical();
-        if let Some(costed) = &mut costed {
-            costed.waited = costed.started.elapsed().as_nanos() as u64;
-        }
-        {
-            let table = page_table();
-            let mut touched = std::collections::HashSet::new();
-            for &(to, page) in &wanted[at..] {
-                if ops.len() == GROUP || !touched.insert(to) {
-                    break;
-                }
-                let slice = table.pages.get(&page).cloned();
-                if page != 0 && slice.is_none() {
+    let mut resolved: Vec<(usize, Option<Slice>)> = {
+        let table = page_table();
+        let mut v = Vec::with_capacity(wanted.len());
+        for &(to, page) in wanted {
+            let slice = if page == 0 {
+                None
+            } else {
+                let s = table.pages.get(&page).cloned();
+                if s.is_none() {
                     tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
                     ok = false;
                 }
-                ops.push(Op::new(to, slice));
-                at += 1;
+                s
+            };
+            v.push((to, slice));
+        }
+        v
+    };
+
+    let mut at = 0usize;
+    let mut ops: Vec<Op> = Vec::with_capacity(GROUP.min(resolved.len()));
+    let mut touched: std::collections::HashSet<usize> =
+        std::collections::HashSet::with_capacity(GROUP.min(resolved.len()));
+    while at < resolved.len() {
+        let _busy = Busy::begin();
+        let max_ops = adaptive_group();
+        ops.clear();
+        touched.clear();
+        while at < resolved.len() && ops.len() < max_ops {
+            let to = resolved[at].0;
+            if !touched.insert(to) {
+                break;
             }
+            let slice = resolved[at].1.take();
+            ops.push(Op::new(to, slice));
+            at += 1;
         }
-        if let Some(costed) = &mut costed {
-            costed.pages = Some(ops.len());
-        }
-        filter_noop_ops(&physical, &mut ops);
-        if ops.is_empty() {
-            continue;
-        }
-        let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
+        let mut physical = lock_physical(&mut costed);
+        let batch = std::mem::take(&mut ops);
+        ok &= change(&mut physical, batch);
+        ops = Vec::with_capacity(GROUP.min(resolved.len().saturating_sub(at)));
+        drop(physical);
+        yield_if_physical_contended();
     }
     ok
 }
 
-/// Pages changed under the locks at once.
+/// 快态下每次持锁批处理的最大操作上限。
 const GROUP: usize = 64;
+/// 慢态下自适应批预算的最小操作下限（保障吞吐同时将单次持锁压至 ~3–6 ms）。
+const MIN_GROUP: usize = 4;
+/// 单批期望锁持有时间上限（微秒）。
+const TARGET_LOCK_HOLD_US: u64 = 3_000;
+/// 单次 `Op`（Unmap/Map）耗时指数移动平均（微秒，初始按快态 20 µs 设定）。
+static EMA_OP_US: AtomicU64 = AtomicU64::new(20);
+
+/// 由给定单操作 EMA 耗时（微秒）推导批大小，收敛于 `MIN_GROUP..=GROUP`。
+const fn adaptive_group_for(ema_us: u64) -> usize {
+    let denom = if ema_us == 0 { 1 } else { ema_us };
+    let raw = TARGET_LOCK_HOLD_US / denom;
+    if raw < MIN_GROUP as u64 {
+        MIN_GROUP
+    } else if raw > GROUP as u64 {
+        GROUP
+    } else {
+        raw as usize
+    }
+}
+
+/// 读取当前自适应批大小：快态保持 64，慢态自动收敛至 4..8。
+fn adaptive_group() -> usize {
+    adaptive_group_for(EMA_OP_US.load(Ordering::Relaxed))
+}
+
+/// 更新单操作耗时 EMA：进入慢态时采用 1/4 快起攻系数迅速收窄锁窗口，恢复快态时采用 1/8 平滑回升。
+fn update_ema(prev: u64, sample_us: u64) -> u64 {
+    let sample = sample_us.max(1);
+    let next = if sample >= 200 && sample > prev {
+        (prev.saturating_mul(3).saturating_add(sample)) >> 2
+    } else {
+        (prev.saturating_mul(7).saturating_add(sample)) >> 3
+    };
+    next.max(1)
+}
+
+fn record_op_ema(elapsed_ns: u64, ops_done: usize) {
+    if ops_done == 0 {
+        return;
+    }
+    let sample_us = (elapsed_ns / 1_000 / ops_done as u64).max(1);
+    let _ = EMA_OP_US.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+        Some(update_ema(prev, sample_us))
+    });
+}
 
 /// Whether [`change`] passes over pages asked to show what they show
 /// already (`VICTORY_MAP_SAME=0`: no).
@@ -2210,22 +2971,55 @@ struct Op {
     at: usize,
     len: usize,
     slice: Option<Slice>,
-    /// A view of this range is there, to be unmapped.
+    /// A view of this exact range is there, to be unmapped.
     had: bool,
+    /// 旧视图所属切片（仅 `had == true` 时用于慢调用探针记录 Section 信息）。
+    unmap_slice: Option<Slice>,
     /// The placeholder is this range's own (or will be, after the unmapping).
     own: bool,
+    /// 已知区间由多块占位符组成（卸载了多块碎视图或清除了碎洞），直接合并占位符。
+    needs_coalesce: bool,
+    /// `[at, at + len)` 两端是否已知为占位符边界（供 `coalesce_with_known_ends` 跳过多余查询）。
+    known_ends: [bool; 2],
 }
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, len: PAGE, slice, had: false, own: false }
+        Self::new_run(at, PAGE, slice)
+    }
+
+    fn new_run(at: usize, len: usize, slice: Option<Slice>) -> Op {
+        Op {
+            at,
+            len,
+            slice,
+            had: false,
+            unmap_slice: None,
+            own: false,
+            needs_coalesce: false,
+            known_ends: [false, false],
+        }
+    }
+
+    fn new_unmap(at: usize, len: usize, old_slice: Slice) -> Op {
+        Op {
+            at,
+            len,
+            slice: None,
+            had: true,
+            unmap_slice: Some(old_slice),
+            own: lean(),
+            needs_coalesce: false,
+            known_ends: [true, true],
+        }
     }
 
     /// The system calls; whether the host did as asked.
     fn run(&self) -> bool {
         if self.had {
+            let meta = CallMeta::from_slice(self.at, self.len, self.unmap_slice.as_ref(), true, self.own);
             // SAFETY: a view we mapped; it becomes a placeholder again.
-            let gone = counted(Call::Unmap, || unsafe {
+            let gone = counted_meta(Call::Unmap, meta, || unsafe {
                 UnmapViewOfFile2(
                     GetCurrentProcess(),
                     MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at as *mut c_void },
@@ -2239,12 +3033,12 @@ impl Op {
         let Some(slice) = &self.slice else {
             return true;
         };
-        show(self.at, self.len, slice, self.own)
+        show_with(self.at, self.len, slice, self.own, self.needs_coalesce, self.known_ends)
     }
 }
 
-/// 将一批等长页起始地址按升序去重并合并为连续 `(start, len)` 区间，
-/// 用于批量调用 `title_memory_unmapping_batch` / `title_memory_remapped_batch`，压缩 `GUARDS` 独占写锁次数。
+/// 将一批等长页起始地址按升序去重并合并为连续 `(start, len)` 区间。
+#[cfg(test)]
 fn coalesce_page_runs(pages: &mut [usize], page_size: usize) -> Vec<(usize, usize)> {
     if pages.is_empty() || page_size == 0 {
         return Vec::new();
@@ -2267,7 +3061,7 @@ fn coalesce_page_runs(pages: &mut [usize], page_size: usize) -> Vec<(usize, usiz
     runs
 }
 
-/// 将任意长度的 `(start, len)` 区间按起址排序并合并重叠/相邻区间，供多页视图批卸载使用。
+/// 将任意长度的 `(start, len)` 区间按起址排序并合并重叠/相邻区间，供多页视图批卸载与通知使用。
 fn coalesce_ranges(ranges: &mut [(usize, usize)]) -> Vec<(usize, usize)> {
     if ranges.is_empty() {
         return Vec::new();
@@ -2293,112 +3087,229 @@ fn coalesce_ranges(ranges: &mut [(usize, usize)]) -> Vec<(usize, usize)> {
     merged
 }
 
-/// Does `ops`, each of another page, side by side: first what is noted of
-/// the pages goes, then the system calls, then what is there now is noted.
-/// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
-/// held.
+/// 批量执行互斥（互不重叠）的 `ops`（支持单页与多页 `Op`）：
+/// 1. 仅持 `PHYSICAL` 完成 `filter_noop_ops`、视图分类、未映射占位符 `split`/`coalesce` 与 `SHOWN.forget()`；
+/// 2. 推迟至确认存在实际映射变更后单次获取 `MAPPING.write()`（`title_memory_remapping`），
+///    依次合并卸载跨边界大视图（调用 `unmap` 消除多 op 共享同大视图时的二次漏检与 O(n^2) 拆分）、
+///    通知 `title_memory_unmapping_batch`（完整多页区间，保住 Port 1 堆安全退休）、
+///    Phase 1 并行卸载内部碎视图、串行 `coalesce`、Phase 2 并行映射、`SHOWN.note()`、
+///    `title_memory_remapped_batch` 与 `title_memory_views_batch`，随后立即释放 `MAPPING.write()`。
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
-    // A page asked to show what it shows already (same section, same page
-    // of it, a view of that page alone): nothing to unmap or map. Mapping
-    // it again would also make it read-write, losing the write guards on
-    // it, and every such pair of calls queues for the kernel's lock with
-    // the guards' protection changes (the title's main thread spent ~32% of
-    // its time in mapping calls in CPU profiling).
-    // `VICTORY_MAP_SAME=0`: mapped again, as before.
-    if map_same_skip() {
-        let before = ops.len();
-        ops.retain(|op| {
-            let Some(want) = &op.slice else { return true };
-            !shows_slice(physical, op.at, want)
-        });
-        MAP_SAME.fetch_add((before - ops.len()) as u64, Ordering::Relaxed);
-        if ops.is_empty() {
-            return true;
-        }
+    filter_noop_ops(physical, &mut ops);
+    if ops.is_empty() {
+        return true;
     }
+
     let mut to_forget: Vec<(usize, usize, Slice)> = Vec::new();
-    let mut unmapping_pages: Vec<usize> = Vec::new();
+    let mut unmapping_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut pre_unmap_ops: Vec<Op> = Vec::new();
+    let mut boundary_spans: Vec<(usize, usize)> = Vec::new();
+
     for op in &mut ops {
-        let there = physical
+        let op_end = op.at + op.len;
+        let first = physical
             .views
             .range(..=op.at)
             .next_back()
-            .filter(|(base, view)| op.at < **base + view.0)
-            .map(|(base, view)| (*base, view.0));
-        match there {
-            Some((base, PAGE)) if base == op.at => {
-                if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    to_forget.push((op.at, size, slice));
-                }
-                unmapping_pages.push(op.at);
+            .filter(|(vb, (vl, _))| **vb + *vl > op.at)
+            .map(|(&vb, &(vl, _))| (vb, vl));
+        let mut hits: Vec<(usize, usize)> = first
+            .into_iter()
+            .chain(physical.views.range(op.at + 1..op_end).map(|(&vb, &(vl, _))| (vb, vl)))
+            .collect();
+
+        if hits.is_empty() {
+            // 情况 D：区间完全未映射。所有占位符切分/合并均在获取 `MAPPING.write()` 前串行完成。
+            if physical.holes.get(&op.at) == Some(&op.len) {
                 physical.holes.remove(&op.at);
-                (op.had, op.own) = (true, lean());
+                op.own = lean();
+            } else {
+                let known_ends = [physical.hole_starts(op.at), physical.hole_ends(op_end)];
+                let had_sub_holes = physical.clear_holes_overlapping(op.at, op_end);
+                if op.slice.is_some() {
+                    if had_sub_holes && op.len > PAGE {
+                        coalesce_with_known_ends(op.at, op.len, known_ends);
+                    } else if !split(op.at, op.len)
+                        && op.len > PAGE
+                        && !is_exact_placeholder(op.at, op.len)
+                    {
+                        // `holes` 未登记时区间仍可能跨越多个历史占位符；在此串行合并，避免并发 worker 竞争。
+                        coalesce_with_known_ends(op.at, op.len, known_ends);
+                    }
+                    op.own = true;
+                }
             }
-            // Part of a larger view.
-            Some(_) => {
-                unmap(physical, op.at, PAGE);
-            }
-            None => {}
-        }
-        if op.had {
             continue;
         }
-        op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
-        if op.slice.is_some() && !op.own {
-            // Cut out of a larger placeholder here, not side by side: a
-            // thread that maps a piece while others cut the same one can
-            // fail.
-            split(op.at, PAGE);
-            op.own = true;
+
+        if hits.len() == 1 && hits[0] == (op.at, op.len) {
+            // 情况 B：单视图精确覆盖 `[op.at, op_end)` -> 一次 `UnmapViewOfFile2` + 一次 `MapViewOfFile3`。
+            if let Some((size, slice)) = physical.remove_view(op.at) {
+                to_forget.push((op.at, size, slice.clone()));
+                unmapping_ranges.push((op.at, size));
+                physical.holes.remove(&op.at);
+                op.had = true;
+                op.unmap_slice = Some(slice);
+                op.own = lean();
+            }
+            continue;
+        }
+
+        // 情况 A/C：存在跨边界视图或多块/局部内部碎视图。
+        let mut has_boundary = false;
+        let mut interior_starts_at = false;
+        let mut interior_ends_at = false;
+        for (vb, vl) in hits.drain(..) {
+            if vb >= op.at && vb + vl <= op_end {
+                if vb == op.at {
+                    interior_starts_at = true;
+                }
+                if vb + vl == op_end {
+                    interior_ends_at = true;
+                }
+                if let Some((size, slice)) = physical.remove_view(vb) {
+                    to_forget.push((vb, size, slice.clone()));
+                    unmapping_ranges.push((vb, size));
+                    physical.holes.remove(&vb);
+                    pre_unmap_ops.push(Op::new_unmap(vb, size, slice));
+                }
+            } else {
+                has_boundary = true;
+            }
+        }
+        if has_boundary {
+            boundary_spans.push((op.at, op.len));
+            physical.clear_holes_overlapping(op.at, op_end);
+            if op.slice.is_some() {
+                op.needs_coalesce = op.len > PAGE;
+                op.known_ends = [false, false];
+            }
+        } else {
+            let known_ends = [
+                interior_starts_at || physical.hole_starts(op.at),
+                interior_ends_at || physical.hole_ends(op_end),
+            ];
+            physical.clear_holes_overlapping(op.at, op_end);
+            if op.slice.is_some() {
+                op.needs_coalesce = op.len > PAGE;
+                op.known_ends = known_ends;
+            }
         }
     }
-    // 整批单次持 `SHOWN.write()` 遗忘全部待卸载页（严守 `PHYSICAL -> SHOWN` 锁序并先于 GPU 回调释放）。
+
+    // 在获取 `MAPPING.write()` 前单次持有 `SHOWN.write()` 遗忘全部待卸载视图（严守锁序并缩短 `MAPPING.write()`）。
     if !to_forget.is_empty() {
         let mut shown = shown_mut();
         for (at, size, slice) in &to_forget {
             shown.forget(*at, *size, slice);
         }
     }
-    let unmap_runs = coalesce_page_runs(&mut unmapping_pages, PAGE);
-    if !unmap_runs.is_empty() {
-        victory_gpu::title_memory_unmapping_batch(&unmap_runs);
-    }
-    let done = pool::all(ops);
+
+    let unmap_runs = coalesce_ranges(&mut unmapping_ranges);
+    let boundary_runs = coalesce_ranges(&mut boundary_spans);
     let mut ok = true;
-    let mut remapped_pages: Vec<usize> = Vec::new();
+    let mut remapped_ranges: Vec<(usize, usize)> = Vec::new();
     let mut mapped_views: Vec<(usize, usize, usize, u64)> = Vec::new();
-    let has_mapped = done.iter().any(|(op, is_done)| *is_done && op.slice.is_some());
+
     {
-        // 整批单次持 `SHOWN.write()` 登记所有新映射页，完成后立即释放再触发 GPU 侧批通知。
-        let mut shown = has_mapped.then(shown_mut);
-        for (op, done) in done {
-            match op.slice {
-                Some(slice) if done => {
-                    if let Some(shown) = shown.as_mut() {
-                        shown.note(op.at, op.len, &slice);
-                    }
-                    remapped_pages.push(op.at);
-                    mapped_views.push((
-                        op.at,
-                        op.len,
-                        slice.section.handle as usize,
-                        (slice.index * PAGE) as u64,
-                    ));
-                    physical.views.insert(op.at, (op.len, slice));
+        let _changing = victory_gpu::title_memory_remapping();
+
+        // 1. 合并并卸载跨边界大视图（保留边界外余部），彻底处理同批多 op 覆盖同一大视图的情形。
+        for (start, len) in boundary_runs {
+            unmap(physical, start, len);
+        }
+
+        // 2. 统一通知 GPU 完整多页待卸载区间，确保 `UnmapViewOfFile2` 前精确退休重叠 Port 1 堆。
+        if !unmap_runs.is_empty() {
+            victory_gpu::title_memory_unmapping_batch(&unmap_runs);
+        }
+
+        // 3. Phase 1：并行卸载所有内部碎视图。
+        if !pre_unmap_ops.is_empty() {
+            let started = std::time::Instant::now();
+            let count = pre_unmap_ops.len();
+            let pre_done = pool::all(pre_unmap_ops);
+            record_op_ema(started.elapsed().as_nanos() as u64, count);
+            for (pre_op, done) in pre_done {
+                if done {
+                    physical.holes.insert(pre_op.at, pre_op.len);
+                } else {
+                    ok = false;
                 }
-                None if op.had && done => {
-                    physical.holes.insert(op.at, op.len);
-                }
-                _ => ok &= done,
             }
         }
-    }
-    let remap_runs = coalesce_page_runs(&mut remapped_pages, PAGE);
-    if !remap_runs.is_empty() {
-        victory_gpu::title_memory_remapped_batch(&remap_runs);
-    }
-    if !mapped_views.is_empty() {
-        victory_gpu::title_memory_views_batch(&mapped_views);
+
+        // 4. 在 Phase 2 并行映射前串行合并/切分刚清理出的多页占位符，避免多 worker 并发竞争同一父占位符。
+        for op in &mut ops {
+            if op.slice.is_none() || op.had {
+                continue;
+            }
+            if op.needs_coalesce {
+                if lean() && physical.holes.get(&op.at) == Some(&op.len) {
+                    physical.holes.remove(&op.at);
+                } else {
+                    physical.clear_holes_overlapping(op.at, op.at + op.len);
+                    coalesce_with_known_ends(op.at, op.len, op.known_ends);
+                }
+                op.own = true;
+                op.needs_coalesce = false;
+            } else if !op.own {
+                if lean() && physical.holes.get(&op.at) == Some(&op.len) {
+                    physical.holes.remove(&op.at);
+                } else {
+                    physical.clear_holes_overlapping(op.at, op.at + op.len);
+                    if !split(op.at, op.len)
+                        && op.len > PAGE
+                        && !is_exact_placeholder(op.at, op.len)
+                    {
+                        coalesce_with_known_ends(op.at, op.len, op.known_ends);
+                    }
+                }
+                op.own = true;
+            }
+        }
+
+        // 5. Phase 2：并行执行精确单视图替换与新视图映射。
+        let phase2_ops: Vec<Op> = ops.into_iter().filter(|op| op.had || op.slice.is_some()).collect();
+        if !phase2_ops.is_empty() {
+            let started = std::time::Instant::now();
+            let count = phase2_ops.len();
+            let done = pool::all(phase2_ops);
+            record_op_ema(started.elapsed().as_nanos() as u64, count);
+            let has_mapped = done.iter().any(|(op, is_done)| *is_done && op.slice.is_some());
+            {
+                let mut shown = has_mapped.then(shown_mut);
+                for (op, is_done) in done {
+                    match op.slice {
+                        Some(slice) if is_done => {
+                            if let Some(shown) = shown.as_mut() {
+                                shown.note(op.at, op.len, &slice);
+                            }
+                            remapped_ranges.push((op.at, op.len));
+                            mapped_views.push((
+                                op.at,
+                                op.len,
+                                slice.section.handle as usize,
+                                (slice.index * PAGE) as u64,
+                            ));
+                            physical.insert_view(op.at, op.len, slice);
+                        }
+                        None if op.had && is_done => {
+                            physical.holes.insert(op.at, op.len);
+                        }
+                        _ => ok &= is_done,
+                    }
+                }
+            }
+        }
+
+        let remap_runs = coalesce_ranges(&mut remapped_ranges);
+        if !remap_runs.is_empty() {
+            victory_gpu::title_memory_remapped_batch(&remap_runs);
+        }
+        if !mapped_views.is_empty() {
+            victory_gpu::title_memory_views_batch(&mapped_views);
+        }
     }
     ok
 }
@@ -2523,7 +3434,10 @@ mod pool {
                     len: op.len,
                     slice: op.slice.clone(),
                     had: op.had,
+                    unmap_slice: op.unmap_slice.clone(),
                     own: op.own,
+                    needs_coalesce: op.needs_coalesce,
+                    known_ends: op.known_ends,
                 };
                 (op, done.load(Ordering::Acquire))
             })
@@ -2534,14 +3448,15 @@ mod pool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    let known_ends = [physical.hole_starts(base), physical.hole_ends(base + len)];
     let own = physical.holes.remove(&base) == Some(len) && lean();
-    if len > PAGE {
-        // Clear any sub-range holes inside `[base, base + len)` that may be coalesced.
-        for at in (base..base + len).step_by(PAGE) {
-            physical.holes.remove(&at);
-        }
-    }
-    if !show(base, len, &slice, own) {
+    let had_sub_holes = if !own {
+        physical.clear_holes_overlapping(base, base + len)
+    } else {
+        false
+    };
+    let needs_coalesce = !own && had_sub_holes && len > PAGE;
+    if !show_with(base, len, &slice, own, needs_coalesce, known_ends) {
         return false;
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
@@ -2552,31 +3467,44 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
-    physical.views.insert(base, (len, slice));
+    physical.insert_view(base, len, slice);
     true
 }
 
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
-/// harmlessly when the range is the whole placeholder).
-fn split(base: usize, len: usize) {
+/// harmlessly when the range is the whole placeholder). 返回 `true` 表示确实从更大占位符中切出了精确子占位符。
+fn split(base: usize, len: usize) -> bool {
     // SAFETY: acts only on a placeholder.
-    counted(Call::Split, || unsafe {
+    counted_meta(Call::Split, CallMeta::addr(base, len), || unsafe {
         VirtualFree(
             base as *mut c_void,
             len,
             MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
         )
-    });
+    }) != 0
 }
 
-/// Coalesces adjacent placeholders spanning `[base, base + len)` into a single
-/// placeholder so `MapViewOfFile3` can map a multi-page view over previously
-/// split 64 KiB views.
-fn coalesce(base: usize, len: usize) {
+/// 核验 `[base, base + len)` 当前是否已是单块精确未映射占位符（仅在 `split` 失败的多页低频路径调用）。
+fn is_exact_placeholder(base: usize, len: usize) -> bool {
+    // SAFETY: 零初始化后由 `VirtualQueryEx` 填充当前进程只读虚拟内存元数据。
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: 查询本进程地址空间，无副作用。
+    let got = unsafe { VirtualQueryEx(GetCurrentProcess(), base as *const c_void, &mut m, size_of_val(&m)) };
+    got != 0
+        && m.State == MEM_RESERVE
+        && m.BaseAddress as usize == base
+        && m.AllocationBase as usize == base
+        && m.RegionSize == len
+}
+
+/// 合并 `[base, base + len)` 内相邻占位符为单个多页占位符（参考上游 `6e5e6785`）：
+/// 先直接尝试合并；失败时仅对未知边界端点执行单页 `split(edge, PAGE)` 确立占位符边界（跳过已知端点，免除 `VirtualQueryEx`）；
+/// 若仍失败（记录过期），自动回退切分两端再合并，保证占位符状态机 100% 闭合。
+fn coalesce_with_known_ends(base: usize, len: usize, known_ends: [bool; 2]) {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     let try_merge = || {
-        // SAFETY: operates only on unmapped placeholder ranges.
-        counted(Call::Split, || unsafe {
+        // SAFETY: 仅作用于未映射占位符区间。
+        counted_meta(Call::Split, CallMeta::addr(base, len), || unsafe {
             VirtualFree(
                 base as *mut c_void,
                 len,
@@ -2587,32 +3515,40 @@ fn coalesce(base: usize, len: usize) {
     if try_merge() != 0 {
         return;
     }
-    let end = base + len;
-    // If either edge sits inside a larger placeholder, split that edge first.
-    for edge in [base, end - 1] {
-        // SAFETY: plain output buffer for VirtualQuery.
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: querying our own address space.
-        if unsafe { VirtualQueryEx(GetCurrentProcess(), edge as *const c_void, &mut m, size_of_val(&m)) } == 0 {
-            continue;
+    let end_page = base + len - PAGE;
+    let split_edges = |spared: [bool; 2]| {
+        for (edge, is_spared) in [(base, spared[0]), (end_page, spared[1])] {
+            if !is_spared {
+                split(edge, PAGE);
+            }
         }
-        let r_start = m.BaseAddress as usize;
-        let r_end = r_start + m.RegionSize;
-        if r_start < base && r_end > base {
-            split(r_start, base - r_start);
-        } else if r_start < end && r_end > end {
-            split(r_start, end - r_start);
+    };
+    if known_ends != [true, true] {
+        split_edges(known_ends);
+        if try_merge() != 0 {
+            return;
         }
     }
-    let _ = try_merge();
+    if known_ends != [false, false] {
+        split_edges([false, false]);
+        let _ = try_merge();
+    }
 }
 
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
-/// long already.
-fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
+/// long already; `needs_coalesce`: 已知区间跨多块占位符，直接合并跳过多余 `split + map` 试探。
+fn show_with(
+    base: usize,
+    len: usize,
+    slice: &Slice,
+    own: bool,
+    needs_coalesce: bool,
+    known_ends: [bool; 2],
+) -> bool {
     let map_view = || {
+        let meta = CallMeta::from_slice(base, len, Some(slice), false, own);
         // SAFETY: maps the section over a placeholder; acts only on one.
-        counted(Call::Map, || unsafe {
+        counted_meta(Call::Map, meta, || unsafe {
             MapViewOfFile3(
                 slice.section.handle,
                 GetCurrentProcess(),
@@ -2626,13 +3562,20 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
             )
         })
     };
-    let mut view = if own { map_view() } else { MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() } };
+    let mut view = if own {
+        map_view()
+    } else if needs_coalesce && len > PAGE {
+        coalesce_with_known_ends(base, len, known_ends);
+        map_view()
+    } else {
+        MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() }
+    };
     if view.Value as usize != base {
         split(base, len);
         view = map_view();
     }
     if view.Value as usize != base && len > PAGE {
-        coalesce(base, len);
+        coalesce_with_known_ends(base, len, known_ends);
         view = map_view();
     }
     if view.Value as usize != base {
@@ -2721,6 +3664,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if len == 0 {
         return;
     }
+    let _caller = probe::CallerGuard::enter(probe::CALLER_UNMAP);
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
@@ -2748,18 +3692,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             && let Some(&(size, _)) = physical.views.get(&at)
             && at + size <= end
         {
-            if let Some((size, slice)) = physical.views.remove(&at) {
-                to_forget.push((at, size, slice));
+            if let Some((size, slice)) = physical.remove_view(at) {
+                to_forget.push((at, size, slice.clone()));
+                unmapping_ranges.push((at, size));
+                physical.holes.remove(&at);
+                interior_ops.push(Op::new_unmap(at, size, slice));
             }
-            unmapping_ranges.push((at, size));
-            physical.holes.remove(&at);
-            interior_ops.push(Op {
-                at,
-                len: size,
-                slice: None,
-                had: true,
-                own: lean(),
-            });
         } else {
             boundary.push(at);
         }
@@ -2777,19 +3715,22 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if !interior_ops.is_empty() {
         let mut iter = interior_ops.into_iter();
         loop {
-            let batch: Vec<Op> = iter.by_ref().take(GROUP).collect();
+            let batch: Vec<Op> = iter.by_ref().take(adaptive_group()).collect();
             if batch.is_empty() {
                 break;
             }
+            let started = std::time::Instant::now();
+            let count = batch.len();
             for (op, done) in pool::all(batch) {
                 if done {
                     physical.holes.insert(op.at, op.len);
                 }
             }
+            record_op_ema(started.elapsed().as_nanos() as u64, count);
         }
     }
     for at in boundary {
-        let Some((size, slice)) = physical.views.remove(&at) else {
+        let Some((size, slice)) = physical.remove_view(at) else {
             continue;
         };
         shown_mut().forget(at, size, &slice);
@@ -2798,8 +3739,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             victory_gpu::title_memory_splitting(at, size);
         }
         victory_gpu::title_memory_unmapping(at, size);
+        let meta = CallMeta::from_slice(at, size, Some(&slice), true, lean());
         // SAFETY: a view we mapped; it becomes a placeholder again.
-        let gone = counted(Call::Unmap, || unsafe {
+        let gone = counted_meta(Call::Unmap, meta, || unsafe {
             UnmapViewOfFile2(
                 GetCurrentProcess(),
                 MEMORY_MAPPED_VIEW_ADDRESS {
@@ -2808,15 +3750,27 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
-        if gone != 0 && at >= base && at + size <= end {
-            physical.holes.insert(at, size);
-        }
-        if at < base {
-            map(physical, at, base - at, slice.clone());
-        }
-        if at + size > end {
+        physical.clear_holes_overlapping(at, at + size);
+        let left_ok = if at < base {
+            map(physical, at, base - at, slice.clone())
+        } else {
+            true
+        };
+        let right_ok = if at + size > end {
             let index = slice.index + (end - at) / PAGE;
-            map(physical, end, at + size - end, Slice { index, ..slice });
+            map(physical, end, at + size - end, Slice { index, ..slice })
+        } else {
+            true
+        };
+        if gone != 0 && left_ok && right_ok {
+            let hole_start = at.max(base);
+            let hole_end = (at + size).min(end);
+            if hole_start < hole_end
+                && hole_start.is_multiple_of(PAGE)
+                && (hole_end - hole_start).is_multiple_of(PAGE)
+            {
+                physical.holes.insert(hole_start, hole_end - hole_start);
+            }
         }
     }
 }
@@ -3971,6 +4925,449 @@ mod tests {
         // 3. 清理剩余两端并经无锁合并 `MEM_RESET` 路径释放全部物理页。
         assert_eq!(XMemMapPhysicalPages(at(0), 4, std::ptr::null()), at(0));
         assert_eq!(XMemMapPhysicalPages(at(132), N - 132, std::ptr::null()), at(132));
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn map_aliases_coalesces_multipage_views_and_respects_touched_overlap() {
+        const N: usize = 32;
+        let pages = allocate(N);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * N * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(a, 0);
+        let at = |k: usize| (a + k * PAGE) as *mut c_void;
+
+        // 1. 用 Scatter 将前 N 页映射为 N 块独立 64 KiB 碎视图（同 Section 连续页号），写入唯一字节。
+        let addrs: Vec<*mut c_void> = (0..N).map(at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), N, pages.as_ptr()), 1);
+        for i in 0..N {
+            // SAFETY: 第 i 页已映射可读写。
+            unsafe { *at(i).cast::<u64>() = 0xAA00_0000 + i as u64 };
+        }
+
+        // 2. 通过 `map_aliases` 跨两段连续范围复制到 `[N..2N)`：应自动贪心合并为 1 块整段多页视图。
+        let half = (N / 2 * PAGE) as u64;
+        assert!(map_aliases(&[
+            (at(N) as u64, at(0) as u64, half),
+            (at(N + N / 2) as u64, at(N / 2) as u64, half),
+        ]));
+        {
+            let phys = physical();
+            let dst_views: Vec<(usize, usize)> = phys
+                .views
+                .range(a + N * PAGE..a + 2 * N * PAGE)
+                .map(|(&base, &(len, _))| (base, len))
+                .collect();
+            assert_eq!(
+                dst_views,
+                vec![(a + N * PAGE, N * PAGE)],
+                "同 Section 连续源页应合并为单块多页视图"
+            );
+        }
+        for i in 0..N {
+            assert_eq!(unsafe { *at(N + i).cast::<u64>() }, 0xAA00_0000 + i as u64);
+        }
+
+        // 3. 区间级 `touched` 冲突与顺序覆盖：
+        // (a) 段 1 写 `[2N..2N+8)`，段 2 读 `[2N..2N+8)` 写 `[2N+8..2N+16)`（读前写后依赖）；
+        // (b) 段 3 覆盖写 `[2N+4..2N+12)`（跨越两段边界覆盖）；
+        // (c) 段 4 前向自重叠拷贝 `from = 2N, to = 2N+2, len = 6*PAGE`（第 k 页读 k-2 页写入的新值）。
+        assert!(map_aliases(&[
+            (at(2 * N) as u64, at(0) as u64, (8 * PAGE) as u64),
+            (at(2 * N + 8) as u64, at(2 * N) as u64, (8 * PAGE) as u64),
+            (at(2 * N + 4) as u64, at(16) as u64, (8 * PAGE) as u64),
+        ]));
+        for k in 0..4 {
+            assert_eq!(unsafe { *at(2 * N + k).cast::<u64>() }, 0xAA00_0000 + k as u64);
+        }
+        for k in 4..12 {
+            assert_eq!(unsafe { *at(2 * N + k).cast::<u64>() }, 0xAA00_0000 + (16 + k - 4) as u64);
+        }
+        for k in 12..16 {
+            assert_eq!(unsafe { *at(2 * N + k).cast::<u64>() }, 0xAA00_0000 + (k - 8) as u64);
+        }
+
+        // 前向自重叠拷贝：页 0,1 复制到 2,3，再由 2,3 复制到 4,5，再由 4,5 复制到 6,7。
+        assert!(map_aliases(&[(at(2 * N + 2) as u64, at(2 * N) as u64, (6 * PAGE) as u64)]));
+        for k in 0..8 {
+            let expected = 0xAA00_0000 + (k % 2) as u64;
+            assert_eq!(
+                unsafe { *at(2 * N + k).cast::<u64>() },
+                expected,
+                "前向自重叠拷贝第 {k} 页结果必须与逐页顺序语义一致"
+            );
+        }
+
+        // 4. 在 `[N..2N)`（>= 4 GiB）中仅改中间 4 页，首尾 12 页/16 页均未变；再以整段重映检查修剪/覆盖正确性。
+        assert!(map_aliases(&[(at(N + 12) as u64, at(0) as u64, (4 * PAGE) as u64)]));
+        for k in 0..12 {
+            assert_eq!(unsafe { *at(N + k).cast::<u64>() }, 0xAA00_0000 + k as u64);
+        }
+        for k in 0..4 {
+            assert_eq!(unsafe { *at(N + 12 + k).cast::<u64>() }, 0xAA00_0000 + k as u64);
+        }
+        for k in 16..N {
+            assert_eq!(unsafe { *at(N + k).cast::<u64>() }, 0xAA00_0000 + k as u64);
+        }
+
+        assert!(map_aliases(&[(a as u64, 0, (3 * N * PAGE) as u64)]));
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    /// 串行化修改全局 `EMA_OP_US` 的单元测试，防止并行执行互相踩踏自适应预算。
+    static EMA_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EmaGuard(u64);
+    impl EmaGuard {
+        fn set(us: u64) -> Self {
+            Self(EMA_OP_US.swap(us, Ordering::Relaxed))
+        }
+    }
+    impl Drop for EmaGuard {
+        fn drop(&mut self) {
+            EMA_OP_US.store(self.0, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn port1_low_region_preserves_single_view_across_fragmented_yielding_remap() {
+        let _ema_lock = EMA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const N: usize = 12;
+        let pages = allocate(N);
+        // 申请 `< 4 GiB`（ADDRESS_32BIT）占位符保留区模拟 Port 1 32 位图形堆。
+        let low = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            N * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(low, 0);
+        assert!(low + N * PAGE <= FOUR_GIB, "32 位保留区必须位于 4 GiB 以下");
+        let at = |k: usize| (low + k * PAGE) as *mut c_void;
+
+        // 先用 Scatter 映射为 N 块 64 KiB 碎视图（同 Section 连续页号），再模拟慢态缩窗（EMA -> 800us -> adaptive_group=4）。
+        let addrs: Vec<*mut c_void> = (0..N).map(at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), N, pages.as_ptr()), 1);
+        for i in 0..N {
+            unsafe { *at(i).cast::<u32>() = 0x5500 + i as u32 };
+        }
+        let _ema = EmaGuard::set(800);
+        assert_eq!(adaptive_group(), MIN_GROUP);
+
+        // 即使 `pages` 映射与原内容完全一致，`< 4 GiB` 也严禁跳过碎片，必须经分段放锁卸载后合为单块连续视图！
+        assert_eq!(XMemMapPhysicalPages(at(0), N, pages.as_ptr()), at(0));
+        {
+            let phys = physical();
+            let views: Vec<(usize, usize)> = phys
+                .views
+                .range(low..low + N * PAGE)
+                .map(|(&b, &(l, _))| (b, l))
+                .collect();
+            assert_eq!(
+                views,
+                vec![(low, N * PAGE)],
+                "< 4 GiB Port 1 区域经分段卸载后必须保持整段单视图连续"
+            );
+        }
+        for i in 0..N {
+            assert_eq!(unsafe { *at(i).cast::<u32>() }, 0x5500 + i as u32);
+        }
+
+        // 再次映射相同整段：`< 4 GiB` 既已是单视图，应命中 `run_already_mapped` 零改动跳过。
+        let same_before = MAP_SAME.load(Ordering::Relaxed);
+        assert_eq!(XMemMapPhysicalPages(at(0), N, pages.as_ptr()), at(0));
+        if map_same_skip() {
+            assert!(MAP_SAME.load(Ordering::Relaxed) >= same_before + N as u64);
+        }
+
+        drop(_ema);
+        assert_eq!(XMemMapPhysicalPages(at(0), N, std::ptr::null()), at(0));
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn adaptive_group_and_known_ends_coalesce_behave_accurately() {
+        // 1. 自适应锁预算映射与快起攻/平滑恢复 EMA 验证。
+        assert_eq!(adaptive_group_for(15), 64);
+        assert_eq!(adaptive_group_for(45), 64);
+        assert_eq!(adaptive_group_for(100), 30);
+        assert_eq!(adaptive_group_for(400), 7);
+        assert_eq!(adaptive_group_for(800), 4);
+        assert_eq!(adaptive_group_for(5000), 4);
+
+        let mut ema = 20u64;
+        for _ in 0..4 {
+            ema = update_ema(ema, 600);
+        }
+        assert!(
+            adaptive_group_for(ema) <= 8,
+            "进入慢态后应在数批内快速收缩至 4..8，当前 ema={ema}, group={}",
+            adaptive_group_for(ema)
+        );
+        for _ in 0..32 {
+            ema = update_ema(ema, 15);
+        }
+        assert_eq!(adaptive_group_for(ema), GROUP, "恢复快态后应平滑回到 GROUP=64");
+
+        // 2. 占位符 `known_ends` 合并（含已知端点、未知端点与过期错误端点回退）。
+        let pages = allocate(8);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            8 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(base, 0);
+        let at = |k: usize| (base + k * PAGE) as *mut c_void;
+        // 切出 [2..6) 的 4 块独立 64 KiB 占位符（左右 [0..2) 与 [6..8) 为未切大占位符）。
+        for k in 2..6 {
+            split(base + k * PAGE, PAGE);
+        }
+        // 故意传入过期错误 `known_ends = [true, true]` 合并 `[1..7)`，验证回退切分两端后仍能成功整段映射。
+        coalesce_with_known_ends(base + PAGE, 6 * PAGE, [true, true]);
+        assert_eq!(XMemMapPhysicalPages(at(1), 6, pages.as_ptr()), at(1));
+        assert_eq!(query(at(1)).host.State, MEM_COMMIT);
+        assert_eq!(XMemMapPhysicalPages(at(1), 6, std::ptr::null()), at(1));
+        assert_eq!(XMemFreePhysicalPages(8, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn change_handles_multiple_ops_splitting_single_multipage_view_without_leaks() {
+        let pages = allocate(12);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            6 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(base, 0);
+        let at = |k: usize| (base + k * PAGE) as *mut c_void;
+
+        for i in 0..6 {
+            assert!(write_physical(&pages[0..6], i * PAGE, &(0x1000u64 + i as u64).to_le_bytes()));
+            assert!(write_physical(&pages[6..12], i * PAGE, &(0x2000u64 + i as u64).to_le_bytes()));
+        }
+        let new_slices: Vec<Slice> = {
+            let table = page_table();
+            pages[6..12].iter().map(|p| table.pages[p].clone()).collect()
+        };
+
+        // 1. 单块 6 页视图被同一 `change()` 批次中的相邻 3 个 op（映射 + 映射 + 解映射）共同切分覆盖：
+        //    不得残留旧余部视图，也不得发生 `MapViewOfFile3` 冲突。
+        assert_eq!(XMemMapPhysicalPages(at(0), 6, pages[0..6].as_ptr()), at(0));
+        {
+            let mut phys = physical();
+            assert!(change(
+                &mut phys,
+                vec![
+                    Op::new_run(base, PAGE, Some(new_slices[0].clone())),
+                    Op::new_run(base + PAGE, 3 * PAGE, Some(new_slices[1].clone())),
+                    Op::new_run(base + 4 * PAGE, 2 * PAGE, None),
+                ],
+            ));
+            let views: Vec<(usize, usize)> = phys
+                .views
+                .range(base..base + 6 * PAGE)
+                .map(|(&b, &(l, _))| (b, l))
+                .collect();
+            assert_eq!(views, vec![(base, PAGE), (base + PAGE, 3 * PAGE)]);
+        }
+        for i in 0..4 {
+            assert_eq!(unsafe { *at(i).cast::<u64>() }, 0x2000 + i as u64);
+        }
+        for i in 4..6 {
+            assert_eq!(query(at(i)).host.State, MEM_RESERVE, "解映射页 {i} 不得残留旧视图");
+        }
+
+        // 2. 单块 6 页视图被同一 `change()` 批次中的非相邻 3 个 op 局部改写/解映射：
+        //    未触及页 [1] 与 [4] 须保留旧内容，改写与解映射精确生效。
+        assert_eq!(XMemMapPhysicalPages(at(0), 6, pages[0..6].as_ptr()), at(0));
+        {
+            let mut phys = physical();
+            assert!(change(
+                &mut phys,
+                vec![
+                    Op::new_run(base, PAGE, Some(new_slices[0].clone())),
+                    Op::new_run(base + 2 * PAGE, 2 * PAGE, Some(new_slices[2].clone())),
+                    Op::new_run(base + 5 * PAGE, PAGE, None),
+                ],
+            ));
+            let views: Vec<(usize, usize)> = phys
+                .views
+                .range(base..base + 6 * PAGE)
+                .map(|(&b, &(l, _))| (b, l))
+                .collect();
+            assert_eq!(
+                views,
+                vec![
+                    (base, PAGE),
+                    (base + PAGE, PAGE),
+                    (base + 2 * PAGE, 2 * PAGE),
+                    (base + 4 * PAGE, PAGE),
+                ]
+            );
+        }
+        assert_eq!(unsafe { *at(0).cast::<u64>() }, 0x2000);
+        assert_eq!(unsafe { *at(1).cast::<u64>() }, 0x1001);
+        assert_eq!(unsafe { *at(2).cast::<u64>() }, 0x2002);
+        assert_eq!(unsafe { *at(3).cast::<u64>() }, 0x2003);
+        assert_eq!(unsafe { *at(4).cast::<u64>() }, 0x1004);
+        assert_eq!(query(at(5)).host.State, MEM_RESERVE);
+
+        // 3. 验证 `unmap()` 裁切跨边界大视图后会精确登记释放出的中间占位符空洞。
+        assert_eq!(XMemMapPhysicalPages(at(0), 6, pages[0..6].as_ptr()), at(0));
+        {
+            let mut phys = physical();
+            let _changing = victory_gpu::title_memory_remapping();
+            unmap(&mut phys, base + PAGE, 2 * PAGE);
+            assert_eq!(
+                phys.holes.get(&(base + PAGE)),
+                Some(&(2 * PAGE)),
+                "unmap 裁切跨边界视图后须将释放的中间空洞回写入 physical.holes"
+            );
+        }
+
+        assert_eq!(XMemMapPhysicalPages(at(0), 6, std::ptr::null()), at(0));
+        assert_eq!(XMemFreePhysicalPages(12, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn map_aliases_terminates_with_boundary_views_at_exact_adaptive_budget() {
+        let _ema_lock = EMA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ema = EmaGuard::set(800);
+        assert_eq!(adaptive_group(), MIN_GROUP);
+
+        const SRC: usize = 24;
+        let pages = allocate(SRC);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * SRC * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(base, 0);
+        let at = |k: usize| (base + k * PAGE) as *mut c_void;
+
+        assert_eq!(XMemMapPhysicalPages(at(0), SRC, pages.as_ptr()), at(0));
+        for i in 0..SRC {
+            unsafe { *at(i).cast::<u64>() = 0x7700 + i as u64 };
+        }
+
+        // 场景 A：目的区 [26..34) 内恰好有 `MIN_GROUP == 4` 块严格内部单页视图 [28..32)
+        // 外加左右各 1 块跨边界视图 [24..28) 与 [32..36)（总重叠 6 > 4，但内部仅 4 == 4）。
+        // 必须直接通过而绝不进入让锁空转死循环。
+        assert_eq!(XMemMapPhysicalPages(at(24), 4, pages[12..16].as_ptr()), at(24));
+        let mid_addrs: Vec<*mut c_void> = (28..32).map(at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(mid_addrs.as_ptr(), 4, pages[16..20].as_ptr()), 1);
+        assert_eq!(XMemMapPhysicalPages(at(32), 4, pages[20..24].as_ptr()), at(32));
+
+        assert!(map_aliases(&[(at(26) as u64, at(0) as u64, (8 * PAGE) as u64)]));
+        assert_eq!(unsafe { *at(24).cast::<u64>() }, 0x7700 + 12);
+        assert_eq!(unsafe { *at(25).cast::<u64>() }, 0x7700 + 13);
+        for k in 0..8 {
+            assert_eq!(unsafe { *at(26 + k).cast::<u64>() }, 0x7700 + k as u64);
+        }
+        assert_eq!(unsafe { *at(34).cast::<u64>() }, 0x7700 + 22);
+        assert_eq!(unsafe { *at(35).cast::<u64>() }, 0x7700 + 23);
+
+        // 场景 B：目的区 [26..40) 内有 10 块严格内部单页视图（> MIN_GROUP）+ 左右各 1 块跨边界视图，
+        // 触发 `unmap_excess_views_yielding` 分段放锁剥离并最终合并为整段 14 页单视图。
+        assert!(map_aliases(&[(at(24) as u64, 0, (SRC * PAGE) as u64)]));
+        assert_eq!(XMemMapPhysicalPages(at(24), 4, pages[10..14].as_ptr()), at(24));
+        let many_addrs: Vec<*mut c_void> = (28..38).map(at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(many_addrs.as_ptr(), 10, pages[14..24].as_ptr()), 1);
+        assert_eq!(XMemMapPhysicalPages(at(38), 4, pages[16..20].as_ptr()), at(38));
+
+        // 模拟慢态开始、让锁过程中 EMA 恢复变大仍不会回退空转。
+        EMA_OP_US.store(800, Ordering::Relaxed);
+        assert!(map_aliases(&[(at(26) as u64, at(0) as u64, (14 * PAGE) as u64)]));
+        {
+            let phys = physical();
+            assert_eq!(phys.views.get(&(base + 26 * PAGE)).map(|&(l, _)| l), Some(14 * PAGE));
+        }
+        assert_eq!(unsafe { *at(24).cast::<u64>() }, 0x7700 + 10);
+        assert_eq!(unsafe { *at(25).cast::<u64>() }, 0x7700 + 11);
+        for k in 0..14 {
+            assert_eq!(unsafe { *at(26 + k).cast::<u64>() }, 0x7700 + k as u64);
+        }
+        assert_eq!(unsafe { *at(40).cast::<u64>() }, 0x7700 + 18);
+        assert_eq!(unsafe { *at(41).cast::<u64>() }, 0x7700 + 19);
+
+        assert!(map_aliases(&[(base as u64, 0, (2 * SRC * PAGE) as u64)]));
+        assert_eq!(XMemFreePhysicalPages(SRC, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn change_case_d_coalesces_unrecorded_multi_placeholders_safely_in_parallel() {
+        const N: usize = 16;
+        let pages = allocate(N);
+        for i in 0..N {
+            assert!(write_physical(&pages, i * PAGE, &(0x9900u64 + i as u64).to_le_bytes()));
+        }
+        let slices: Vec<Slice> = {
+            let table = page_table();
+            pages.iter().map(|p| table.pages[p].clone()).collect()
+        };
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            N * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(base, 0);
+        let at = |k: usize| (base + k * PAGE) as *mut c_void;
+
+        // 故意在操作系统层面把整段拆成 16 块独立 64 KiB 占位符，但不在 `physical.holes` 中登记，
+        // 复现 Case D `had_sub_holes == false` 下多页跨多占位符并发映射场景。
+        for k in 0..N {
+            let _ = split(base + k * PAGE, PAGE);
+        }
+        assert!(
+            !is_exact_placeholder(base, 4 * PAGE),
+            "被切散为 4 块独立 64 KiB 占位符的区间不得误判为精确多页占位符"
+        );
+
+        // 单批提交 4 个 4 页 Case D `Op`（>= 3 触发 `pool::all` 并行 worker）。
+        {
+            let mut phys = physical();
+            phys.clear_holes_overlapping(base, base + N * PAGE);
+            let ops = vec![
+                Op::new_run(base, 4 * PAGE, Some(slices[0].clone())),
+                Op::new_run(base + 4 * PAGE, 4 * PAGE, Some(slices[4].clone())),
+                Op::new_run(base + 8 * PAGE, 4 * PAGE, Some(slices[8].clone())),
+                Op::new_run(base + 12 * PAGE, 4 * PAGE, Some(slices[12].clone())),
+            ];
+            assert!(change(&mut phys, ops));
+            let views: Vec<(usize, usize)> = phys
+                .views
+                .range(base..base + N * PAGE)
+                .map(|(&b, &(l, _))| (b, l))
+                .collect();
+            assert_eq!(
+                views,
+                vec![
+                    (base, 4 * PAGE),
+                    (base + 4 * PAGE, 4 * PAGE),
+                    (base + 8 * PAGE, 4 * PAGE),
+                    (base + 12 * PAGE, 4 * PAGE),
+                ]
+            );
+        }
+        for i in 0..N {
+            assert_eq!(unsafe { *at(i).cast::<u64>() }, 0x9900 + i as u64);
+        }
+
+        assert_eq!(XMemMapPhysicalPages(at(0), N, std::ptr::null()), at(0));
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 }

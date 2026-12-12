@@ -467,7 +467,13 @@ static DUE: AtomicU64 = AtomicU64::new(u64::MAX);
 static WATCH: AtomicU64 = AtomicU64::new(u64::MAX);
 /// 挂起真帧的无锁超期截止时刻（相对进程单调基准的毫秒数，`u64::MAX` 表示无挂起）。
 static OVERDUE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// 挂起真帧的目标半周期截止时刻（相对进程单调基准的毫秒数，`u64::MAX` 表示无挂起），
+/// 供 `queue/behind` 合批截断无锁读取。
+static HALF_DUE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 static DEFERRED: AtomicBool = AtomicBool::new(false);
+
+/// 合批截断提前量（毫秒）：距目标半周期释放点不超过该窗口时不再吞并后续提交，避免跨周期阻塞放行。
+const JOIN_CUTOFF_LEAD_MS: u64 = 4;
 
 fn mono_ms(at: Instant) -> u64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -478,6 +484,89 @@ fn mono_ms(at: Instant) -> u64 {
 fn sync_overdue(slot: &slot::Slot) {
     let deadline = slot.overdue_deadline().map_or(u64::MAX, mono_ms);
     OVERDUE_MS.store(deadline, Ordering::Relaxed);
+    let half = slot.half_deadline().map_or(u64::MAX, mono_ms);
+    HALF_DUE_MS.store(half, Ordering::Relaxed);
+}
+
+#[inline]
+fn join_cutoff_reached(
+    units_done: u64,
+    due_units: u64,
+    current_units: usize,
+    now_ms: u64,
+    half_due_ms: u64,
+) -> bool {
+    if due_units != u64::MAX && units_done.saturating_add(current_units as u64) >= due_units {
+        return true;
+    }
+    half_due_ms != u64::MAX && now_ms.saturating_add(JOIN_CUTOFF_LEAD_MS) >= half_due_ms
+}
+
+#[inline]
+fn join_step_overshoots(
+    units_done: u64,
+    due_units: u64,
+    current_units: usize,
+    next_units: usize,
+    now_ms: u64,
+    half_due_ms: u64,
+) -> bool {
+    if join_cutoff_reached(units_done, due_units, current_units, now_ms, half_due_ms) {
+        return true;
+    }
+    if due_units != u64::MAX {
+        let remaining = due_units.saturating_sub(units_done);
+        let cur = current_units as u64;
+        let merged = cur.saturating_add(next_units as u64);
+        if merged > remaining {
+            let cur_err = remaining.saturating_sub(cur);
+            let overshoot = merged - remaining;
+            if overshoot > cur_err {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 无锁判定当前挂起真实帧是否已临近半周期释放点或 `current_units` 已覆盖 `DUE` 门槛，
+/// 若为真则由 `queue/behind` 提前结束 `take_along` 合批。
+pub(crate) fn join_budget_exhausted(current_units: usize) -> bool {
+    if !DEFERRED.load(Ordering::Acquire) {
+        return false;
+    }
+    let due_units = DUE.load(Ordering::Relaxed);
+    let units_done = UNITS.load(Ordering::Relaxed);
+    let half_due_ms = HALF_DUE_MS.load(Ordering::Relaxed);
+    let now_ms = if half_due_ms != u64::MAX {
+        mono_ms(Instant::now())
+    } else {
+        0
+    };
+    join_cutoff_reached(units_done, due_units, current_units, now_ms, half_due_ms)
+}
+
+/// 无锁判定继续合并 `next_units` 张列表是否会明显跨过 `DUE` 门槛或半周期截止线。
+pub(crate) fn join_would_overshoot(current_units: usize, next_units: usize) -> bool {
+    if !DEFERRED.load(Ordering::Acquire) {
+        return false;
+    }
+    let due_units = DUE.load(Ordering::Relaxed);
+    let units_done = UNITS.load(Ordering::Relaxed);
+    let half_due_ms = HALF_DUE_MS.load(Ordering::Relaxed);
+    let now_ms = if half_due_ms != u64::MAX {
+        mono_ms(Instant::now())
+    } else {
+        0
+    };
+    join_step_overshoots(
+        units_done,
+        due_units,
+        current_units,
+        next_units,
+        now_ms,
+        half_due_ms,
+    )
 }
 
 fn slotting() -> std::sync::MutexGuard<'static, slot::Slot> {
@@ -560,6 +649,7 @@ pub(crate) fn deferred(fg: u64) {
 pub(crate) fn deferred_presented(trigger: Trigger) {
     DUE.store(u64::MAX, Ordering::Relaxed);
     OVERDUE_MS.store(u64::MAX, Ordering::Relaxed);
+    HALF_DUE_MS.store(u64::MAX, Ordering::Relaxed);
     DEFERRED.store(false, Ordering::Release);
     let (started, finished) = crate::host::submissions();
     let mut slot = slotting();
@@ -599,6 +689,7 @@ pub(crate) fn direct_line(seconds: f64) {
     let slotted = slotting().take_stats();
     let frames = slotted.frames.max(1) as f64;
     let gaps = slotted.gaps.max(1) as f64;
+    let next_gaps = slotted.next_gaps.max(1) as f64;
     tracing::info!(
         target: "stats",
         real = two(real as f64 / seconds),
@@ -619,6 +710,9 @@ pub(crate) fn direct_line(seconds: f64) {
         f = two(slotted.f_sum / frames),
         w = two(slotted.w_sum as f64 / frames),
         gap_ms = two(slotted.gap_ms_sum / gaps),
+        gap_max_ms = two(slotted.gap_max_ms),
+        next_gap_ms = two(slotted.next_gap_ms_sum / next_gaps),
+        next_gap_max_ms = two(slotted.next_gap_max_ms),
         half_ms = two(slotted.half_ms_sum / gaps),
         "fg_direct"
     );
@@ -2219,5 +2313,20 @@ mod tests {
     fn two_rounds_to_two_decimal_places() {
         assert_eq!(two(12.345), 12.35);
         assert_eq!(two(0.004), 0.0);
+    }
+
+    #[test]
+    fn join_cutoff_respects_half_deadline_and_nearest_due_units() {
+        // 尚未接近半周期截止线且未达 DUE 门槛时允许合批。
+        assert!(!join_cutoff_reached(100, 120, 8, 50, 60));
+        // 距半周期截止线 <= JOIN_CUTOFF_LEAD_MS (4 ms) 时截断合批。
+        assert!(join_cutoff_reached(100, 120, 8, 56, 60));
+        assert!(join_cutoff_reached(100, 120, 8, 62, 60));
+        // 当前批次已覆盖 DUE 门槛时截断合批。
+        assert!(join_cutoff_reached(100, 120, 20, 50, 80));
+        // 合并下一批的最近邻 DUE 判定：18 + 20 越界 18 > 欠缺 2 -> 拒合；12 + 10 越界 2 <= 欠缺 8 -> 允合。
+        assert!(join_step_overshoots(100, 120, 18, 20, 50, 80));
+        assert!(!join_step_overshoots(100, 120, 12, 10, 50, 80));
+        assert!(!join_step_overshoots(100, 120, 5, 5, 50, 80));
     }
 }

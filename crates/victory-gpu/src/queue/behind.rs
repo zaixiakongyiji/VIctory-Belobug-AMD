@@ -610,6 +610,58 @@ impl<W: Work> Lane<W> {
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
 
+/// 线程局部复用的提交展开缓冲（参考上游 `SentObjects` 的惰性借出、重入安全与异常清理 RAII 模式），
+/// 消除 `Job::Lists::unfold` 每批提交的 `Vec<This>` 重复堆分配。
+struct UnfoldLists(Option<Vec<This>>);
+
+const UNFOLD_LISTS_CAP_MAX: usize = 256;
+
+thread_local! {
+    static UNFOLD_LISTS: std::cell::RefCell<Vec<This>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl UnfoldLists {
+    fn new() -> Self {
+        Self(None)
+    }
+
+    fn fill_from(&mut self, recordings: &Recordings) -> &[This] {
+        let buf = self.0.get_or_insert_with(|| {
+            UNFOLD_LISTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+        });
+        buf.clear();
+        buf.extend(recordings.iter().map(|r| r.back()));
+        buf.as_slice()
+    }
+
+    #[cfg(test)]
+    fn fill_iter(&mut self, items: impl IntoIterator<Item = This>) -> &[This] {
+        let buf = self.0.get_or_insert_with(|| {
+            UNFOLD_LISTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+        });
+        buf.clear();
+        buf.extend(items);
+        buf.as_slice()
+    }
+}
+
+impl Drop for UnfoldLists {
+    fn drop(&mut self) {
+        if let Some(mut buf) = self.0.take() {
+            if std::thread::panicking() || buf.capacity() > UNFOLD_LISTS_CAP_MAX {
+                return;
+            }
+            buf.clear();
+            UNFOLD_LISTS.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if buf.capacity() >= slot.capacity() {
+                    *slot = buf;
+                }
+            });
+        }
+    }
+}
+
 /// What the title's queues put in the line.
 enum Job {
     /// 队列等待围栏达到目标值（持 `FenceRef` 保活防提前释放 UAF）。
@@ -670,8 +722,8 @@ impl Work for Job {
         let Job::Lists(queue, recordings) = self else {
             return vec![self];
         };
-        let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
-        let jobs = jobs_of(queue as This, &lists);
+        let mut lists = UnfoldLists::new();
+        let jobs = jobs_of(queue as This, lists.fill_from(&recordings));
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -747,12 +799,18 @@ impl Work for Job {
 
     fn can_take_along(&self) -> bool {
         let (most, most_lists) = crate::host::joins();
-        most >= 2
-            && match self {
-                Job::Run(_, _, order) => order.len() < most_lists,
-                Job::Joined(_, _, order, parts, _) => 1 + parts.len() < most && order.len() < most_lists,
-                _ => false,
+        if most < 2 {
+            return false;
+        }
+        let current = match self {
+            Job::Run(_, _, order) if order.len() < most_lists => order.len(),
+            Job::Joined(_, _, order, parts, _) if 1 + parts.len() < most && order.len() < most_lists => {
+                order.len()
             }
+            _ => return false,
+        };
+        // 临近 Direct FG 挂起真实帧半周期截止线或当前批已覆盖 DUE 门槛时停止继续合批。
+        !crate::framegen::join_budget_exhausted(current)
     }
 
     fn shows(&self) -> bool {
@@ -791,11 +849,22 @@ impl Work for Job {
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
-                if count >= most || lists.1.len() + order.len() > most_lists {
+                if count >= most
+                    || lists.1.len() + order.len() > most_lists
+                    || crate::framegen::join_would_overshoot(lists.1.len(), order.len())
+                {
                     return Err(next);
                 }
-                let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if !crate::host::joinable(hosts(), &runs) {
+                let joinable = if let Some(&first) = order.first() {
+                    let mut runs = crate::draw::Few::<&crate::host::HostList, 16>::new_with(more[first].host());
+                    for &i in order {
+                        runs.push(more[i].host());
+                    }
+                    crate::host::joinable(hosts(), &runs)
+                } else {
+                    crate::host::joinable(hosts(), &[])
+                };
+                if !joinable {
                     return Err(next);
                 }
             }
@@ -1811,5 +1880,110 @@ mod tests {
         let limit = lane.lock().next;
         lane.look(limit);
         assert_eq!(calls.load(Relaxed), 0, "met_fast + has_ask 应完全避免调用 ask()");
+    }
+
+    #[test]
+    fn unfold_lists_tls_reuses_capacity_and_handles_reentrancy() {
+        UNFOLD_LISTS.with(|cell| cell.borrow_mut().clear());
+        let ptr_first = {
+            let mut a = UnfoldLists::new();
+            let slice = a.fill_iter((1..=8usize).map(|v| v as This));
+            assert_eq!(slice.len(), 8);
+            // 嵌套借用不得因 RefCell 重复 borrow 而 panic。
+            let mut nested = UnfoldLists::new();
+            let inner = nested.fill_iter((10..=12usize).map(|v| v as This));
+            assert_eq!(inner.len(), 3);
+            slice.as_ptr()
+        };
+        let ptr_second = {
+            let mut b = UnfoldLists::new();
+            let slice = b.fill_iter((1..=4usize).map(|v| v as This));
+            assert_eq!(slice.len(), 4);
+            slice.as_ptr()
+        };
+        assert_eq!(ptr_first, ptr_second, "TLS 展开缓冲应复用已归还的堆容量");
+
+        // 超过容量上限的超大缓冲不应滞留在 TLS 中。
+        {
+            let mut huge = UnfoldLists::new();
+            let slice = huge.fill_iter((1..=(UNFOLD_LISTS_CAP_MAX + 32)).map(|v| v as This));
+            assert_eq!(slice.len(), UNFOLD_LISTS_CAP_MAX + 32);
+        }
+        let retained_cap = UNFOLD_LISTS.with(|cell| cell.borrow().capacity());
+        assert!(retained_cap <= UNFOLD_LISTS_CAP_MAX);
+    }
+
+    #[test]
+    fn can_take_along_cutoff_splits_batch_and_preserves_order() {
+        thread_local! {
+            static ALLOW_JOIN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+            static LOG_HOOK: std::cell::RefCell<Option<Log>> = const { std::cell::RefCell::new(None) };
+        }
+        struct CutGroup(Vec<&'static str>, Log);
+        impl Work for CutGroup {
+            type Ask = ();
+            fn ask(&self) -> Option<()> {
+                None
+            }
+            fn met(_: &()) -> bool {
+                true
+            }
+            fn can_take_along(&self) -> bool {
+                ALLOW_JOIN.get() && self.0.len() < 4
+            }
+            fn shows(&self) -> bool {
+                false
+            }
+            fn runs(&self) -> bool {
+                true
+            }
+            fn take_along(&mut self, next: Self) -> Result<bool, Self> {
+                if !self.can_take_along() {
+                    return Err(next);
+                }
+                self.0.extend(next.0);
+                // 合并至 2 个批次后模拟到达半周期截断线，阻断继续合批。
+                if self.0.len() >= 2 {
+                    ALLOW_JOIN.set(false);
+                }
+                Ok(true)
+            }
+            fn go(self, _: bool) {
+                self.1.lock().unwrap().push(self.0.join("+"));
+            }
+            fn units(&self) -> usize {
+                self.0.len()
+            }
+            fn submitted(units: usize) {
+                LOG_HOOK.with(|h| {
+                    if let Some(log) = &*h.borrow() {
+                        log.lock().unwrap().push(format!("after {units}"));
+                    }
+                });
+                // 模拟放行挂起真帧后恢复后续合批许可。
+                ALLOW_JOIN.set(true);
+            }
+        }
+        let lane: Lane<CutGroup> = Lane::new();
+        let log: Log = Default::default();
+        ALLOW_JOIN.set(true);
+        LOG_HOOK.set(Some(log.clone()));
+        lane.push(
+            1,
+            [
+                CutGroup(vec!["a"], log.clone()),
+                CutGroup(vec!["b"], log.clone()),
+                CutGroup(vec!["c"], log.clone()),
+                CutGroup(vec!["d"], log.clone()),
+            ],
+        );
+        let limit = lane.lock().next;
+        lane.look(limit);
+        LOG_HOOK.set(None);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["a+b", "after 2", "c+d", "after 2"],
+            "截断合批应在放行点及时触发 submitted(units) 并保持严格提交顺序"
+        );
     }
 }

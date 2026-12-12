@@ -23,7 +23,19 @@ const LONGEST_MS: f64 = 150.0;
 const STALE: Duration = Duration::from_millis(120);
 /// Upper bound on half-frame idle wait so transient stalls never compound into extra hold.
 const IDLE_HALF_MAX: Duration = Duration::from_millis(45);
+/// 当下一帧已有在飞提交（`!caught_up`）且插帧已落地时，在半周期 `T/2` 基础上叠加的小安全余量，
+/// 既给临近完成的 `Units` 批次留出短窗口，又防止拖至整周期 `T` 压扁 `R -> G_next`。
+const BUSY_HALF_MARGIN: Duration = Duration::from_millis(2);
 const KEPT: usize = 8;
+
+#[inline]
+fn busy_half_wait(period_ms: f64) -> Duration {
+    let full = Duration::from_secs_f64((period_ms / 1e3).max(0.0)).min(STALE);
+    let half = Duration::from_secs_f64((period_ms / 2e3).max(0.0));
+    half.saturating_add(BUSY_HALF_MARGIN)
+        .min(IDLE_HALF_MAX)
+        .min(full)
+}
 
 pub(crate) struct Slot {
     period_ms: Option<f64>,
@@ -35,6 +47,8 @@ pub(crate) struct Slot {
     flying: VecDeque<u64>,
     landings: VecDeque<(u64, Instant)>,
     last_landing: Option<Instant>,
+    /// 上一已配对真实帧的 `(fg, real_landed)`，用于与下一生成帧 `G_next` 落地配对计算 `R -> G_next`。
+    last_real: Option<(u64, Instant)>,
     pending: Option<Pending>,
     feedback: VecDeque<Feedback>,
     stats: Stats,
@@ -63,8 +77,12 @@ pub(crate) struct Stats {
     pub(crate) w_sum: u64,
     pub(crate) frames: u64,
     pub(crate) gap_ms_sum: f64,
+    pub(crate) gap_max_ms: f64,
+    pub(crate) next_gap_ms_sum: f64,
+    pub(crate) next_gap_max_ms: f64,
     pub(crate) half_ms_sum: f64,
     pub(crate) gaps: u64,
+    pub(crate) next_gaps: u64,
 }
 
 impl Slot {
@@ -77,6 +95,7 @@ impl Slot {
             flying: VecDeque::new(),
             landings: VecDeque::new(),
             last_landing: None,
+            last_real: None,
             pending: None,
             feedback: VecDeque::new(),
             stats: Stats {
@@ -88,8 +107,12 @@ impl Slot {
                 w_sum: 0,
                 frames: 0,
                 gap_ms_sum: 0.0,
+                gap_max_ms: 0.0,
+                next_gap_ms_sum: 0.0,
+                next_gap_max_ms: 0.0,
                 half_ms_sum: 0.0,
                 gaps: 0,
+                next_gaps: 0,
             },
         }
     }
@@ -134,6 +157,17 @@ impl Slot {
     pub(crate) fn broken(&mut self) {
         self.base = None;
         self.last_landing = None;
+        self.last_real = None;
+    }
+
+    /// 记录上一真实帧落地到下一生成帧落地的后半程间隔 `R -> G_next`（过滤超长暂停）。
+    fn record_next_gap(&mut self, real: Instant, next_fg_landed: Instant) {
+        let next_gap = next_fg_landed.saturating_duration_since(real).as_secs_f64() * 1e3;
+        if next_gap <= LONGEST_MS {
+            self.stats.next_gap_ms_sum += next_gap;
+            self.stats.next_gap_max_ms = self.stats.next_gap_max_ms.max(next_gap);
+            self.stats.next_gaps += 1;
+        }
     }
 
     /// Submissions up to `number` landed at `at`.
@@ -142,6 +176,12 @@ impl Slot {
             && fg <= number
         {
             self.flying.pop_front();
+            if let Some((prev_fg, prev_real)) = self.last_real
+                && fg > prev_fg
+            {
+                self.last_real = None;
+                self.record_next_gap(prev_real, at);
+            }
             if let Some(last) = self.last_landing {
                 let ms = at.saturating_duration_since(last).as_secs_f64() * 1e3;
                 if ms > 0.0 && ms <= LONGEST_MS {
@@ -189,10 +229,10 @@ impl Slot {
             return true;
         }
         if !caught_up {
-            // 插帧已确认在 GPU 落地且距落地已满一整帧周期时，不再因下一帧局部提交在飞而拖至 STALE。
+            // 插帧已确认在 GPU 落地后按半周期 T/2（加小安全余量）判定到期，
+            // 避免因下一帧局部提交在飞而拖至整周期 T 压扁 R -> G_next。
             if let (Some(landed), Some(t)) = (self.landing(p.fg), self.period_ms) {
-                let overdue = Duration::from_secs_f64(t / 1e3).min(STALE);
-                return now.saturating_duration_since(landed) >= overdue;
+                return now.saturating_duration_since(landed) >= busy_half_wait(t);
             }
             return false;
         }
@@ -207,8 +247,21 @@ impl Slot {
         let p = self.pending?;
         let hard = p.since + STALE;
         if let (Some(landed), Some(t)) = (self.landing(p.fg), self.period_ms) {
-            let by_period = landed + Duration::from_secs_f64(t / 1e3).min(STALE);
-            Some(hard.min(by_period))
+            let by_half = landed + busy_half_wait(t);
+            Some(hard.min(by_half))
+        } else {
+            Some(hard)
+        }
+    }
+
+    /// 挂起真帧的目标半周期释放时刻（插帧落地后为 `G_landed + min(T/2, IDLE_HALF_MAX)`，
+    /// 未落地前退回 `STALE` 兜底），供 `queue/behind` 在临近该窗口时截断合批。
+    pub(crate) fn half_deadline(&self) -> Option<Instant> {
+        let p = self.pending?;
+        let hard = p.since + STALE;
+        if let (Some(landed), Some(t)) = (self.landing(p.fg), self.period_ms) {
+            let half = Duration::from_secs_f64((t / 2e3).max(0.0)).min(IDLE_HALF_MAX);
+            Some(hard.min(landed + half))
         } else {
             Some(hard)
         }
@@ -224,6 +277,7 @@ impl Slot {
             Trigger::Idle => self.stats.idle += 1,
             Trigger::Flush => {
                 self.stats.flush += 1;
+                self.last_real = None;
                 return;
             }
         }
@@ -249,10 +303,19 @@ impl Slot {
             };
             let gap = real.saturating_duration_since(landed).as_secs_f64() * 1e3;
             self.stats.gap_ms_sum += gap;
+            self.stats.gap_max_ms = self.stats.gap_max_ms.max(gap);
             self.stats.half_ms_sum += t / 2.0;
             self.stats.gaps += 1;
             let error = gap / t - 0.5;
             self.delta = (self.delta - GAIN * error).clamp(-DELTA_MOST, DELTA_MOST);
+            if let Some(&(_, next_at)) = self.landings.iter().find(|&&(next_fg, _)| next_fg > fg) {
+                if self.last_real.is_some_and(|(prev_fg, _)| prev_fg <= fg) {
+                    self.last_real = None;
+                }
+                self.record_next_gap(real, next_at);
+            } else {
+                self.last_real = Some((fg, real));
+            }
         }
     }
 
@@ -332,10 +395,12 @@ mod tests {
         let t0 = Instant::now();
         let at = settled(&mut slot, t0, 20.0, 10);
         slot.sent(500, 1000, at);
-        assert!(!slot.idle_due(at + ms(9.0), false), "the card is busy");
+        assert!(!slot.idle_due(at + ms(9.0), false), "unlanded fg waits on busy card");
         let landed = at + ms(20.0);
         slot.landed(500, landed);
-        assert!(!slot.idle_due(landed + ms(15.0), false), "the card is busy");
+        // 半周期 10 ms + 安全余量 2 ms = 12 ms：未到 12 ms 前不抢先释放，到达后及时放行。
+        assert!(!slot.idle_due(landed + ms(11.0), false), "within busy half-frame margin");
+        assert!(slot.idle_due(landed + ms(12.5), false), "past busy half-frame deadline");
         assert!(!slot.idle_due(landed + ms(9.0), true));
         assert!(slot.idle_due(landed + ms(10.5), true));
         assert!(slot.idle_due(at + STALE, false), "never held for good");
@@ -399,18 +464,24 @@ mod tests {
     }
 
     #[test]
-    fn busy_card_releases_once_landed_frame_reaches_full_period() {
+    fn busy_card_releases_at_half_period_plus_margin_once_fg_landed() {
         let mut slot = Slot::new();
         let t0 = Instant::now();
         let at = settled(&mut slot, t0, 20.0, 10);
         slot.sent(600, 1000, at);
+        // 插帧尚未落地时，不提前释放，超期与半周期截止线均回退至 STALE 兜底。
+        assert!(!slot.idle_due(at + ms(30.0), false));
         assert_eq!(slot.overdue_deadline(), Some(at + STALE));
+        assert_eq!(slot.half_deadline(), Some(at + STALE));
         let landed = at + ms(20.0);
         slot.landed(600, landed);
-        assert!(!slot.idle_due(landed + ms(15.0), false));
-        assert!(slot.idle_due(landed + ms(20.5), false));
-        let due = slot.overdue_deadline().unwrap();
-        assert!(due >= landed + ms(19.9) && due <= landed + ms(20.1));
+        // 落地后周期 T=20 ms -> 半周期 10 ms，在飞安全余量 2 ms -> 12 ms 释放，而非整周期 20 ms。
+        assert!(!slot.idle_due(landed + ms(11.5), false));
+        assert!(slot.idle_due(landed + ms(12.2), false));
+        let overdue = slot.overdue_deadline().unwrap();
+        assert!(overdue >= landed + ms(11.9) && overdue <= landed + ms(12.1));
+        let half = slot.half_deadline().unwrap();
+        assert!(half >= landed + ms(9.9) && half <= landed + ms(10.1));
     }
 
     #[test]
@@ -422,8 +493,72 @@ mod tests {
         slot.sent(700, 1000, at);
         let landed = at + ms(10.0);
         slot.landed(700, landed);
-        // Raw half would be 60 ms, capped at IDLE_HALF_MAX (45 ms).
+        // Raw half would be 60 ms, capped at IDLE_HALF_MAX (45 ms) for both idle and busy paths.
         assert!(!slot.idle_due(landed + ms(44.0), true));
         assert!(slot.idle_due(landed + ms(45.5), true));
+        assert!(!slot.idle_due(landed + ms(44.0), false));
+        assert!(slot.idle_due(landed + ms(45.5), false));
+    }
+
+    #[test]
+    fn tracks_both_halves_g_to_r_and_r_to_next_g() {
+        let mut slot = Slot::new();
+        let t0 = Instant::now();
+        let mut at = settled(&mut slot, t0, 20.0, 12);
+        let _ = slot.take_stats();
+
+        // 帧 1：G1 落地于 at+20，R1 落地于 at+28（G->R = 8 ms），G2 落地于 at+40（R->G_next = 12 ms）。
+        slot.sent(1000, 10_000, at);
+        at += ms(20.0);
+        slot.landed(1000, at);
+        slot.presented(Trigger::Units, at + ms(8.0), 1005, 1005);
+
+        // 帧 2：G2 落地于 at+20，触发上一帧 R1 -> G2 配对（12 ms）；R2 与 G3 同批落地（G->R = 14 ms, R->G_next = 0 ms）。
+        slot.sent(1010, 10_100, at);
+        at += ms(20.0);
+        slot.landed(1010, at);
+        slot.presented(Trigger::Units, at, 1015, 1010);
+
+        slot.sent(1020, 10_200, at);
+        at += ms(14.0);
+        slot.landed(1020, at);
+
+        let stats = slot.take_stats();
+        assert_eq!(stats.gaps, 2);
+        assert!((stats.gap_ms_sum / 2.0 - 11.0).abs() < 0.05);
+        assert!((stats.gap_max_ms - 14.0).abs() < 0.05);
+        assert_eq!(stats.next_gaps, 2);
+        assert!((stats.next_gap_ms_sum / 2.0 - 6.0).abs() < 0.05);
+        assert!((stats.next_gap_max_ms - 12.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn broken_and_pause_do_not_pollute_r_to_next_g() {
+        let mut slot = Slot::new();
+        let t0 = Instant::now();
+        let at = settled(&mut slot, t0, 20.0, 10);
+        let _ = slot.take_stats();
+
+        slot.sent(2000, 20_000, at);
+        let g1 = at + ms(20.0);
+        slot.landed(2000, g1);
+        slot.presented(Trigger::Units, g1 + ms(10.0), 2005, 2005);
+        // 长暂停超过 LONGEST_MS 不计入 R -> G_next。
+        slot.sent(2010, 20_100, g1 + ms(20.0));
+        slot.landed(2010, g1 + ms(300.0));
+        let stats = slot.take_stats();
+        assert_eq!(stats.gaps, 1);
+        assert_eq!(stats.next_gaps, 0);
+
+        // broken() 清除挂起的 last_real，不跨无生成帧错误配对。
+        slot.sent(2020, 20_200, g1 + ms(300.0));
+        let g2 = g1 + ms(320.0);
+        slot.landed(2020, g2);
+        slot.presented(Trigger::Units, g2 + ms(10.0), 2025, 2025);
+        slot.broken();
+        slot.sent(2030, 20_300, g2 + ms(20.0));
+        slot.landed(2030, g2 + ms(40.0));
+        let stats2 = slot.take_stats();
+        assert_eq!(stats2.next_gaps, 0);
     }
 }

@@ -6,7 +6,7 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -642,6 +642,9 @@ impl HostPipeline {
             None => stages,
         };
         let host = host()?;
+        // 适配器在进程生命周期内不变，仅向 DXGI 查询一次是否为 AMD 设备。
+        static IS_AMD: OnceLock<bool> = OnceLock::new();
+        let is_amd = *IS_AMD.get_or_init(|| crate::indirect::amd(&host.device));
 
         let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
 
@@ -652,7 +655,18 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility) in &stages {
+        // AMD 平台上将各阶段 user_data 根常量置于全部根视图/描述符表之前，
+        // 使每绘制高频常量优先进入低位 user-data SGPR，避免被其他阶段描述符挤出至内存溢出表。
+        let user_data = if constants_first(is_amd) {
+            let wanted = stages
+                .iter()
+                .map(|&(shader, visibility)| Some((shader.translated()?.host.user_data_dwords(), visibility)))
+                .collect::<Option<Vec<_>>>()?;
+            hoist_user_data(&mut params, &wanted)
+        } else {
+            vec![None; stages.len()]
+        };
+        for (k, &(shader, visibility)) in stages.iter().enumerate() {
             let t = &shader.translated()?.host;
             let biased_srv_mask = t.user_data.iter().fold(0u64, |mask, u| {
                 if u.slot < 64
@@ -666,7 +680,7 @@ impl HostPipeline {
             let (user_data_slot_mask, user_data_dynamic) = analyze_user_data(&t.user_data);
             let mut stage = Stage {
                 shader: shader.clone(),
-                user_data: None,
+                user_data: user_data[k],
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -675,19 +689,9 @@ impl HostPipeline {
                 user_data_dynamic,
             };
             let dwords = t.user_data_dwords();
-            if dwords > 0 {
+            if dwords > 0 && stage.user_data.is_none() {
                 stage.user_data = Some((params.len() as u32, dwords));
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
+                params.push(user_data_param(dwords, visibility));
             }
             for (slots, kind, out) in [
                 (
@@ -782,10 +786,19 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        if is_amd {
+            note_root_cost(&params);
+        }
         // Its static samplers have their places in the driver's table first
         // (`sampler_order`): the same in every run.
         super::sampler_order::before(&host.device, &samplers);
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v)| v).collect();
+        let deny = if compute.is_some() || !deny_unused_stages(is_amd) {
+            D3D12_ROOT_SIGNATURE_FLAG_NONE
+        } else {
+            denied_stages(&visible)
+        };
+        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
@@ -1293,11 +1306,137 @@ pub(crate) fn runtime_refuses(flags: D3D12_ROOT_SIGNATURE_FLAGS) -> Option<Strin
     }
 }
 
+fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: USER_DATA_SPACE,
+                Num32BitValues: dwords,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// 将 `stages` 中所有非空 `user_data` 根常量按阶段顺序前置写入 `params`（位于全部根视图/表之前），
+/// 返回每个阶段对应的 `(root_param_index, dwords)`。
+pub(crate) fn hoist_user_data(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    stages: &[(u32, D3D12_SHADER_VISIBILITY)],
+) -> Vec<Option<(u32, u32)>> {
+    stages
+        .iter()
+        .map(|&(dwords, visibility)| {
+            (dwords > 0).then(|| {
+                let at = params.len() as u32;
+                params.push(user_data_param(dwords, visibility));
+                (at, dwords)
+            })
+        })
+        .collect()
+}
+
+/// AMD 设备上将各阶段 `user_data` 根常量置于所有根视图之前；
+/// 设 `VICTORY_ROOT_CONSTANTS_FIRST=0` 可关闭用于 A/B 对比，非 AMD 设备恒为 `false`。
+fn constants_first(is_amd: bool) -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    is_amd
+        && !*DISABLED.get_or_init(|| {
+            std::env::var_os("VICTORY_ROOT_CONSTANTS_FIRST").is_some_and(|v| v == "0")
+        })
+}
+
+/// AMD 设备上对图形管线中缺席的着色阶段设置 `D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS`；
+/// 设 `VICTORY_ROOT_DENY_UNUSED=0` 可关闭用于 A/B 对比，非 AMD 设备恒为 `false`。
+fn deny_unused_stages(is_amd: bool) -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    is_amd
+        && !*DISABLED.get_or_init(|| {
+            std::env::var_os("VICTORY_ROOT_DENY_UNUSED").is_some_and(|v| v == "0")
+        })
+}
+
+/// 估算 AMD 单图形阶段在不溢出至内存前可用的 user-data SGPR dword 预算（仅用于 debug 日志观测）。
+const ROOT_DWORD_BUDGET: u32 = 13;
+
+/// 按 D3D12 根签名成本规则（常量 = `Num32BitValues`、描述符表 = 1、根视图 = 2）
+/// 统计 `(total_dwords, max_stage_dwords)`。
+pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> (u32, u32) {
+    let mut total = 0u32;
+    let mut all = 0u32;
+    let mut vs = 0u32;
+    let mut ms = 0u32;
+    let mut ps = 0u32;
+    for p in params {
+        // SAFETY: `ParameterType` 决定当前激活的联合体成员。
+        let cost = unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => p.Anonymous.Constants.Num32BitValues,
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                _ => 2,
+            }
+        };
+        total += cost;
+        match p.ShaderVisibility {
+            D3D12_SHADER_VISIBILITY_ALL => all += cost,
+            D3D12_SHADER_VISIBILITY_VERTEX => vs += cost,
+            D3D12_SHADER_VISIBILITY_MESH => ms += cost,
+            D3D12_SHADER_VISIBILITY_PIXEL => ps += cost,
+            _ => {}
+        }
+    }
+    let most = all + vs.max(ms).max(ps);
+    (total, most)
+}
+
+fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PIPELINES: AtomicU64 = AtomicU64::new(0);
+    static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
+    let n = PIPELINES.fetch_add(1, Ordering::Relaxed) + 1;
+    let (total, most) = root_cost(params);
+    if most > ROOT_DWORD_BUDGET {
+        let over = OVER_BUDGET.fetch_add(1, Ordering::Relaxed) + 1;
+        if over.is_power_of_two() {
+            tracing::debug!(
+                total_dwords = total,
+                max_stage_dwords = most,
+                budget = ROOT_DWORD_BUDGET,
+                over_budget = over,
+                pipelines = n,
+                "amd root signature exceeds 13-dword user-data budget"
+            );
+        }
+    }
+}
+
+/// 计算图形管线根签名应拒绝访问的缺席着色阶段标志：
+/// 始终拒绝 hull/domain/amplification，并拒绝 `visible` 中不存在的 vertex/mesh/pixel；
+/// 始终保留 geometry 权限以兼容后续附加的 `rect_list_gs`。
+pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    let mut deny = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+    for (stage, flag) in [
+        (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_MESH, D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_PIXEL, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS),
+    ] {
+        if !visible.contains(&stage) {
+            deny |= flag;
+        }
+    }
+    deny
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
@@ -1312,7 +1451,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input | DIRECTLY_INDEXED,
+                Flags: input | DIRECTLY_INDEXED | deny,
             },
         },
     };
@@ -1404,7 +1543,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ms = compile(&dxc, dir.path(), MS, "ms_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (root, root_blob) =
+            root_signature(&host.device, &[], &[], false, D3D12_ROOT_SIGNATURE_FLAG_NONE).unwrap();
         let mut g = GraphicsState::default();
         // This pipeline has only a color target, with no depth buffer.
         g.depth.DepthEnable = false.into();
@@ -1477,8 +1617,8 @@ mod tests {
             assert_eq!(runtime_refuses(flags), None);
         }
         if sm66 {
-            assert!(root_signature(&host.device, &[], &[], false).is_ok());
-            assert!(root_signature(&host.device, &[], &[], true).is_ok());
+            assert!(root_signature(&host.device, &[], &[], false, D3D12_ROOT_SIGNATURE_FLAG_NONE).is_ok());
+            assert!(root_signature(&host.device, &[], &[], true, D3D12_ROOT_SIGNATURE_FLAG_NONE).is_ok());
         }
     }
 
@@ -1542,7 +1682,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (root, root_blob) =
+            root_signature(&host.device, &[], &[], false, D3D12_ROOT_SIGNATURE_FLAG_NONE).unwrap();
 
         let mut g = GraphicsState::default();
         // WARP can ignore depth bounds with DepthEnable off even when it
@@ -1966,5 +2107,141 @@ mod tests {
         }
         let high_slot = [UserData { index: 0, slot: 64, root: RootType::Table, dword: 0 }];
         assert!(analyze_user_data(&high_slot).1);
+    }
+
+    #[test]
+    fn amd_root_optimizations_stay_off_for_non_amd() {
+        assert!(!constants_first(false));
+        assert!(!deny_unused_stages(false));
+    }
+
+    #[test]
+    fn denied_stages_deny_absent_graphics_stages_and_keep_geometry() {
+        let always_denied = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+
+        let vs_ps = denied_stages(&[D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL]);
+        assert_eq!(
+            vs_ps,
+            always_denied | D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS
+        );
+        assert_eq!(
+            vs_ps & D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS,
+            D3D12_ROOT_SIGNATURE_FLAG_NONE
+        );
+
+        let ms_ps = denied_stages(&[D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL]);
+        assert_eq!(
+            ms_ps,
+            always_denied | D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS
+        );
+
+        let vs_only = denied_stages(&[D3D12_SHADER_VISIBILITY_VERTEX]);
+        assert_eq!(
+            vs_only,
+            always_denied
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS
+        );
+
+        let ms_only = denied_stages(&[D3D12_SHADER_VISIBILITY_MESH]);
+        assert_eq!(
+            ms_only,
+            always_denied
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS
+        );
+    }
+
+    #[test]
+    fn root_cost_counts_constants_tables_and_views_per_stage() {
+        let range = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let params = [
+            // VS 根常量 4 dwords
+            user_data_param(4, D3D12_SHADER_VISIBILITY_VERTEX),
+            // VS 根 SRV 2 dwords
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+            },
+            // PS 根常量 6 dwords
+            user_data_param(6, D3D12_SHADER_VISIBILITY_PIXEL),
+            // PS 描述符表 1 dword
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            // ALL 根 CBV 2 dwords
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 1,
+                        RegisterSpace: 0,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        // Total = 4 + 2 + 6 + 1 + 2 = 15; Max stage = ALL (2) + max(VS=6, PS=7) = 9.
+        assert_eq!(root_cost(&params), (15, 9));
+    }
+
+    #[test]
+    fn user_data_param_targets_user_data_space_b0_with_stage_visibility() {
+        let p = user_data_param(8, D3D12_SHADER_VISIBILITY_PIXEL);
+        assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        assert_eq!(p.ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
+        // SAFETY: `ParameterType` 为 `32BIT_CONSTANTS`。
+        let c = unsafe { p.Anonymous.Constants };
+        assert_eq!(c.ShaderRegister, 0);
+        assert_eq!(c.RegisterSpace, victory_shader::emit::USER_DATA_SPACE);
+        assert_eq!(c.Num32BitValues, 8);
+    }
+
+    #[test]
+    fn hoisted_user_data_takes_the_first_root_indices_in_stage_order() {
+        let mut params = Vec::new();
+        let at = hoist_user_data(
+            &mut params,
+            &[
+                (4, D3D12_SHADER_VISIBILITY_VERTEX),
+                (0, D3D12_SHADER_VISIBILITY_PIXEL),
+                (6, D3D12_SHADER_VISIBILITY_PIXEL),
+            ],
+        );
+        assert_eq!(at, [Some((0, 4)), None, Some((1, 6))]);
+        assert_eq!(params.len(), 2);
+        for (p, (dwords, visibility)) in params
+            .iter()
+            .zip([(4, D3D12_SHADER_VISIBILITY_VERTEX), (6, D3D12_SHADER_VISIBILITY_PIXEL)])
+        {
+            assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+            assert_eq!(p.ShaderVisibility, visibility);
+            // SAFETY: `ParameterType` 为 `32BIT_CONSTANTS`。
+            assert_eq!(unsafe { p.Anonymous.Constants.Num32BitValues }, dwords);
+        }
     }
 }

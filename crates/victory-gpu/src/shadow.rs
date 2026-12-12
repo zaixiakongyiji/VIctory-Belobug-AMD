@@ -349,6 +349,63 @@ pub(crate) struct Shadow {
     /// 该 `Shadow` 是否已由 `let_go_idle` 经宿主 `RETIRED` 队列完成 `bury_lag` GPU 退役。
     /// 为 `true` 时在 `Shadow::drop` 中经 `return_shared_buffer_ready` 直接归还 `ready` 桶，避免二次 `bury_lag`。
     retired_for_gpu: std::sync::atomic::AtomicBool,
+    /// 析构尾部回池守卫：声明于 `buffer` 之后，保证 `Shadow::buffer` 先行 `Release` 后再校验 `references == 1`
+    /// 并按所有权移交归还 `SPARE_UAV` / `shared_pool`，彻底消除临时引用计数=2 竞态。
+    return_on_drop: Option<PendingBufferReturn>,
+}
+
+/// 在 `Shadow::buffer` 释放后再执行的池化缓冲归还守卫。
+enum PendingBufferReturn {
+    Uav {
+        buffer: Option<ID3D12Resource>,
+        alloc: u64,
+        gpu_retired: bool,
+    },
+    Shared {
+        buffer: Option<ID3D12Resource>,
+        data: usize,
+        alloc: u64,
+        gpu_retired: bool,
+    },
+}
+
+impl Drop for PendingBufferReturn {
+    fn drop(&mut self) {
+        match self {
+            Self::Uav { buffer, alloc, gpu_retired } => {
+                if let Some(buf) = buffer.take()
+                    && *alloc > 0
+                {
+                    if crate::host::references(&buf) == 1 {
+                        if *gpu_retired {
+                            crate::host::Host::return_uav_buffer_ready(buf, *alloc);
+                        } else {
+                            crate::host::Host::return_uav_buffer(buf, *alloc);
+                        }
+                    } else {
+                        crate::host::Host::defer_return_uav_buffer(buf, *alloc);
+                    }
+                }
+            }
+            Self::Shared { buffer, data, alloc, gpu_retired } => {
+                if let Some(buf) = buffer.take()
+                    && *alloc > 0
+                    && *data != 0
+                {
+                    let ptr = *data as *mut u8;
+                    if crate::host::references(&buf) == 1 {
+                        if *gpu_retired {
+                            crate::host::return_shared_buffer_ready(buf, ptr, *alloc);
+                        } else {
+                            crate::host::return_shared_buffer(buf, ptr, *alloc);
+                        }
+                    } else {
+                        crate::host::defer_return_shared_buffer(buf, ptr, *alloc);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM.
@@ -388,6 +445,10 @@ struct Card {
     touched: std::sync::atomic::AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// 实际计入 `CARD_BYTES[0]` 或 `WINDOW_CARD_BYTES` 的精确物理字节数，析构时严格成对扣减防漂移下溢。
+    counted_bytes: u64,
+    /// 若属 `by_address` 卡侧分配，记录计入 `BY_ADDRESS_CARD_BYTES` 与 `BY_ADDRESS_USED` 的精确物理字节数。
+    by_address_bytes: u64,
     /// 若 `cpu` 为经 `take_shared_buffer` 池化分配的 `CardCpu::Gpu`，记录精确分桶字节数（否则为 0）。
     cpu_shared_alloc: u64,
     /// 若 `Shadow::buffer`（卡侧缓冲）来自 `SPARE_UAV` 池则记录其精确分桶大小（0 表示不归还 UAV 池）。
@@ -590,6 +651,46 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
 static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Budget counter for `by_address` local-VRAM arenas (paired with `Shadow::drop`).
+static BY_ADDRESS_USED: AtomicU64 = AtomicU64::new(0);
+
+/// 计算卡侧设备 UAV 缓冲的实际物理显存字节数：
+/// 命中 `SPARE_UAV` 池分桶时按分桶大小（`uav_alloc`）记账，否则按 64 KiB 物理页对齐字节记账。
+#[inline]
+fn card_uav_physical_bytes(requested: u64, uav_alloc: u64) -> u64 {
+    if uav_alloc > 0 {
+        uav_alloc.max(requested)
+    } else {
+        requested.max(1).next_multiple_of(PIECE as u64)
+    }
+}
+
+/// 预估 `take_card_uav_buffer(requested)` 将实际占用的物理显存字节数（供红线预判与计数器预占）。
+#[inline]
+fn card_uav_expected_bytes(requested: u64) -> u64 {
+    crate::host::Host::card_uav_pool_bucket_size(requested)
+        .unwrap_or_else(|| requested.max(1).next_multiple_of(PIECE as u64))
+}
+
+/// 计算回退到共享缓冲时的实际物理字节数。
+#[inline]
+fn card_shared_physical_bytes(requested: u64, shared_alloc: u64) -> u64 {
+    if shared_alloc > 0 {
+        shared_alloc.max(requested)
+    } else {
+        requested.max(1).next_multiple_of(PIECE as u64)
+    }
+}
+
+/// 若实际物理分配字节与预占值存在差异，同步修正原子计数器确保加减绝对守恒。
+#[inline]
+fn adjust_counter(counter: &AtomicU64, reserved: u64, actual: u64) {
+    if actual > reserved {
+        counter.fetch_add(actual - reserved, Ordering::Relaxed);
+    } else if reserved > actual {
+        counter.fetch_sub(reserved - actual, Ordering::Relaxed);
+    }
+}
 
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
 pub(crate) fn vram_breakdown() -> [u64; 2] {
@@ -792,11 +893,12 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
-/// 卡侧缓冲分配结果：携带可选的 `SPARE_UAV` 或 `shared_pool` 归还元信息。
+/// 卡侧缓冲分配结果：携带可选的 `SPARE_UAV` 或 `shared_pool` 归还元信息与精确物理记账字节数。
 struct CardBacking {
     buffer: ID3D12Resource,
     uav_alloc: u64,
     card_shared_alloc: (usize, u64),
+    counted_bytes: u64,
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -804,11 +906,12 @@ struct CardBacking {
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<CardBacking> {
-    if let Some((buffer, uav_alloc)) = card_room_for(size) {
+    if let Some((buffer, uav_alloc, counted_bytes)) = card_room_for(size) {
         return Some(CardBacking {
             buffer,
             uav_alloc,
             card_shared_alloc: (0, 0),
+            counted_bytes,
         });
     }
     if !card_all() || size >= 1 << 30 {
@@ -820,11 +923,13 @@ fn card_for(size: u64) -> Option<CardBacking> {
         return None;
     }
     let (buffer, data, shared_alloc) = host.take_shared_buffer(size)?;
-    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    let counted_bytes = card_shared_physical_bytes(size, shared_alloc);
+    CARD_BYTES[0].fetch_add(counted_bytes, Ordering::Relaxed);
     Some(CardBacking {
         buffer,
         uav_alloc: 0,
         card_shared_alloc: (data as usize, shared_alloc),
+        counted_bytes,
     })
 }
 
@@ -842,8 +947,8 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
-/// [`card_for`] in the card's own memory (`<= 16 MiB` 经 `SPARE_UAV` 复用池分配，`> 16 MiB` 直通 `uav_buffer`).
-fn card_room_for(size: u64) -> Option<(ID3D12Resource, u64)> {
+/// [`card_for`] in the card's own memory (`<= 256 KiB` 经 `SPARE_UAV` 复用池分配，`> 256 KiB` 直通 64 KiB 对齐 `uav_buffer`).
+fn card_room_for(size: u64) -> Option<(ID3D12Resource, u64, u64)> {
     if !cards() {
         return None;
     }
@@ -862,9 +967,9 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, u64)> {
     } else {
         80
     };
-    let check_size = crate::host::Host::card_uav_pool_bucket_size(size).unwrap_or(size);
+    let reserved = card_uav_expected_bytes(size);
     if let Some([budget, used, ..]) = memory
-        && used + check_size > budget / 100 * hundredths
+        && used + reserved > budget / 100 * hundredths
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
@@ -888,15 +993,17 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, u64)> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if CARD_BYTES[0].fetch_add(reserved, Ordering::Relaxed) + reserved > most {
+        CARD_BYTES[0].fetch_sub(reserved, Ordering::Relaxed);
         return None;
     }
-    let got = host.take_card_uav_buffer(size);
-    if got.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-    }
-    got
+    let Some((buffer, uav_alloc)) = host.take_card_uav_buffer(size) else {
+        CARD_BYTES[0].fetch_sub(reserved, Ordering::Relaxed);
+        return None;
+    };
+    let actual = card_uav_physical_bytes(size, uav_alloc);
+    adjust_counter(&CARD_BYTES[0], reserved, actual);
+    Some((buffer, uav_alloc, actual))
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -940,11 +1047,12 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
 fn window_card_for(size: u64) -> Option<CardBacking> {
-    if let Some((buffer, uav_alloc)) = window_room_for(size) {
+    if let Some((buffer, uav_alloc, counted_bytes)) = window_room_for(size) {
         return Some(CardBacking {
             buffer,
             uav_alloc,
             card_shared_alloc: (0, 0),
+            counted_bytes,
         });
     }
     if !windows_own() || !cards() {
@@ -956,11 +1064,13 @@ fn window_card_for(size: u64) -> Option<CardBacking> {
         return None;
     }
     let (buffer, data, shared_alloc) = host.take_shared_buffer(size)?;
-    WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+    let counted_bytes = card_shared_physical_bytes(size, shared_alloc);
+    WINDOW_CARD_BYTES.fetch_add(counted_bytes, Ordering::Relaxed);
     Some(CardBacking {
         buffer,
         uav_alloc: 0,
         card_shared_alloc: (data as usize, shared_alloc),
+        counted_bytes,
     })
 }
 
@@ -1039,8 +1149,8 @@ fn windows_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
 }
 
-/// [`window_card_for`] in the card's own memory (`<= 16 MiB` 经 `SPARE_UAV` 池分配).
-fn window_room_for(size: u64) -> Option<(ID3D12Resource, u64)> {
+/// [`window_card_for`] in the card's own memory (`<= 256 KiB` 经 `SPARE_UAV` 池分配，`> 256 KiB` 直通 64 KiB 对齐 `uav_buffer`).
+fn window_room_for(size: u64) -> Option<(ID3D12Resource, u64, u64)> {
     let most = window_card_most();
     if most == 0 || !cards() {
         return None;
@@ -1049,21 +1159,23 @@ fn window_room_for(size: u64) -> Option<(ID3D12Resource, u64)> {
     if !host.card_ready() {
         return None;
     }
-    let check_size = crate::host::Host::card_uav_pool_bucket_size(size).unwrap_or(size);
+    let reserved = card_uav_expected_bytes(size);
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + check_size > budget / 100 * window_card_line(window_card_percent())
+        && used + reserved > budget / 100 * window_card_line(window_card_percent())
     {
         return None;
     }
-    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    if WINDOW_CARD_BYTES.fetch_add(reserved, Ordering::Relaxed) + reserved > most {
+        WINDOW_CARD_BYTES.fetch_sub(reserved, Ordering::Relaxed);
         return None;
     }
-    let got = host.take_card_uav_buffer(size);
-    if got.is_none() {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-    }
-    got
+    let Some((buffer, uav_alloc)) = host.take_card_uav_buffer(size) else {
+        WINDOW_CARD_BYTES.fetch_sub(reserved, Ordering::Relaxed);
+        return None;
+    };
+    let actual = card_uav_physical_bytes(size, uav_alloc);
+    adjust_counter(&WINDOW_CARD_BYTES, reserved, actual);
+    Some((buffer, uav_alloc, actual))
 }
 
 /// What went up, by send: its number, and the offsets, in order and joined
@@ -3980,14 +4092,20 @@ impl Drop for Shadow {
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
-        if let Some(card) = &mut self.card {
-            if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+        // 若该 `Shadow` 已随 `let_go_idle -> host::retire` 完成 `bury_lag`，独占时直接走 `return_*_ready`。
+        let gpu_retired = self.retired_for_gpu.load(Ordering::Acquire);
+        if let Some(mut card) = self.card.take() {
+            if card.counted_bytes > 0 {
+                if window {
+                    WINDOW_CARD_BYTES.fetch_sub(card.counted_bytes, Ordering::Relaxed);
+                } else {
+                    CARD_BYTES[0].fetch_sub(card.counted_bytes, Ordering::Relaxed);
+                }
             }
-            // 若该 `Shadow` 已随 `let_go_idle -> host::retire` 完成 `bury_lag`，独占时直接走 `return_*_ready`。
-            let gpu_retired = self.retired_for_gpu.load(Ordering::Acquire);
+            if card.by_address_bytes > 0 {
+                BY_ADDRESS_CARD_BYTES.fetch_sub(card.by_address_bytes, Ordering::Relaxed);
+                BY_ADDRESS_USED.fetch_sub(card.by_address_bytes, Ordering::Relaxed);
+            }
             if let Some(before) = card.before.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
                 let hash_bytes = card_hash_bytes(card.size);
                 CARD_BYTES[1].fetch_sub(hash_bytes, Ordering::Relaxed);
@@ -4008,64 +4126,45 @@ impl Drop for Shadow {
                     }
                 }
             }
-            // 若卡侧副本持有池化分配的 CPU 共享暂存缓冲，析构时独占则立即归还，仍有外部引用则延迟尝试回池。
+            // 按所有权移出 `CardCpu::Gpu`（零 `.clone()`），确保 `references == 1` 严格准确。
             if card.cpu_shared_alloc > 0
                 && !self.data.is_null()
-                && let CardCpu::Gpu(ref cpu_buf) = card.cpu
+                && let CardCpu::Gpu(cpu_buf) = card.cpu
             {
-                if crate::host::references(cpu_buf) == 1 {
+                if crate::host::references(&cpu_buf) == 1 {
                     if gpu_retired {
-                        crate::host::return_shared_buffer_ready(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
+                        crate::host::return_shared_buffer_ready(cpu_buf, self.data, card.cpu_shared_alloc);
                     } else {
-                        crate::host::return_shared_buffer(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
+                        crate::host::return_shared_buffer(cpu_buf, self.data, card.cpu_shared_alloc);
                     }
                 } else {
-                    crate::host::defer_return_shared_buffer(cpu_buf.clone(), self.data, card.cpu_shared_alloc);
+                    crate::host::defer_return_shared_buffer(cpu_buf, self.data, card.cpu_shared_alloc);
                 }
             }
-            // 卡侧设备 UAV 缓冲按 `references == 1` 与 `BURY_LAG` 安全归还 `SPARE_UAV`（COM 释放在池锁外）。
+            // 卡侧设备 UAV 或回退共享缓冲通过 `return_on_drop` 延后至 `self.buffer` 释放后再判 `references == 1` 并归还，
+            // 彻底消除 `.clone()` 导致临时 COM 引用计数=2 引发的回池失败/丢弃竞态。
             if card.uav_alloc > 0 {
-                if crate::host::references(&self.buffer) == 1 {
-                    if gpu_retired {
-                        crate::host::Host::return_uav_buffer_ready(self.buffer.clone(), card.uav_alloc);
-                    } else {
-                        crate::host::Host::return_uav_buffer(self.buffer.clone(), card.uav_alloc);
-                    }
-                } else {
-                    crate::host::Host::defer_return_uav_buffer(self.buffer.clone(), card.uav_alloc);
-                }
+                self.return_on_drop = Some(PendingBufferReturn::Uav {
+                    buffer: Some(self.buffer.clone()),
+                    alloc: card.uav_alloc,
+                    gpu_retired,
+                });
+            } else if card.card_shared_alloc.1 > 0 && card.card_shared_alloc.0 != 0 {
+                self.return_on_drop = Some(PendingBufferReturn::Shared {
+                    buffer: Some(self.buffer.clone()),
+                    data: card.card_shared_alloc.0,
+                    alloc: card.card_shared_alloc.1,
+                    gpu_retired,
+                });
             }
-            // 卡侧回退至写回共享缓冲时同样按 `references == 1` 与 `BURY_LAG` 归还 `shared_pool`。
-            if card.card_shared_alloc.1 > 0 && card.card_shared_alloc.0 != 0 {
-                let ptr = card.card_shared_alloc.0 as *mut u8;
-                let alloc = card.card_shared_alloc.1;
-                if crate::host::references(&self.buffer) == 1 {
-                    if gpu_retired {
-                        crate::host::return_shared_buffer_ready(self.buffer.clone(), ptr, alloc);
-                    } else {
-                        crate::host::return_shared_buffer(self.buffer.clone(), ptr, alloc);
-                    }
-                } else {
-                    crate::host::defer_return_shared_buffer(self.buffer.clone(), ptr, alloc);
-                }
-            }
-        }
-        // 仅当属于非 card/非 BAR/非 in-place 池化共享缓冲时归还至 GPU fence 门控池；
-        // 若 `references > 1`（如 `list.keep`/描述符槽位仍在 `RETIRED` 队列中），延迟至其释放后再尝试回池。
-        if self.shared_alloc_size > 0
-            && !self.mapped
-            && self.card.is_none()
-            && !self.data.is_null()
-        {
-            if crate::host::references(&self.buffer) == 1 {
-                if self.retired_for_gpu.load(Ordering::Acquire) {
-                    crate::host::return_shared_buffer_ready(self.buffer.clone(), self.data, self.shared_alloc_size);
-                } else {
-                    crate::host::return_shared_buffer(self.buffer.clone(), self.data, self.shared_alloc_size);
-                }
-            } else {
-                crate::host::defer_return_shared_buffer(self.buffer.clone(), self.data, self.shared_alloc_size);
-            }
+        } else if self.shared_alloc_size > 0 && !self.mapped && !self.data.is_null() {
+            // 非 card/非 BAR/非 in-place 池化共享缓冲同样经 `return_on_drop` 于 `self.buffer` 释放后再归还。
+            self.return_on_drop = Some(PendingBufferReturn::Shared {
+                buffer: Some(self.buffer.clone()),
+                data: self.data as usize,
+                alloc: self.shared_alloc_size,
+                gpu_retired,
+            });
         }
     }
 }
@@ -4955,6 +5054,7 @@ impl Shadow {
             invalidated: std::sync::atomic::AtomicBool::new(false),
             pin_skip_until_ms: AtomicU64::new(0),
             retired_for_gpu: std::sync::atomic::AtomicBool::new(false),
+            return_on_drop: None,
         }
     }
 
@@ -7235,6 +7335,8 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                counted_bytes: 0,
+                by_address_bytes: 0,
                 cpu_shared_alloc: 0,
                 uav_alloc: 0,
                 card_shared_alloc: (0, 0),
@@ -7427,6 +7529,8 @@ mod land_tests {
             sent: Mutex::default(),
             touched: Default::default(),
             size: len as u64,
+            counted_bytes: 0,
+            by_address_bytes: 0,
             cpu_shared_alloc: alloc_size,
             uav_alloc: 0,
             card_shared_alloc: (0, 0),
@@ -8744,6 +8848,8 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
             sent: Mutex::default(),
             touched: Default::default(),
             size,
+            counted_bytes: on_card.counted_bytes,
+            by_address_bytes: 0,
             cpu_shared_alloc: 0,
             uav_alloc: on_card.uav_alloc,
             card_shared_alloc: on_card.card_shared_alloc,
@@ -8769,6 +8875,8 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                     touched: Default::default(),
                     size,
+                    counted_bytes: on_card.counted_bytes,
+                    by_address_bytes: 0,
                     cpu_shared_alloc: alloc_size,
                     uav_alloc: on_card.uav_alloc,
                     card_shared_alloc: on_card.card_shared_alloc,
@@ -9163,67 +9271,75 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (buffer, data, cpu, cpu_shared_alloc, uav_alloc, card_shared_alloc) = if card_cpu_heap_ok() {
-        let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-            host.take_card_uav_buffer(len).or_else(|| {
-                USED.fetch_sub(len, Ordering::Relaxed);
-                None
-            })
-        } else {
-            if room {
-                USED.fetch_sub(len, Ordering::Relaxed);
-            }
-            None
+    let reserved = card_uav_expected_bytes(len);
+    let room = host
+        .video_memory()
+        .is_none_or(|[budget, used, ..]| used + reserved < budget / 100 * 97);
+    let try_on_card = || -> Option<(ID3D12Resource, u64, u64)> {
+        if !room {
+            return None;
+        }
+        if BY_ADDRESS_USED.fetch_add(reserved, Ordering::Relaxed) + reserved > most {
+            BY_ADDRESS_USED.fetch_sub(reserved, Ordering::Relaxed);
+            return None;
+        }
+        let Some((buffer, uav_alloc)) = host.take_card_uav_buffer(len) else {
+            BY_ADDRESS_USED.fetch_sub(reserved, Ordering::Relaxed);
+            return None;
         };
-        let (buffer, uav_alloc, card_shared_alloc) = match on_card {
-            Some((buffer, uav_alloc)) => {
-                BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-                (buffer, uav_alloc, (0, 0))
-            }
-            None => {
-                let (b, d, alloc) = host.take_shared_buffer(len)?;
-                (b, 0, (d as usize, alloc))
-            }
-        };
-        let alloc_len = (len as usize).max(64).next_multiple_of(64);
-        let mut heap = vec![0u8; alloc_len].into_boxed_slice();
-        let data = heap.as_mut_ptr();
-        (buffer, data, CardCpu::Cpu(heap), 0, uav_alloc, card_shared_alloc)
-    } else {
-        let (staging, data, staging_alloc) = host.take_shared_buffer(len)?;
-        let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-            host.take_card_uav_buffer(len).or_else(|| {
-                USED.fetch_sub(len, Ordering::Relaxed);
-                None
-            })
-        } else {
-            if room {
-                USED.fetch_sub(len, Ordering::Relaxed);
-            }
-            None
-        };
-        let (buffer, uav_alloc, card_shared_alloc) = match on_card {
-            Some((buffer, uav_alloc)) => {
-                BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-                (buffer, uav_alloc, (0, 0))
-            }
-            None => {
-                let (b, d, alloc) = host.take_shared_buffer(len)?;
-                (b, 0, (d as usize, alloc))
-            }
-        };
-        crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
-        (buffer, data, CardCpu::Gpu(staging), staging_alloc, uav_alloc, card_shared_alloc)
+        let actual = card_uav_physical_bytes(len, uav_alloc);
+        adjust_counter(&BY_ADDRESS_USED, reserved, actual);
+        Some((buffer, uav_alloc, actual))
     };
+    let (buffer, data, cpu, cpu_shared_alloc, uav_alloc, card_shared_alloc, counted_bytes, by_address_bytes) =
+        if card_cpu_heap_ok() {
+            let (buffer, uav_alloc, card_shared_alloc, counted_bytes, by_address_bytes) = match try_on_card() {
+                Some((buffer, uav_alloc, actual)) => {
+                    BY_ADDRESS_CARD_BYTES.fetch_add(actual, Ordering::Relaxed);
+                    (buffer, uav_alloc, (0, 0), actual, actual)
+                }
+                None => {
+                    let (b, d, alloc) = host.take_shared_buffer(len)?;
+                    let counted = card_shared_physical_bytes(len, alloc);
+                    (b, 0, (d as usize, alloc), counted, 0)
+                }
+            };
+            let alloc_len = (len as usize).max(64).next_multiple_of(64);
+            let mut heap = vec![0u8; alloc_len].into_boxed_slice();
+            let data = heap.as_mut_ptr();
+            (buffer, data, CardCpu::Cpu(heap), 0, uav_alloc, card_shared_alloc, counted_bytes, by_address_bytes)
+        } else {
+            let (staging, data, staging_alloc) = host.take_shared_buffer(len)?;
+            let (buffer, uav_alloc, card_shared_alloc, counted_bytes, by_address_bytes) = match try_on_card() {
+                Some((buffer, uav_alloc, actual)) => {
+                    BY_ADDRESS_CARD_BYTES.fetch_add(actual, Ordering::Relaxed);
+                    (buffer, uav_alloc, (0, 0), actual, actual)
+                }
+                None => {
+                    let (b, d, alloc) = host.take_shared_buffer(len)?;
+                    let counted = card_shared_physical_bytes(len, alloc);
+                    (b, 0, (d as usize, alloc), counted, 0)
+                }
+            };
+            crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+            (
+                buffer,
+                data,
+                CardCpu::Gpu(staging),
+                staging_alloc,
+                uav_alloc,
+                card_shared_alloc,
+                counted_bytes,
+                by_address_bytes,
+            )
+        };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    WINDOW_CARD_BYTES.fetch_add(counted_bytes, Ordering::Relaxed);
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
@@ -9236,6 +9352,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         size: len,
+        counted_bytes,
+        by_address_bytes,
         cpu_shared_alloc,
         uav_alloc,
         card_shared_alloc,
@@ -9428,7 +9546,7 @@ fn loose(
     // (`start < 4 GiB`, typically written every frame) out of direct staging.
     if window_direct_ok()
         && start >= (1u64 << 32)
-        && let Some((on_card, uav_alloc)) = window_room_for(len)
+        && let Some((on_card, uav_alloc, counted_bytes)) = window_room_for(len)
     {
         crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} direct on the card"));
         // SAFETY: a live buffer.
@@ -9442,6 +9560,8 @@ fn loose(
             sent: Mutex::default(),
             touched: Default::default(),
             size: len,
+            counted_bytes,
+            by_address_bytes: 0,
             cpu_shared_alloc: 0,
             uav_alloc,
             card_shared_alloc: (0, 0),
@@ -9464,6 +9584,8 @@ fn loose(
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len,
+                counted_bytes: on_card.counted_bytes,
+                by_address_bytes: 0,
                 cpu_shared_alloc: alloc_size,
                 uav_alloc: on_card.uav_alloc,
                 card_shared_alloc: on_card.card_shared_alloc,
@@ -11775,6 +11897,96 @@ mod sharded_buffer_tests {
         crate::watch::title_memory_freed(region, 0);
         // SAFETY: 释放测试分配。
         unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn card_physical_byte_accounting_and_drop_tail_refcount_exclusivity() {
+        use super::{
+            AtomicU64, PIECE, Shadow, adjust_counter, card_shared_physical_bytes,
+            card_uav_expected_bytes, card_uav_physical_bytes,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        // 1. <= 256 KiB 走 SPARE_UAV 分桶（64K/128K/256K）；> 256 KiB 直通 64 KiB 精确对齐，杜绝 2 的幂膨胀。
+        assert_eq!(card_uav_expected_bytes(1), 64 << 10);
+        assert_eq!(card_uav_expected_bytes(64 << 10), 64 << 10);
+        assert_eq!(card_uav_expected_bytes(100 << 10), 128 << 10);
+        assert_eq!(card_uav_expected_bytes(256 << 10), 256 << 10);
+        assert_eq!(card_uav_expected_bytes((256 << 10) + 1), 320 << 10);
+        assert_eq!(card_uav_expected_bytes((4 << 20) + (100 << 10)), (4 << 20) + (128 << 10));
+        assert_eq!(card_uav_expected_bytes((8 << 20) + (100 << 10)), (8 << 20) + (128 << 10));
+
+        assert_eq!(card_uav_physical_bytes(100 << 10, 128 << 10), 128 << 10);
+        assert_eq!(card_uav_physical_bytes((4 << 20) + 1, 0), (4 << 20) + PIECE as u64);
+        assert_eq!(card_shared_physical_bytes(100 << 10, 128 << 10), 128 << 10);
+        assert_eq!(card_shared_physical_bytes(100 << 10, 0), 128 << 10);
+
+        // 2. 原子计数器预占修正严格守恒、不漂移不下溢。
+        let counter = AtomicU64::new(0);
+        counter.fetch_add(128 << 10, Ordering::Relaxed);
+        adjust_counter(&counter, 128 << 10, 192 << 10);
+        assert_eq!(counter.load(Ordering::Relaxed), 192 << 10);
+        adjust_counter(&counter, 192 << 10, 64 << 10);
+        assert_eq!(counter.load(Ordering::Relaxed), 64 << 10);
+        counter.fetch_sub(64 << 10, Ordering::Relaxed);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        // 3. 验证尾部字段析构顺序：先 Drop 的字段（模拟 `Shadow::buffer`）释放后，尾部回池守卫所见引用计数严格等于 1。
+        struct TailGuard(Option<Arc<u32>>, Arc<AtomicU64>);
+        impl Drop for TailGuard {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    self.1.store(Arc::strong_count(&h) as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        struct Holder {
+            buffer: Arc<u32>,
+            tail: Option<TailGuard>,
+        }
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                self.tail.as_mut().unwrap().0 = Some(self.buffer.clone());
+            }
+        }
+        let observed = Arc::new(AtomicU64::new(0));
+        {
+            let _h = Holder {
+                buffer: Arc::new(7),
+                tail: Some(TailGuard(None, observed.clone())),
+            };
+        }
+        assert_eq!(observed.load(Ordering::Relaxed), 1);
+
+        // 4. 若宿主 GPU 可用，实测 `Shadow` 析构走 `return_on_drop` 将卡侧 <= 256 KiB UAV 缓冲以 `references == 1` 完整回池。
+        if let Some(h) = crate::host::host()
+            && let Some((buf, alloc)) = h.take_card_uav_buffer(100 << 10)
+        {
+            assert_eq!(alloc, 128 << 10);
+            assert_eq!(crate::host::references(&buf), 1);
+            let mut s = Shadow::new(buf, std::ptr::null_mut(), 0, 0x1000_0000, 100 << 10);
+            s.retired_for_gpu.store(true, Ordering::Release);
+            s.card = Some(super::Card {
+                cpu: super::CardCpu::Direct,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                size: 100 << 10,
+                counted_bytes: 0,
+                by_address_bytes: 0,
+                cpu_shared_alloc: 0,
+                uav_alloc: alloc,
+                card_shared_alloc: (0, 0),
+            });
+            drop(s);
+            if let Some((buf2, alloc2)) = h.take_card_uav_buffer(100 << 10) {
+                assert_eq!(alloc2, 128 << 10);
+                assert_eq!(crate::host::references(&buf2), 1);
+                drop(buf2);
+            }
+        }
     }
 }
 

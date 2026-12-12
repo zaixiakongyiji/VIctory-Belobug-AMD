@@ -237,31 +237,31 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Available physical RAM and system commit headroom `(ullAvailPhys, ullAvailPageFile)` in bytes.
+#[cfg(windows)]
+fn available_host_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
-}
-
-/// System commit headroom (`CommitLimit - CommitTotal`) in bytes.
-#[cfg(windows)]
-pub(crate) fn available_commit_bytes() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPageFile)
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
 }
 
 #[cfg(not(windows))]
-pub(crate) fn available_commit_bytes() -> Option<u64> {
+fn available_host_memory() -> Option<(u64, u64)> {
     None
+}
+
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    available_host_memory().map(|(phys, _)| phys)
+}
+
+/// System commit headroom (`CommitLimit - CommitTotal`) in bytes.
+pub(crate) fn available_commit_bytes() -> Option<u64> {
+    available_host_memory().map(|(_, commit)| commit)
 }
 
 const EMERGENCY_COMMIT_BYTES: u64 = 2560 << 20;
@@ -277,9 +277,16 @@ const FUTILE_RECLAIM_BYTES: u64 = 128 << 20;
 /// to nothing every 250 ms, got ~5-50 MB back each time and recorded lists
 /// on one thread: minutes at 8 fps instead of 30.
 const FUTILE_BACKOFF_MS: u64 = 10_000;
+/// 无效主动回收且 `commit_after >= FLOOR_COMMIT_BYTES && shared_pct < 80` 时的长退避窗口（60 s），
+/// 配合 `FUTILE_COMMIT_WATERMARK` 防止 64 GB 无页面文件主机每 10 s 自爆式全池清零。
+const FUTILE_LONG_BACKOFF_MS: u64 = 60_000;
+/// 退避期间仅当可用 Commit 相对记录水位继续实质下跌 `>= 384 MiB` 时才提前打破长退避。
+const FUTILE_WATERMARK_DROP_BYTES: u64 = 384 << 20;
 static FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static FUTILE_COMMIT_WATERMARK: AtomicU64 = AtomicU64::new(0);
 
 static IN_EMERGENCY: AtomicBool = AtomicBool::new(false);
+static CACHED_PHYS_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
 static CACHED_COMMIT_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
 static CACHED_SHARED_PCT: AtomicU32 = AtomicU32::new(0);
 static SHARED_TIGHT: AtomicBool = AtomicBool::new(false);
@@ -304,7 +311,7 @@ fn classify_pressure(commit_bytes: u64, shared_budget: u64, shared_used: u64) ->
     }
 }
 
-fn sample_pressure(force: bool) -> (u64, u32) {
+fn sample_pressure(force: bool) -> (u64, u64, u32) {
     let now = now_ms();
     let last = LAST_PRESSURE_SAMPLE_MS.load(Ordering::Relaxed);
     if force
@@ -313,7 +320,8 @@ fn sample_pressure(force: bool) -> (u64, u32) {
                 .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
     {
-        if let Some(commit) = available_commit_bytes() {
+        if let Some((phys, commit)) = available_host_memory() {
+            CACHED_PHYS_BYTES.store(phys, Ordering::Relaxed);
             CACHED_COMMIT_BYTES.store(commit, Ordering::Relaxed);
         }
         if let Some([_, _, s_budget, s_used]) = host().and_then(|h| h.video_memory())
@@ -324,8 +332,27 @@ fn sample_pressure(force: bool) -> (u64, u32) {
         }
     }
     (
+        CACHED_PHYS_BYTES.load(Ordering::Relaxed),
         CACHED_COMMIT_BYTES.load(Ordering::Relaxed),
         CACHED_SHARED_PCT.load(Ordering::Relaxed),
+    )
+}
+
+fn pressure_level_from_sample(commit: u64, shared_pct: u32, oom_active: bool) -> u8 {
+    let until = FUTILE_UNTIL_MS.load(Ordering::Acquire);
+    let futile = now_ms() < until;
+    let watermark = if futile {
+        FUTILE_COMMIT_WATERMARK.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    soften_futile_with_watermark(
+        classify_pressure(commit, 100, u64::from(shared_pct)),
+        commit,
+        shared_pct,
+        futile,
+        watermark,
+        oom_active,
     )
 }
 
@@ -333,18 +360,113 @@ pub(crate) fn current_pressure_level() -> u8 {
     if IN_EMERGENCY.load(Ordering::Relaxed) {
         return 2;
     }
-    let (commit, shared_pct) = sample_pressure(false);
-    let futile = now_ms() < FUTILE_UNTIL_MS.load(Ordering::Relaxed);
-    soften_futile(classify_pressure(commit, 100, u64::from(shared_pct)), commit, shared_pct, futile)
+    let (_, commit, shared_pct) = sample_pressure(false);
+    pressure_level_from_sample(commit, shared_pct, crate::residency::upload_refused())
 }
 
-/// `level` lowered to elevated when only commit (not shared GPU memory, not
-/// the floor) makes it an emergency and reclaiming has just proved futile.
-fn soften_futile(level: u8, commit_bytes: u64, shared_pct: u32, futile: bool) -> u8 {
-    if level >= 2 && futile && commit_bytes >= FLOOR_COMMIT_BYTES && shared_pct < 88 {
+/// 在无效回收退避期内将纯 Commit 紧急态降级为 1 级；
+/// 一旦发生真实 `E_OUTOFMEMORY`、跌破 `FLOOR_COMMIT_BYTES`、`shared_pct >= 88`，
+/// 或相对记录水位 `watermark` 继续实质下跌 `>= 384 MiB`，立即打破退避恢复 2 级回收。
+fn soften_futile_with_watermark(
+    level: u8,
+    commit_bytes: u64,
+    shared_pct: u32,
+    futile: bool,
+    watermark: u64,
+    oom_active: bool,
+) -> u8 {
+    if level >= 2
+        && futile
+        && !oom_active
+        && commit_bytes >= FLOOR_COMMIT_BYTES
+        && shared_pct < 88
+        && (watermark == 0 || watermark.saturating_sub(commit_bytes) < FUTILE_WATERMARK_DROP_BYTES)
+    {
         1
     } else {
         level
+    }
+}
+
+#[cfg(test)]
+fn soften_futile(level: u8, commit_bytes: u64, shared_pct: u32, futile: bool) -> u8 {
+    soften_futile_with_watermark(level, commit_bytes, shared_pct, futile, 0, false)
+}
+
+/// 计算无效主动回收后的退避窗口与 Commit 水位线：
+/// `!force_settle` 且回收增益 `< FUTILE_RECLAIM_BYTES` 时，若 `commit_after >= FLOOR_COMMIT_BYTES && shared_pct < 80`
+/// 返回 60 s 长退避与水位 `commit_after`，否则返回原 10 s 退避（水位 0）。
+fn futile_backoff_plan(
+    force_settle: bool,
+    commit_before: u64,
+    commit_after: u64,
+    shared_pct: u32,
+) -> Option<(u64, u64)> {
+    if force_settle || commit_after == u64::MAX {
+        return None;
+    }
+    let before = if commit_before == u64::MAX { 0 } else { commit_before };
+    if commit_after.saturating_sub(before) >= FUTILE_RECLAIM_BYTES {
+        return None;
+    }
+    if commit_after >= FLOOR_COMMIT_BYTES && shared_pct < 80 {
+        Some((FUTILE_LONG_BACKOFF_MS, commit_after))
+    } else {
+        Some((FUTILE_BACKOFF_MS, 0))
+    }
+}
+
+/// 大内存主机（`!limited_ram`）物理充裕（`>= 4 GiB`）、共享显存健康（`< 70%`）、
+/// 未发生 `E_OUTOFMEMORY`（`!in_emergency && !oom_active`）且可用 Commit 仍在 1 GiB 硬底线之上时，
+/// 避免被假性 Commit 压力误杀录制并发。
+#[inline]
+fn abundant_commit_only_safe(
+    limited_ram: bool,
+    in_emergency: bool,
+    oom_active: bool,
+    phys_bytes: u64,
+    commit_bytes: u64,
+    shared_pct: u32,
+) -> bool {
+    !limited_ram
+        && !in_emergency
+        && !oom_active
+        && phys_bytes >= 4 * (1u64 << 30)
+        && shared_pct < 70
+        && commit_bytes >= FLOOR_COMMIT_BYTES
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recording_concurrency_cap_for(
+    level: u8,
+    in_emergency: bool,
+    oom_active: bool,
+    limited_ram: bool,
+    phys_bytes: u64,
+    commit_bytes: u64,
+    shared_pct: u32,
+) -> usize {
+    if in_emergency || oom_active {
+        return 1;
+    }
+    if abundant_commit_only_safe(limited_ram, in_emergency, oom_active, phys_bytes, commit_bytes, shared_pct) {
+        return usize::MAX;
+    }
+    match level {
+        0 => usize::MAX,
+        1 => 2,
+        _ => 1,
+    }
+}
+
+/// `sweep` 宿主机压力态下 `list::trim_idle` 保留下限：
+/// 非受限内存且非致命 Commit、非共享显存压力时保留 384（高于活跃工作集 ~220），其余维持 128。
+#[inline]
+fn sweep_idle_list_keep(limited_ram: bool, critical_commit: bool, shared_pressure: bool) -> usize {
+    if !limited_ram && !critical_commit && !shared_pressure {
+        384
+    } else {
+        128
     }
 }
 
@@ -353,11 +475,21 @@ pub(crate) fn emergency_pressure() -> bool {
 }
 
 pub(crate) fn recording_concurrency_cap() -> usize {
-    match current_pressure_level() {
-        0 => usize::MAX,
-        1 => 2,
-        _ => 1,
+    let oom_active = crate::residency::upload_refused();
+    if IN_EMERGENCY.load(Ordering::Relaxed) || oom_active {
+        return 1;
     }
+    let (phys, commit, shared_pct) = sample_pressure(false);
+    let level = pressure_level_from_sample(commit, shared_pct, false);
+    recording_concurrency_cap_for(
+        level,
+        false,
+        oom_active,
+        crate::residency::limited_host_ram(),
+        phys,
+        commit,
+        shared_pct,
+    )
 }
 
 /// Soft VRAM usage watermark (percent of DXGI local budget) at which
@@ -883,19 +1015,24 @@ fn sweep() {
     });
     let host_pressure = crate::residency::refresh() || shared_pressure;
     if host_pressure {
+        let critical = crate::residency::critical_commit();
         // Not to zero: what in-flight lists use comes back next frame, and
         // making it anew was ~330 committed buffers a second for as long as
         // pressure held (run tally-fresh: it latched at 2.3 GB physical
         // free, 15 GB commit free, and never cleared). The emergency
         // reclaim and critical commit still free all.
-        trim_spare_chunks_to(if crate::residency::critical_commit() { 0 } else { WARM_SPARE });
+        trim_spare_chunks_to(if critical { 0 } else { WARM_SPARE });
         trim_upload_pool(upload_pool_budget());
         trim_preludes();
         send::trim();
         crate::texback::trim();
         card_steps::trim();
         crate::shadow::trim_snapshots();
-        crate::list::trim_idle(128);
+        crate::list::trim_idle(sweep_idle_list_keep(
+            crate::residency::limited_host_ram(),
+            critical,
+            shared_pressure,
+        ));
         crate::list::thin::trim_backs(64);
     } else {
         trim_upload_pool(upload_pool_budget());
@@ -908,7 +1045,8 @@ fn sweep() {
             Ordering::Relaxed,
         );
     }
-    if let Some(commit) = available_commit_bytes() {
+    if let Some((phys, commit)) = available_host_memory() {
+        CACHED_PHYS_BYTES.store(phys, Ordering::Relaxed);
         CACHED_COMMIT_BYTES.store(commit, Ordering::Relaxed);
     }
     shared_pool::tick();
@@ -5490,7 +5628,8 @@ impl Host {
         *last = now;
         IN_EMERGENCY.store(true, Ordering::Release);
         let _guard = FlagGuard;
-        let commit_before_mb = available_commit_bytes().map_or(0, |b| b >> 20);
+        let commit_before = available_commit_bytes().unwrap_or(0);
+        let commit_before_mb = commit_before >> 20;
         let drained = crate::list::drain_idle();
         crate::list::thin::trim_backs(0);
         trim_preludes_to(0);
@@ -5521,13 +5660,24 @@ impl Host {
         } else {
             bury(FINISHED.load(Ordering::Acquire));
         }
-        let (commit_after, shared_pct) = sample_pressure(true);
+        let (_, commit_after, shared_pct) = sample_pressure(true);
         let commit_after_mb = if commit_after == u64::MAX { 0 } else { commit_after >> 20 };
-        if !force_settle && commit_after_mb.saturating_sub(commit_before_mb) < FUTILE_RECLAIM_BYTES >> 20 {
-            let was = FUTILE_UNTIL_MS.swap(now + FUTILE_BACKOFF_MS, Ordering::Relaxed);
+        if let Some((backoff_ms, watermark)) =
+            futile_backoff_plan(force_settle, commit_before, commit_after, shared_pct)
+        {
+            FUTILE_COMMIT_WATERMARK.store(watermark, Ordering::Relaxed);
+            let was = FUTILE_UNTIL_MS.swap(now.saturating_add(backoff_ms), Ordering::Release);
             if was <= now {
-                tracing::info!(commit_after_mb, "commit reclaim gave nothing back: low commit alone is no emergency for 10 s");
+                tracing::info!(
+                    commit_after_mb,
+                    backoff_s = backoff_ms / 1000,
+                    watermark_mb = watermark >> 20,
+                    "commit reclaim gave nothing back: suppressing low-commit emergency backoff"
+                );
             }
+        } else {
+            FUTILE_UNTIL_MS.store(0, Ordering::Release);
+            FUTILE_COMMIT_WATERMARK.store(0, Ordering::Relaxed);
         }
         tracing::warn!(
             reason,
@@ -13415,6 +13565,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn pressure_classification_and_concurrency_caps() {
+        const MIB: u64 = 1 << 20;
         let gib = 1024 * 1024 * 1024;
         assert_eq!(super::classify_pressure(8 * gib, 8 * gib, 4 * gib), 0);
         assert_eq!(super::classify_pressure(3 * gib, 8 * gib, 4 * gib), 1);
@@ -13427,6 +13578,44 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::soften_futile(2, gib / 2, 30, true), 2);
         assert_eq!(super::soften_futile(2, 2 * gib, 90, true), 2);
         assert_eq!(super::soften_futile(0, 8 * gib, 0, true), 0);
+
+        // 水位线长退避：小幅抖动保持退避，下跌 >= 384 MiB / 跌破 1 GiB / shared>=88 / OOM 立即打破退避。
+        assert_eq!(
+            super::futile_backoff_plan(false, 2200 * MIB, 2250 * MIB, 30),
+            Some((super::FUTILE_LONG_BACKOFF_MS, 2250 * MIB))
+        );
+        assert_eq!(
+            super::futile_backoff_plan(false, 2200 * MIB, 2250 * MIB, 82),
+            Some((super::FUTILE_BACKOFF_MS, 0))
+        );
+        assert_eq!(super::futile_backoff_plan(true, 2200 * MIB, 2200 * MIB, 30), None);
+        assert_eq!(super::futile_backoff_plan(false, 2200 * MIB, 2400 * MIB, 30), None);
+        assert_eq!(super::soften_futile_with_watermark(2, 2000 * MIB, 30, true, 2250 * MIB, false), 1);
+        assert_eq!(super::soften_futile_with_watermark(2, 2250 * MIB - 384 * MIB, 30, true, 2250 * MIB, false), 2);
+        assert_eq!(super::soften_futile_with_watermark(2, 2000 * MIB, 30, true, 2250 * MIB, true), 2);
+        assert_eq!(super::soften_futile_with_watermark(2, 900 * MIB, 30, true, 1024 * MIB, false), 2);
+        assert_eq!(super::soften_futile_with_watermark(2, 2000 * MIB, 88, true, 2250 * MIB, false), 2);
+
+        // 大内存主机物理充裕且共享显存健康时不被假性 Commit 偏低砍并发；任何硬约束触发（含 OOM 冷却窗）仍严格限流。
+        assert!(super::abundant_commit_only_safe(false, false, false, 25 * gib, 2 * gib, 25));
+        assert!(!super::abundant_commit_only_safe(false, false, true, 25 * gib, 2 * gib, 25));
+        assert_eq!(super::recording_concurrency_cap_for(2, false, false, false, 25 * gib, 2 * gib, 25), usize::MAX);
+        assert_eq!(super::recording_concurrency_cap_for(1, false, false, false, 4 * gib, gib, 69), usize::MAX);
+        assert_eq!(super::recording_concurrency_cap_for(2, true, false, false, 25 * gib, 2 * gib, 25), 1);
+        assert_eq!(super::recording_concurrency_cap_for(2, false, true, false, 25 * gib, 2 * gib, 25), 1);
+        assert_eq!(super::recording_concurrency_cap_for(0, false, true, false, 25 * gib, 8 * gib, 25), 1);
+        assert_eq!(super::recording_concurrency_cap_for(2, false, false, true, 25 * gib, 2 * gib, 25), 1);
+        assert_eq!(super::recording_concurrency_cap_for(1, false, false, true, 25 * gib, 3 * gib, 25), 2);
+        assert_eq!(super::recording_concurrency_cap_for(2, false, false, false, 2 * gib, 2 * gib, 25), 1);
+        assert_eq!(super::recording_concurrency_cap_for(1, false, false, false, 25 * gib, 2 * gib, 80), 2);
+        assert_eq!(super::recording_concurrency_cap_for(2, false, false, false, 25 * gib, 2 * gib, 88), 1);
+        assert_eq!(super::recording_concurrency_cap_for(2, false, false, false, 25 * gib, 900 * MIB, 25), 1);
+
+        // `sweep` 非受限且非致命 Commit、非共享压力时保留 384 个空闲列表，其余维持 128。
+        assert_eq!(super::sweep_idle_list_keep(false, false, false), 384);
+        assert_eq!(super::sweep_idle_list_keep(true, false, false), 128);
+        assert_eq!(super::sweep_idle_list_keep(false, true, false), 128);
+        assert_eq!(super::sweep_idle_list_keep(false, false, true), 128);
     }
 
     #[test]

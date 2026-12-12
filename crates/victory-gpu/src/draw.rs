@@ -2879,6 +2879,85 @@ pub(crate) fn heap_textures_deferred() -> u64 {
     HEAP_TEXTURES_DEFERRED.load(Ordering::Relaxed)
 }
 
+/// `!room && !baking` 临界显存满载态的单轮 `due` 扫描批量上限（兼顾 `texture_slot_gone` 释放与避免 4,096 槽空扫风暴）。
+const NO_ROOM_DUE_LIMIT: usize = 256;
+/// `!room && !baking` 临界态单轮拒传中断上限，与 `NO_ROOM_DUE_LIMIT` 对齐。
+const NO_ROOM_REFUSED_LIMIT: usize = 256;
+/// `!room` 拒传槽位最小冷却帧数（显存恢复后仍由 `host.texture_slots_room(frame)` 立即全量唤醒）。
+const NO_ROOM_HOLD_MIN_FRAMES: u64 = 16;
+/// `!room && !baking` 无显式覆写时的轻扫时间硬上限（毫秒）。
+const NO_ROOM_STAGE_MS: u64 = 4;
+
+/// 计算单轮 `heap_textures` 向 `TextureQueue` 拉取的 `due` 槽位上限。
+#[inline]
+fn heap_textures_due_limit(baking: bool, room: bool) -> usize {
+    if baking {
+        1 << 16
+    } else if room {
+        4096
+    } else {
+        NO_ROOM_DUE_LIMIT
+    }
+}
+
+/// 计算单轮 `!room` 拒传中断上限：烘焙态保留 1024，非烘焙态收敛至 `NO_ROOM_REFUSED_LIMIT`。
+#[inline]
+fn no_room_refused_limit(baking: bool) -> usize {
+    if baking { 1024 } else { NO_ROOM_REFUSED_LIMIT }
+}
+
+/// `!room` 拒传槽位的挂起冷却变更：写入 `Held`（由 `host.texture_slots_room(frame)` 立即唤醒，绝不走 `Later` 变僵尸休眠）。
+#[inline]
+fn no_room_held_op(index: u32, write: u64, frame: u64, most: u64) -> crate::descriptor::host::TextureQueueOp {
+    crate::descriptor::host::TextureQueueOp::Held {
+        index,
+        write,
+        due: frame.saturating_add(most.max(NO_ROOM_HOLD_MIN_FRAMES)),
+    }
+}
+
+/// `!room && !baking` 且未显式配置 `VICTORY_TEXTURE_STAGE_MS` 时将单轮时间预算钳位至 `NO_ROOM_STAGE_MS`。
+#[inline]
+fn effective_pass_span(
+    span: std::time::Duration,
+    baking: bool,
+    room: bool,
+    explicit_span_ms: Option<u64>,
+) -> std::time::Duration {
+    if !baking && !room && explicit_span_ms.is_none() {
+        span.min(std::time::Duration::from_millis(NO_ROOM_STAGE_MS))
+    } else {
+        span
+    }
+}
+
+/// 判定本轮结束时是否应标记同帧非烘焙门控：非烘焙只要有 `on_time > 0` 或处于 `!room` 即登记同帧去重。
+#[inline]
+fn should_mark_non_bake_gate(baking: bool, on_time: usize, room: bool) -> bool {
+    !baking && (on_time > 0 || !room)
+}
+
+/// 判定 `early_textures` 是否应授予 `heap_buffers` 同帧单次续跑：`!room` 时严禁同帧二次空扫。
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn should_grant_non_bake_remaining(
+    room: bool,
+    is_early_pass: bool,
+    served: bool,
+    budget_truncated: bool,
+    fresh_due: usize,
+    remaining_ms: Option<u64>,
+    spent_bytes: u64,
+    full_bytes_cap: u64,
+) -> bool {
+    room && is_early_pass
+        && !served
+        && budget_truncated
+        && fresh_due > 0
+        && remaining_ms.is_none()
+        && spent_bytes < full_bytes_cap
+}
+
 /// `HostResourceOutcome::Deferred` 对应的暂挂队列变更：保留待重试，绝不提交 `Done { again: None }`。
 #[inline]
 fn deferred_queue_op(index: u32, write: u64, frame: u64, most: u64) -> crate::descriptor::host::TextureQueueOp {
@@ -5332,11 +5411,13 @@ impl State {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .dirty_gen();
+        let mut marked_dirty = false;
         if !room {
             TEXTURES_CLEAN_PASS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .mark_dirty(frame, host_id);
+            marked_dirty = true;
         }
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`), and reduced-mip textures recover in rate-limited batches.
@@ -5361,7 +5442,7 @@ impl State {
         }
         // 在拉取 `due` 之前采样写序号，用于本轮结束时判定期间是否发生并发写入。
         let writes_before_due = host.texture_news().0;
-        let (mut due, census, fresh_due) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        let (mut due, census, fresh_due) = host.texture_slots_due(frame, heap_textures_due_limit(baking, room));
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -5436,6 +5517,7 @@ impl State {
             spent_bytes: SPENT.load(Ordering::Relaxed),
             remaining_ms,
         });
+        let span = effective_pass_span(span, baking, room, explicit_span_ms);
         // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox: the frame's ceiling while
         // the system is short of memory, after the catch-up and early budgets;
         // not for a bake, which samples its textures at once.)
@@ -5471,7 +5553,7 @@ impl State {
                 bytes_at_most,
                 elapsed,
                 span,
-                if baking { 0 } else { fresh_due },
+                if baking || !room { 0 } else { fresh_due },
                 uploaded_in_pass,
                 scanned_over_budget,
             ) {
@@ -5696,21 +5778,21 @@ impl State {
                 if !has_its_texture && !swaps && !reduced {
                     refused += 1;
                     crate::descriptor::host::TEX_HEALTH[4].fetch_add(1, Ordering::Relaxed);
-                    if full_card_pass() {
-                        queue_ops.push(crate::descriptor::host::TextureQueueOp::Held {
-                            index,
-                            write,
-                            due: frame + most,
-                        });
-                        // 挂起槽位不递增 `TextureQueue.writes`，须立即推进脏代数阻止并发线程误标干净。
+                    // 挂起槽位不递增 `TextureQueue.writes`，本轮首次拒传推进脏代数即可，避免逐槽锁竞争。
+                    if !marked_dirty {
                         TEXTURES_CLEAN_PASS
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .mark_dirty(frame, host_id);
-                        if refused > 1024 {
+                        marked_dirty = true;
+                    }
+                    let refused_cap = no_room_refused_limit(baking);
+                    if full_card_pass() {
+                        queue_ops.push(no_room_held_op(index, write, frame, most));
+                        if refused >= refused_cap {
                             break;
                         }
-                    } else if refused > 256 {
+                    } else if refused >= refused_cap {
                         break;
                     }
                     continue;
@@ -5766,12 +5848,15 @@ impl State {
                     HEAP_TEXTURES_DEFERRED.fetch_add(1, Ordering::Relaxed);
                     refused += 1;
                     queue_ops.push(deferred_queue_op(index, write, frame, most));
-                    // `Deferred` 暂挂不递增 `TextureQueue.writes`，必须立刻推进脏代数避免并发线程误标干净。
-                    TEXTURES_CLEAN_PASS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .mark_dirty(frame, host_id);
-                    if full_card_pass() && refused > 1024 {
+                    // `Deferred` 暂挂不递增 `TextureQueue.writes`，本轮首次暂挂推进脏代数避免并发线程误标干净。
+                    if !marked_dirty {
+                        TEXTURES_CLEAN_PASS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_dirty(frame, host_id);
+                        marked_dirty = true;
+                    }
+                    if full_card_pass() && refused >= no_room_refused_limit(baking) {
                         break;
                     }
                     continue;
@@ -5975,7 +6060,7 @@ impl State {
             }
         }
         host.commit_texture_queue_ops(&queue_ops);
-        if !baking && on_time > 0 {
+        if should_mark_non_bake_gate(baking, on_time, room) {
             let full_bytes_cap = if catchup
                 && (on_time >= TEXTURE_CATCHUP_THRESHOLD || fresh_due >= EARLY_CATCHUP_FRESH_THRESHOLD)
             {
@@ -5983,13 +6068,16 @@ impl State {
             } else {
                 per_frame
             };
-            if is_early_pass
-                && !served
-                && budget_truncated
-                && fresh_due > 0
-                && remaining_ms.is_none()
-                && SPENT.load(Ordering::Relaxed) < full_bytes_cap
-            {
+            if should_grant_non_bake_remaining(
+                room,
+                is_early_pass,
+                served,
+                budget_truncated,
+                fresh_due,
+                remaining_ms,
+                SPENT.load(Ordering::Relaxed),
+                full_bytes_cap,
+            ) {
                 let frame_cap_ms = explicit_span_ms
                     .unwrap_or_else(|| adaptive_non_bake_stage_ms(current_frame_ms, limited_ram));
                 let used_ms = began.elapsed().as_millis() as u64;
@@ -11353,6 +11441,70 @@ mod tests {
             dirty_gen_before: dirty_before,
         });
         assert!(!tracker.can_skip(1000, 1, 10, false, false));
+    }
+
+    #[test]
+    fn no_room_cooldown_narrows_batch_dedups_same_frame_and_holds_for_room_wakeup() {
+        use super::{
+            HeapTexGate, NO_ROOM_DUE_LIMIT, NO_ROOM_HOLD_MIN_FRAMES, NO_ROOM_REFUSED_LIMIT,
+            NO_ROOM_STAGE_MS, effective_pass_span, heap_textures_due_limit, no_room_held_op,
+            no_room_refused_limit, should_grant_non_bake_remaining, should_mark_non_bake_gate,
+        };
+        use crate::descriptor::host::TextureQueueOp;
+        use std::time::Duration;
+
+        // 1. `!room && !baking` 收窄批量至 256、拒传上限至 256、无显式覆写时时间预算压至 4 ms；烘焙与有余量态不受影响。
+        assert_eq!(heap_textures_due_limit(false, true), 4096);
+        assert_eq!(heap_textures_due_limit(false, false), NO_ROOM_DUE_LIMIT);
+        assert_eq!(heap_textures_due_limit(true, false), 1 << 16);
+        assert_eq!(no_room_refused_limit(false), NO_ROOM_REFUSED_LIMIT);
+        assert_eq!(no_room_refused_limit(true), 1024);
+        assert_eq!(
+            effective_pass_span(Duration::from_millis(24), false, false, None),
+            Duration::from_millis(NO_ROOM_STAGE_MS)
+        );
+        assert_eq!(
+            effective_pass_span(Duration::from_millis(24), false, true, None),
+            Duration::from_millis(24)
+        );
+        assert_eq!(
+            effective_pass_span(Duration::from_millis(250), true, false, None),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            effective_pass_span(Duration::from_millis(12), false, false, Some(12)),
+            Duration::from_millis(12)
+        );
+
+        // 2. `!room` 拒传槽位必须以 `Held` 冷却（至少 `NO_ROOM_HOLD_MIN_FRAMES` 帧），以便 `texture_slots_room` 即刻全量唤醒。
+        match no_room_held_op(7, 99, 500, 4) {
+            TextureQueueOp::Held { index, write, due } => {
+                assert_eq!((index, write, due), (7, 99, 500 + NO_ROOM_HOLD_MIN_FRAMES));
+            }
+            _ => panic!("!room refusal must emit Held for texture_slots_room wakeup"),
+        }
+        match no_room_held_op(7, 99, 500, 64) {
+            TextureQueueOp::Held { due, .. } => assert_eq!(due, 564),
+            _ => panic!("expected Held"),
+        }
+
+        // 3. `!room` 时即使 `on_time == 0` 也必须标记同帧非烘焙门控，且绝不向 `heap_buffers` 颁发同帧续跑。
+        assert!(should_mark_non_bake_gate(false, 0, false));
+        assert!(!should_mark_non_bake_gate(false, 0, true));
+        assert!(should_mark_non_bake_gate(false, 1, true));
+        assert!(!should_mark_non_bake_gate(true, 10, false));
+        assert!(!should_grant_non_bake_remaining(false, true, false, true, 512, None, 0, 256 << 20));
+        assert!(should_grant_non_bake_remaining(true, true, false, true, 512, None, 0, 256 << 20));
+
+        // 4. `HeapTexGate` 验证：同帧首轮 `!room` 标记 `Done` 后同帧后续非烘焙立即跳过；次帧与烘焙态正常放行。
+        let gate = HeapTexGate::new();
+        {
+            let mut g1 = gate.enter(100, 0x10, false).expect("first !room pass enters");
+            g1.mark_non_bake_scanned(100, 0x10);
+        }
+        assert!(gate.enter(100, 0x10, false).is_none(), "same-frame !room re-entry must skip");
+        assert!(gate.enter(100, 0x10, true).is_some(), "baking pass always enters");
+        assert!(gate.enter(101, 0x10, false).is_some(), "next frame resumes scan / room wakeup");
     }
 
     #[test]

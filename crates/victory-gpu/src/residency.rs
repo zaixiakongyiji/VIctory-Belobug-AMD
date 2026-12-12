@@ -168,9 +168,13 @@ fn next_pressure_for_host(was: bool, physical: u64, commit: u64, total_phys: u64
             physical <= 128 * MIB || commit <= 1792 * MIB || (physical <= 256 * MIB && commit < 3072 * MIB)
         }
     } else if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        // 大内存主机（> 20 GiB）在物理内存充裕（>= 4 GiB）时下调纯 Commit 退压门槛至 2560 MiB，
+        // 避免无页面文件/小页面文件下假性 Commit 锁死 PRESSURED=true。
+        let commit_exit = if physical >= 4 * GIB { 2560 * MIB } else { 6 * GIB };
+        physical < 5 * GIB || commit < commit_exit
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        let commit_enter = if physical >= 4 * GIB { 1792 * MIB } else { 4 * GIB };
+        physical <= 3 * GIB || commit <= commit_enter
     }
 }
 
@@ -892,12 +896,24 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
+        // 大内存主机物理充裕（>= 4 GiB）时，纯 Commit 入压/退压下调为 1792 MiB / 2560 MiB。
+        assert!(!next_pressure(false, 12 * GIB, 4 * GIB));
+        assert!(!next_pressure(false, 25 * GIB, 2560 * MIB));
+        assert!(next_pressure(false, 25 * GIB, 1792 * MIB));
+        assert!(next_pressure(true, 25 * GIB, 2048 * MIB));
+        assert!(!next_pressure(true, 25 * GIB, 2560 * MIB));
+        // 物理内存仍保持 3 GiB 入压 / 5 GiB 退压，且物理 < 4 GiB 时 Commit 入压维持 4 GiB。
         assert!(next_pressure(false, 3 * GIB, 16 * GIB));
+        assert!(next_pressure(false, 3584 * MIB, 4 * GIB));
         assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
+        assert!(!next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        // 64 GiB 主机同样适用：物理 25 GiB + Commit 2.0~4.0 GiB 不会假性入压。
+        assert!(!next_pressure_for_host(false, 25 * GIB, 2 * GIB, 64 * GIB));
+        assert!(next_pressure_for_host(false, 25 * GIB, 1792 * MIB, 64 * GIB));
+        assert!(next_pressure_for_host(true, 25 * GIB, 2559 * MIB, 64 * GIB));
+        assert!(!next_pressure_for_host(true, 25 * GIB, 2560 * MIB, 64 * GIB));
     }
 
     #[test]

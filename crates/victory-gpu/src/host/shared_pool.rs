@@ -951,19 +951,21 @@ pub(super) fn promote_after_bury(finished: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// GPU fence 门控的设备侧 UAV 复用池（`card_budget` 256 B Placed Heap + `indirect_args`/`card_shadow` 64 KiB..=16 MiB）
+// GPU fence 门控的设备侧 UAV 复用池（`card_budget` 256 B Placed Heap + `indirect_args` 64 KiB..=16 MiB；卡侧 `card_shadow` 上限 256 KiB）
 // ---------------------------------------------------------------------------
 
 /// `card_budget` UAV 专用分桶大小（256 B；D3D12 实际按 64 KiB 对齐提交，容量按物理页预算）。
 pub(super) const UAV_BUDGET_SIZE: u64 = 256;
 /// `indirect_args` / `card_shadow` 最小池化分桶：64 KiB。
 const UAV_INDIRECT_MIN: u64 = 64 << 10;
-/// `indirect_args` / `card_shadow` 最大池化分桶：16 MiB（2 的幂共 9 级：64K..=16M）。
+/// `indirect_args` 最大池化分桶：16 MiB（2 的幂共 9 级：64K..=16M）。
 const UAV_INDIRECT_MAX: u64 = 16 << 20;
-/// 总桶数：桶 0 专供 `card_budget`（256 B），桶 `1..=9` 供 `indirect_args` / `card_shadow`（64 KiB..=16 MiB）。
+/// `card_shadow` / `window` / `by_address` 卡侧缓冲最大池化分桶：256 KiB（更大缓冲直通 64 KiB 对齐提交，杜绝 2 的幂显存膨胀）。
+const UAV_CARD_MAX: u64 = 256 << 10;
+/// 总桶数：桶 0 专供 `card_budget`（256 B），桶 `1..=9` 供 `indirect_args` / 小卡侧缓冲（64 KiB..=16 MiB）。
 const UAV_BUCKETS: usize = 10;
-/// `SPARE_UAV` 显存占用保护红线：原始显存 `>= 88%` 时立即将池上限压至 0 避免挤占纹理池。
-const UAV_VRAM_GUARD_PCT: u32 = 88;
+/// `SPARE_UAV` 显存占用保护红线：原始显存 `>= 82%` 时立即将池上限压至 0 避免挤占纹理池。
+const UAV_VRAM_GUARD_PCT: u32 = 82;
 /// `card_budget` Placed Heap 单槽对齐大小（64 KiB）。
 const BUDGET_SLOT_BYTES: u64 = 64 << 10;
 /// 16 GB RAM 受限主机 `card_budget` Placed Heap 配置：最多 1 堆 × 32 槽 = 2 MiB（按需懒建，零预分配）。
@@ -1024,26 +1026,22 @@ pub(super) fn uav_limits_for(
         // 16 GB RAM 基线严守 `card_shadow`/indirect 合计 `<= 16 MiB` + `card_budget` `<= 2 MiB`。
         (32, 16 << 20)
     } else {
-        // 充裕内存主机支持 `card_shadow`（<= 16 MiB）+ `indirect_args` 上限 `128 MiB` + 256 预算槽。
-        (256, 128 << 20)
+        // 充裕内存主机支持短命小 UAV + `indirect_args` 上限 `32 MiB` + 256 预算槽，防止池化常驻挤压纹理池。
+        (256, 32 << 20)
     }
 }
 
-/// 计算卡侧缓冲专用 UAV 池分桶大小：强制下界为 `UAV_INDIRECT_MIN`（64 KiB），
-/// 严禁借用 `UAV_BUDGET_SIZE`（256 B）Placed Heap 槽位，避免 `Shadow::drop` 克隆语义引发槽位泄漏。
+/// 计算卡侧缓冲专用 UAV 池分桶大小：范围 `64 KiB..=256 KiB`（`> 256 KiB` 返回 `None` 直通 64 KiB 对齐提交），
+/// 严禁借用 `UAV_BUDGET_SIZE`（256 B）Placed Heap 槽位。
 #[inline]
 fn card_uav_bucket_size(requested: u64) -> Option<u64> {
-    if requested == 0 {
+    if requested == 0 || requested > UAV_CARD_MAX {
         return None;
     }
-    uav_bucket_size(if requested < UAV_INDIRECT_MIN {
-        UAV_INDIRECT_MIN
-    } else {
-        requested
-    })
+    uav_bucket_size(requested.max(UAV_INDIRECT_MIN))
 }
 
-/// 叠加实时显存红线（`vram >= 88%` 立即归零保护纹理池）后的 UAV 池上限。
+/// 叠加实时显存红线（`vram >= 82%` 立即归零保护纹理池）后的 UAV 池上限。
 #[inline]
 fn uav_limits_with_vram(
     critical_commit: bool,
@@ -1810,12 +1808,13 @@ fn defer_return_uav_with_retries(buffer: ID3D12Resource, alloc_size: u64, retrie
 }
 
 impl Host {
-    /// 从 GPU fence 门控 `SPARE_UAV` 池获取卡侧缓冲专用设备 UAV（下界 `64 KiB`，上限 `16 MiB`，
-    /// 绝不借用 `256 B` Placed Heap 预算槽；超过 `16 MiB` 直通 `uav_buffer` 且 `pool_alloc == 0`）。
+    /// 从 GPU fence 门控 `SPARE_UAV` 池获取卡侧缓冲专用设备 UAV（下界 `64 KiB`，上限 `256 KiB`，
+    /// 绝不借用 `256 B` Placed Heap 预算槽；超过 `256 KiB` 直通 64 KiB 对齐 `uav_buffer` 且 `pool_alloc == 0`）。
     #[track_caller]
     pub(crate) fn take_card_uav_buffer(&self, requested: u64) -> Option<(ID3D12Resource, u64)> {
         let Some(alloc) = card_uav_bucket_size(requested) else {
-            let buffer = self.uav_buffer(requested)?;
+            let aligned = requested.max(1).next_multiple_of(BUDGET_SLOT_BYTES);
+            let buffer = self.uav_buffer(aligned)?;
             return Some((buffer, 0));
         };
         take_uav(self, alloc)
@@ -2164,8 +2163,9 @@ mod tests {
         assert_eq!(uav_limits_for(false, false, true, false, false), (0, 0));
         assert_eq!(uav_limits_for(false, false, false, true, false), (32, 2 << 20));
         assert_eq!(uav_limits_for(false, false, false, false, true), (32, 16 << 20));
-        assert_eq!(uav_limits_for(false, false, false, false, false), (256, 128 << 20));
-        assert_eq!(uav_limits_with_vram(false, false, false, false, false, Some(87)), (256, 128 << 20));
+        assert_eq!(uav_limits_for(false, false, false, false, false), (256, 32 << 20));
+        assert_eq!(uav_limits_with_vram(false, false, false, false, false, Some(81)), (256, 32 << 20));
+        assert_eq!(uav_limits_with_vram(false, false, false, false, false, Some(82)), (0, 0));
         assert_eq!(uav_limits_with_vram(false, false, false, false, false, Some(88)), (0, 0));
 
         let mut pool: UavPoolCore<u32> = UavPoolCore::new();
@@ -2531,12 +2531,18 @@ mod tests {
         slabs.drain_empty_slabs(&mut freed);
         assert_eq!(freed, vec![1001]);
 
-        // 3. 卡侧专用分桶严禁借用 `256 B` Placed 预算桶；满额拒收条目经 fence 退役后可完整回收槽位与空堆。
+        // 3. 卡侧专用分桶严禁借用 `256 B` Placed 预算桶且上限收紧至 `256 KiB`（更大尺寸直通 64 KiB 对齐提交）；
+        // 满额拒收条目经 fence 退役后可完整回收槽位与空堆。
         assert_eq!(uav_bucket_size(UAV_BUDGET_SIZE), Some(UAV_BUDGET_SIZE));
+        assert_eq!(card_uav_bucket_size(0), None);
         assert_eq!(card_uav_bucket_size(UAV_BUDGET_SIZE), Some(UAV_INDIRECT_MIN));
         assert_eq!(card_uav_bucket_size(64), Some(UAV_INDIRECT_MIN));
-        assert_eq!(card_uav_bucket_size(UAV_INDIRECT_MAX), Some(UAV_INDIRECT_MAX));
-        assert_eq!(card_uav_bucket_size(UAV_INDIRECT_MAX + 1), None);
+        assert_eq!(card_uav_bucket_size(64 << 10), Some(64 << 10));
+        assert_eq!(card_uav_bucket_size((64 << 10) + 1), Some(128 << 10));
+        assert_eq!(card_uav_bucket_size(UAV_CARD_MAX), Some(UAV_CARD_MAX));
+        assert_eq!(card_uav_bucket_size(UAV_CARD_MAX + 1), None);
+        assert_eq!(card_uav_bucket_size(4 << 20), None);
+        assert_eq!(card_uav_bucket_size(UAV_INDIRECT_MAX), None);
 
         let mut uav = UavPoolCore::<u64>::new();
         let mut evicted_fenced = Vec::new();

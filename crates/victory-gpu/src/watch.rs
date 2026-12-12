@@ -1135,8 +1135,7 @@ fn reset_found(found: &[usize]) {
     }
 }
 
-/// 提交期写监视询问是否并行分发（`VICTORY_ASK_SPREAD=0` 显式关闭、`=1` 强制开启；
-/// 未显式指定时对齐 `wide_refresh`，在 `>= 4` 逻辑核且未设 `VICTORY_WIDE_REFRESH=0` 时默认开启）。
+/// 提交期写监视询问是否并行分发（默认关闭，仅在显式设置 `VICTORY_ASK_SPREAD=1` 时开启）。
 fn spread() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_ASK_SPREAD") {
@@ -1144,31 +1143,13 @@ fn spread() -> bool {
     }
     // Read here: askings on several threads.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        spread_enabled(
-            std::env::var("VICTORY_ASK_SPREAD").ok().as_deref(),
-            std::env::var("VICTORY_WIDE_REFRESH").ok().as_deref(),
-            std::thread::available_parallelism().ok().map(|n| n.get()),
-        )
-    })
+    *ON.get_or_init(|| spread_enabled(std::env::var("VICTORY_ASK_SPREAD").ok().as_deref()))
 }
 
 /// 判定 `ask_once`/`ask_ahead` 是否允许并发执行 `GetWriteWatch`：
-/// `VICTORY_ASK_SPREAD=0` 显式关闭、`=1` 强制开启；未设时对齐 `wide_refresh`。
-fn spread_enabled(
-    ask_setting: Option<&str>,
-    wide_setting: Option<&str>,
-    logical_cpus: Option<usize>,
-) -> bool {
-    match ask_setting.map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => match wide_setting.map(str::trim) {
-            Some("1") => true,
-            Some("0") => false,
-            _ => logical_cpus.is_some_and(|n| n >= 4),
-        },
-    }
+/// 与 `VICTORY_WIDE_REFRESH` 解耦，默认关闭，仅当显式设置 `VICTORY_ASK_SPREAD=1` 时返回 `true`。
+fn spread_enabled(ask_setting: Option<&str>) -> bool {
+    matches!(ask_setting.map(str::trim), Some("1"))
 }
 
 /// 供 [`spread_each_with`] 使用的并发写入槽位：`land::each_under` 保证每个下标
@@ -10684,16 +10665,13 @@ mod rearm_tests {
         assert_eq!(AHEAD_GAP * PAGE, 8 << 20);
         assert_eq!(SPREAD_MIN_PAGES * PAGE, 16 << 20);
 
-        // 默认对齐 `wide_refresh`：`>= 4` 逻辑核默认开启，`VICTORY_ASK_SPREAD=0` 可显式关闭。
-        assert!(spread_enabled(None, None, Some(4)));
-        assert!(spread_enabled(None, None, Some(12)));
-        assert!(!spread_enabled(None, None, Some(2)));
-        assert!(!spread_enabled(None, None, None));
-        assert!(!spread_enabled(Some("0"), None, Some(12)));
-        assert!(!spread_enabled(Some("0"), Some("1"), Some(12)));
-        assert!(spread_enabled(Some("1"), Some("0"), Some(1)));
-        assert!(!spread_enabled(None, Some("0"), Some(12)));
-        assert!(spread_enabled(None, Some("1"), Some(2)));
+        // 默认关闭（与 `VICTORY_WIDE_REFRESH` 解耦），仅在显式设置 `VICTORY_ASK_SPREAD=1` 时开启。
+        assert!(!spread_enabled(None));
+        assert!(!spread_enabled(Some("")));
+        assert!(!spread_enabled(Some("0")));
+        assert!(!spread_enabled(Some("true")));
+        assert!(spread_enabled(Some("1")));
+        assert!(spread_enabled(Some(" 1 ")));
 
         assert!(!should_spread(false, 8, SPREAD_MIN_PAGES * 2));
         assert!(!should_spread(true, 0, SPREAD_MIN_PAGES * 2));

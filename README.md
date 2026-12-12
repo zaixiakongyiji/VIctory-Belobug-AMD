@@ -1,8 +1,26 @@
-# VIctory AMD
+# VIctory AMD (Series S · 1080p Fork)
 
-An AMD Radeon-focused fork of the VIctory Xbox Series compatibility layer, tuned for stable frame pacing and a one-click launcher.
+An AMD Radeon-focused fork of the VIctory Xbox Series compatibility layer, tuned for stable frame pacing, low-stutter long sessions, and a one-click launcher.
+
+> **Maintenance scope:** This fork actively maintains and optimizes **only the Xbox Series S (1080p, Ray Tracing OFF)** profile (`1280×720 → 1920×1080` via PC AMD FidelityFX FSR 4.1.2 ML + optional Direct FSR 4.0.2 ML Frame Generation 2×). Series X / 4K and software ray tracing are not actively maintained or benchmarked here.
 
 This repository and its releases contain no game content. You supply the files yourself.
+
+## Benchmark (Series S · 1080p · RT OFF)
+
+Measured on a continuous **117.9-minute** gameplay session (**101.3 min** active 3D, `0` errors, `0` OOMs, `0` TDRs, `0` in-game PSO compilation hitches, no late-session frame-rate decay):
+
+- **Test machine:** AMD Ryzen 7 5700X (8C/16T) · 64 GB DDR4-3600 · AMD Radeon RX 9070 XT 16 GB · Windows 11 + D3D12 Agility SDK 1.620.2
+- **Profile & settings:** Series S (`1080p`, RT OFF), PC FSR 4.1.2 ML (`720p → 1080p`), Direct FSR 4.0.2 ML Frame Generation (`-FrameGen 4`, 2×), uncapped (`-NoFrameCap`)
+
+| Workload (`1080p`, RT OFF) | Native FPS (Rendered) | Displayed FPS (FSR FG 2×) | Notes |
+|---|---:|---:|---|
+| **All active 3D** (`draws >= 1000`, 101.3 min) | **25.1 FPS** *(p50 24.5 / p90 31.8)* | **49.1 FPS** | Whole-session average; `60–90 min` steady late session reached **27.8 Native FPS** |
+| **Open roads / light scenes** (`draws 1000..2200`) | **34.4 FPS** *(p50 30.5 / p90 53.6)* | **59.8 FPS** | Low-density traversal |
+| **Standard heavy city** (`draws 4500..6500`, `io 10–40 MB/s`) | **23.4 FPS** *(calm `io < 10`: 24.2)* | **47.4 FPS** *(calm `io < 10`: 48.9)* | `60–90 min` late-session steady city: **24.1 Native / 48.7 Displayed FG 2×** |
+| **Heavy world streaming** (`io >= 40 MB/s`, `draws 4000..7000`) | **20.1 FPS** | **40.4 FPS** | Sustained high-speed streaming (`64.5 MB/s` avg disk read) |
+
+*Native rendered FPS and Frame Generation displayed FPS are always reported separately.*
 
 ## Requirements
 
@@ -20,7 +38,7 @@ NVIDIA and Intel GPUs are not supported.
 
 1. Download the latest zip from [Releases](../../releases) and extract it to a folder on an SSD.
 2. Run `VIctory Launcher.cmd`.
-3. Click `...` next to **Game folder** and pick the folder of your own copy of the game: the one with `game_scarlett_master.exe` and `MicrosoftGame.config` in it.
+3. Click `...` next to **Game folder** and pick the folder of your own copy of the game: the one with `your_executable.exe` and `MicrosoftGame.config` in it.
 4. Click **Warm Shaders** once and let it finish, then click **PLAY**.
 
 The launcher detects your GPU generation, VRAM, RAM and CPU threads and picks settings to match. Settings are saved to `victory.ini` next to the launcher.
@@ -30,15 +48,15 @@ The launcher detects your GPU generation, VRAM, RAM and CPU threads and picks se
 | Option | Choices | Notes |
 |---|---|---|
 | Quality | Auto, High, Medium, Low | Auto: High on 16 GB+ VRAM, Medium on 12 GB, Low below |
-| Resolution | Auto, 1080p, 1440p, 4K | Auto: the profile's own size (Series S 1080p with FSR from 720p, Series X 4K). Another size: the game renders and lays out its HUD for it (the free VI-Ultrawide mod, downloaded once); the game's own upscaler is used then |
-| Console profile | Auto, Series X, Series S | Auto: Series X needs 32 GB RAM and 16 GB VRAM; otherwise Series S |
-| Frame rate | Locked 30, Locked 30 + Frame Gen, Uncapped (unstable) | Frame Gen uses AMD FidelityFX |
-| Ray tracing | Off, Software | Software costs performance |
+| Resolution | Auto (1080p Series S) | Only the Series S 1080p target (FSR from 720p) is actively maintained in this fork |
+| Console profile | Series S (maintained) | This fork maintains **Series S (1080p)** only; Series X is unsupported/unmaintained here |
+| Frame rate | Locked 30, Locked 30 + Frame Gen, Uncapped | Frame Gen uses AMD FidelityFX (Direct FSR 4.0.2 ML recommended on RDNA4) |
+| Ray tracing | Off (maintained) | Software ray tracing is unmaintained in this fork and strongly discouraged for performance |
 | Window | Borderless, Windowed | |
 | F3 overlay at start | Off, On | F3 toggles it in game either way |
 | Mouse and keyboard | On, Off | |
 | Ultrawide | Off, On | Auto: on a monitor wider than 16:9 the free VI-Ultrawide mod is downloaded once (hash-checked) for the right resolution, FOV and HUD |
-| Advanced switches | `VICTORY_NAME=value` or `MIMALLOC_NAME=value` pairs | `;` separated (values may contain spaces); for testing only |
+| Advanced switches | `VICTORY_...=value` or `MIMALLOC_...=value` pairs | `;` separated (values may contain spaces); for testing only |
 
 | Button | What it does |
 |---|---|

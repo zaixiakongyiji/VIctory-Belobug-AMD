@@ -51,11 +51,17 @@ pub(crate) fn on() -> bool {
 }
 
 /// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
+/// 8C/16T 及以下逻辑核默认收敛为 3（2 名工作线程 + 调用线程），防止与主录制/薄列表争抢逻辑核。
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        asked
+            .unwrap_or_else(|| {
+                let cpus = std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get);
+                if cpus <= 16 { 3 } else { (cpus / 4).clamp(3, 4) }
+            })
+            .clamp(1, 16)
     })
 }
 
@@ -460,8 +466,7 @@ fn land_pool() -> &'static Pool {
     POOL.get_or_init(|| Pool::new("victory-land", threads()))
 }
 
-/// [`Pool::each`] on the threads kept for landing.
-#[cfg(test)]
+/// [`Pool::each`] on the threads kept for landing（亦供 `texback::flush` 多回读纹理并行瓦片化复用）。
 pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     land_pool().each(count, f);
 }
@@ -477,7 +482,8 @@ pub(crate) fn each_with_notes(count: usize, f: &(dyn Fn(usize, &mut Notes) + Syn
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let default = std::thread::available_parallelism().map_or(4, |n| (n.get() / 3).clamp(2, 6));
+        let cpus = std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get);
+        let default = if cpus <= 16 { 3 } else { (cpus / 3).clamp(3, 6) };
         let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
         Pool::with_priority("victory-under", threads.clamp(1, 16), true)
     })
@@ -485,20 +491,19 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`VICTORY_VIEW_THREADS`, scales with CPU cores:
-/// 4 for records / 3 for views on 6C/12T; 1: on this one alone). Those for
-/// `records`, the heaps' records copied as bytes, are others than those for
-/// the views picked by index: submissions wait for the first (elevated
-/// priority), lists for the second (normal priority so they do not preempt
-/// `victory-submit`).
+/// kept for making descriptors (`VICTORY_VIEW_THREADS`；8C/16T 及以下收敛为 records=3 / views=2，
+/// 防止后台辅助池超额抢占关键提交与主渲染线程)。
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
+            let cpus = std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get);
             let default = if records {
-                std::thread::available_parallelism().map_or(4, |n| (n.get() / 3).clamp(2, 6))
+                if cpus <= 16 { 3 } else { (cpus / 3).clamp(3, 6) }
+            } else if cpus <= 16 {
+                2
             } else {
-                std::thread::available_parallelism().map_or(3, |n| (n.get() / 4).clamp(2, 3))
+                (cpus / 4).clamp(2, 3)
             };
             let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
             Pool::with_priority(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16), records)

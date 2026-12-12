@@ -217,22 +217,41 @@ fn kind_of_protection(protect: u32) -> Kind {
     }
 }
 
+/// 各内存属性区间累计登记字节镜像（在 `title_memory_protection` 写锁内增量维护，5s `log()` 零锁读取）。
+static NOTED_BYTES: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+
 /// The title asked for `[at, at + len)` with the console's `protect`
 /// (reserved, committed or allocated): the newest word on that range.
 pub fn title_memory_protection(at: usize, len: usize, protect: u32) {
     if !on() || at == 0 || len == 0 {
         return;
     }
-    insert(&mut ranges().write().unwrap_or_else(|e| e.into_inner()), at, at.saturating_add(len), kind_of_protection(protect));
+    let mut map = ranges().write().unwrap_or_else(|e| e.into_inner());
+    let delta = insert(&mut map, at, at.saturating_add(len), kind_of_protection(protect));
+    for (slot, d) in NOTED_BYTES.iter().zip(delta) {
+        if d > 0 {
+            slot.fetch_add(d as u64, Ordering::Relaxed);
+        } else if d < 0 {
+            let sub = d.unsigned_abs();
+            let _ = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(sub))
+            });
+        }
+    }
 }
 
-/// Puts `[from, to)` as `kind`, cutting what it overlaps.
-fn insert(map: &mut BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, kind: Kind) {
+/// Puts `[from, to)` as `kind`, cutting what it overlaps, and returns per-kind byte deltas.
+fn insert(map: &mut BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, kind: Kind) -> [i64; KINDS] {
+    let mut delta = [0i64; KINDS];
+    if to <= from {
+        return delta;
+    }
     // A range that starts before `from` and reaches into it keeps its head
     // (and its tail past `to`, if it reaches past).
     if let Some((&start, &(end, k))) = map.range(..from).next_back()
         && end > from
     {
+        delta[k as usize] -= (end.min(to) - from) as i64;
         map.insert(start, (from, k));
         if end > to {
             map.insert(to, (end, k));
@@ -241,13 +260,16 @@ fn insert(map: &mut BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, kind
     // Ranges that start inside go; the last may keep its tail.
     let inside: Vec<usize> = map.range(from..to).map(|(&s, _)| s).collect();
     for start in inside {
-        if let Some((end, k)) = map.remove(&start)
-            && end > to
-        {
-            map.insert(to, (end, k));
+        if let Some((end, k)) = map.remove(&start) {
+            delta[k as usize] -= (end.min(to) - start) as i64;
+            if end > to {
+                map.insert(to, (end, k));
+            }
         }
     }
     map.insert(from, (to, kind));
+    delta[kind as usize] += (to - from) as i64;
+    delta
 }
 
 pub(crate) fn kind(address: usize) -> Kind {
@@ -296,15 +318,12 @@ pub(crate) fn take(frames: f64) -> Sample {
 }
 
 /// With the frame-rate line: what [`take`] took, and the title memory
-/// noted of each kind.
+/// noted of each kind（100% 零锁原子读取，不抢占 `RANGES` 读写锁）。
 pub(crate) fn log(sample: Sample) {
     let Some((up, back, skipped)) = sample else {
         return;
     };
-    let mut noted = [0u64; KINDS];
-    for (start, (end, k)) in ranges().read().unwrap_or_else(|e| e.into_inner()).iter() {
-        noted[*k as usize] += (end - start) as u64;
-    }
+    let noted: [u64; KINDS] = std::array::from_fn(|i| NOTED_BYTES[i].load(Ordering::Relaxed));
     let part = |v: &[f64; KINDS]| {
         (0..KINDS).map(|i| format!("{} {:.1}", NAMES[i], v[i])).collect::<Vec<_>>().join(", ")
     };
@@ -342,14 +361,26 @@ mod tests {
     #[test]
     fn newest_protection_wins_and_cuts_older_ranges() {
         let mut map = BTreeMap::new();
-        insert(&mut map, 0x1000, 0x9000, Kind::Cached);
-        insert(&mut map, 0x3000, 0x5000, Kind::WriteCombined);
+        let mut totals = [0i64; KINDS];
+        let apply = |totals: &mut [i64; KINDS], d: [i64; KINDS]| {
+            for i in 0..KINDS {
+                totals[i] += d[i];
+            }
+        };
+        apply(&mut totals, insert(&mut map, 0x1000, 0x9000, Kind::Cached));
+        assert_eq!(totals[Kind::Cached as usize], 0x8000);
+        apply(&mut totals, insert(&mut map, 0x3000, 0x5000, Kind::WriteCombined));
+        assert_eq!(totals[Kind::Cached as usize], 0x6000);
+        assert_eq!(totals[Kind::WriteCombined as usize], 0x2000);
         let got: Vec<_> = map.iter().map(|(&s, &(e, k))| (s, e, k)).collect();
         assert_eq!(
             got,
             [(0x1000, 0x3000, Kind::Cached), (0x3000, 0x5000, Kind::WriteCombined), (0x5000, 0x9000, Kind::Cached)]
         );
-        insert(&mut map, 0x2000, 0x6000, Kind::Uncached);
+        apply(&mut totals, insert(&mut map, 0x2000, 0x6000, Kind::Uncached));
+        assert_eq!(totals[Kind::Cached as usize], 0x4000);
+        assert_eq!(totals[Kind::WriteCombined as usize], 0);
+        assert_eq!(totals[Kind::Uncached as usize], 0x4000);
         let got: Vec<_> = map.iter().map(|(&s, &(e, k))| (s, e, k)).collect();
         assert_eq!(got, [(0x1000, 0x2000, Kind::Cached), (0x2000, 0x6000, Kind::Uncached), (0x6000, 0x9000, Kind::Cached)]);
     }

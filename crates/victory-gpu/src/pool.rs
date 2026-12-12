@@ -129,20 +129,32 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     SPARES_STAGING.store(staging_limit, Ordering::Relaxed);
     let tick = now();
     let sweep_tex = residency || raw_high || (reclaim_on() && tex_limit < policy.pool_spare_kept);
-    // 严格遵守“先释大池锁再取小池锁”零嵌套原则。
+    // 严格遵守“先释大池锁再取小池锁”零嵌套原则，且淘汰的空堆一律移出锁外析构，杜绝持锁 WDDM 等待。
+    let mut drop_large = Vec::new();
     if sweep_tex && let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, tex_limit, true);
         let (whole, frag) = pool.spare_and_fragmented_room();
         record_large_tex_room(whole, frag);
+        record_large_totals(&pool);
+        drop_large = pool.take_evicted();
     }
+    drop(drop_large);
+    let mut drop_small = Vec::new();
     if sweep_tex && let Ok(mut pool) = TEXTURES_SMALL.try_lock() {
         pool.reclaim(tick, small_limit, true);
         let (whole, frag) = pool.spare_and_fragmented_room();
         record_small_tex_room(whole, frag);
+        record_small_totals(&pool);
+        drop_small = pool.take_evicted();
     }
+    drop(drop_small);
+    let mut drop_staging = Vec::new();
     if let Ok(mut pool) = STAGING.try_lock() {
         pool.reclaim(tick, staging_limit, true);
+        LAST_STAGING_TOTAL.store(pool.total_bytes(), Ordering::Relaxed);
+        drop_staging = pool.take_evicted();
     }
+    drop(drop_staging);
 }
 
 /// 16 MiB 小纹理池整块空闲保留上限：原始显存高压归零；16 GB RAM 基线至多 1 块（16 MiB）；充裕内存至多 2 块（32 MiB）。
@@ -391,6 +403,8 @@ struct Pool<B> {
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
     rest: u64,
+    /// 已从 `blocks` 移出但尚未析构的整空块，由调用方在释放池锁后统一析构（避免锁内触发 WDDM 堆释放阻塞）。
+    evicted: Vec<B>,
 }
 
 impl<B: Clone> Pool<B> {
@@ -418,7 +432,14 @@ impl<B: Clone> Pool<B> {
             spares,
             retry_growth_at: 0,
             rest,
+            evicted: Vec::new(),
         }
+    }
+
+    /// 取出待锁外析构的已淘汰空块列表（无淘汰时零堆分配）。
+    #[inline]
+    fn take_evicted(&mut self) -> Vec<B> {
+        std::mem::take(&mut self.evicted)
     }
 
     #[inline]
@@ -685,8 +706,10 @@ impl<B: Clone> Pool<B> {
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(self.block_size)) {
                     spare += 1;
-                    if spare > most {
-                        *block = None;
+                    if spare > most
+                        && let Some(evicted) = block.take()
+                    {
+                        self.evicted.push(evicted.memory);
                     }
                 }
             }
@@ -774,11 +797,16 @@ static TEXTURES_SMALL: Mutex<Pool<ID3D12Heap>> =
     Mutex::new(Pool::with_block_size(BLOCK_SMALL, SPARE_KEPT, REST, &SPARES_SMALL));
 static STAGING: Mutex<Pool<Upload>> =
     Mutex::new(Pool::with_rest(STAGING_KEPT_ABUNDANT, STAGING_REST, &SPARES_STAGING));
-/// 最近一次采样到的大小双池整块空闲与非空块碎片空洞字节数，供非阻塞清扫路径在单锁竞争时精确回退。
+/// 最近一次采样到的大小双池整块空闲、碎片空洞及总量/占用镜像，供非阻塞清扫与 5 秒遥测在锁竞争时零阻塞回退。
 static LAST_TEX_LARGE_WHOLE: AtomicU64 = AtomicU64::new(0);
 static LAST_TEX_LARGE_FRAG: AtomicU64 = AtomicU64::new(0);
 static LAST_TEX_SMALL_WHOLE: AtomicU64 = AtomicU64::new(0);
 static LAST_TEX_SMALL_FRAG: AtomicU64 = AtomicU64::new(0);
+static LAST_TEX_LARGE_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LAST_TEX_LARGE_UNAVAIL: AtomicU64 = AtomicU64::new(0);
+static LAST_TEX_SMALL_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LAST_TEX_SMALL_UNAVAIL: AtomicU64 = AtomicU64::new(0);
+static LAST_STAGING_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn record_large_tex_room(whole: u64, frag: u64) {
@@ -790,6 +818,18 @@ fn record_large_tex_room(whole: u64, frag: u64) {
 fn record_small_tex_room(whole: u64, frag: u64) {
     LAST_TEX_SMALL_WHOLE.store(whole, Ordering::Relaxed);
     LAST_TEX_SMALL_FRAG.store(frag, Ordering::Relaxed);
+}
+
+#[inline]
+fn record_large_totals<B: Clone>(pool: &Pool<B>) {
+    LAST_TEX_LARGE_TOTAL.store(pool.total_bytes(), Ordering::Relaxed);
+    LAST_TEX_LARGE_UNAVAIL.store(pool.unavailable, Ordering::Relaxed);
+}
+
+#[inline]
+fn record_small_totals<B: Clone>(pool: &Pool<B>) {
+    LAST_TEX_SMALL_TOTAL.store(pool.total_bytes(), Ordering::Relaxed);
+    LAST_TEX_SMALL_UNAVAIL.store(pool.unavailable, Ordering::Relaxed);
 }
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -817,11 +857,49 @@ impl BlockFreeSnapshot {
 }
 
 /// Free bytes in existing texture blocks (64 MiB large + 16 MiB small), excluding
-/// reservations and pieces still resting after release.
+/// reservations and pieces still resting after release（非阻塞 `try_lock`，锁争用时读上次原子镜像，淘汰堆一律锁外析构）。
 pub(crate) fn texture_room() -> u64 {
     let t = now();
-    let large = lock(&TEXTURES).reusable_bytes(t);
-    let small = lock(&TEXTURES_SMALL).reusable_bytes(t);
+    let (large, drop_l) = match TEXTURES.try_lock() {
+        Ok(mut pool) => {
+            let r = pool.reusable_bytes(t);
+            record_large_totals(&pool);
+            (r, pool.take_evicted())
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut pool = e.into_inner();
+            let r = pool.reusable_bytes(t);
+            record_large_totals(&pool);
+            (r, pool.take_evicted())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => (
+            LAST_TEX_LARGE_TOTAL
+                .load(Ordering::Relaxed)
+                .saturating_sub(LAST_TEX_LARGE_UNAVAIL.load(Ordering::Relaxed)),
+            Vec::new(),
+        ),
+    };
+    drop(drop_l);
+    let (small, drop_s) = match TEXTURES_SMALL.try_lock() {
+        Ok(mut pool) => {
+            let r = pool.reusable_bytes(t);
+            record_small_totals(&pool);
+            (r, pool.take_evicted())
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut pool = e.into_inner();
+            let r = pool.reusable_bytes(t);
+            record_small_totals(&pool);
+            (r, pool.take_evicted())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => (
+            LAST_TEX_SMALL_TOTAL
+                .load(Ordering::Relaxed)
+                .saturating_sub(LAST_TEX_SMALL_UNAVAIL.load(Ordering::Relaxed)),
+            Vec::new(),
+        ),
+    };
+    drop(drop_s);
     large + small
 }
 
@@ -829,64 +907,80 @@ pub(crate) fn texture_room() -> u64 {
 /// into `(whole_spare_bytes, fragmented_free_bytes)`.
 pub(crate) fn spare_and_fragmented_room() -> (u64, u64) {
     let t = now();
-    let (lw, lf) = {
+    let ((lw, lf), drop_l) = {
         let mut pool = lock(&TEXTURES);
         pool.rested(t);
         let r = pool.spare_and_fragmented_room();
         record_large_tex_room(r.0, r.1);
-        r
+        record_large_totals(&pool);
+        (r, pool.take_evicted())
     };
-    let (sw, sf) = {
+    drop(drop_l);
+    let ((sw, sf), drop_s) = {
         let mut pool = lock(&TEXTURES_SMALL);
         pool.rested(t);
         let r = pool.spare_and_fragmented_room();
         record_small_tex_room(r.0, r.1);
-        r
+        record_small_totals(&pool);
+        (r, pool.take_evicted())
     };
+    drop(drop_s);
     (lw + sw, lf + sf)
 }
 
-/// 非阻塞采样大小双纹理池 `(整块空闲字节, 碎片空洞字节)`；先释大池锁再采小池锁，单锁竞争时各自回退上次缓存值。
+/// 非阻塞采样大小双纹理池 `(整块空闲字节, 碎片空洞字节)`；先释大池锁再采小池锁，单锁竞争时各自回退上次缓存值，淘汰堆一律锁外析构。
 pub(crate) fn try_spare_and_fragmented_room() -> (u64, u64) {
     let t = now();
-    let (lw, lf) = match TEXTURES.try_lock() {
+    let ((lw, lf), drop_l) = match TEXTURES.try_lock() {
         Ok(mut pool) => {
             pool.rested(t);
             let r = pool.spare_and_fragmented_room();
             record_large_tex_room(r.0, r.1);
-            r
+            record_large_totals(&pool);
+            (r, pool.take_evicted())
         }
         Err(std::sync::TryLockError::Poisoned(e)) => {
             let mut pool = e.into_inner();
             pool.rested(t);
             let r = pool.spare_and_fragmented_room();
             record_large_tex_room(r.0, r.1);
-            r
+            record_large_totals(&pool);
+            (r, pool.take_evicted())
         }
         Err(std::sync::TryLockError::WouldBlock) => (
-            LAST_TEX_LARGE_WHOLE.load(Ordering::Relaxed),
-            LAST_TEX_LARGE_FRAG.load(Ordering::Relaxed),
+            (
+                LAST_TEX_LARGE_WHOLE.load(Ordering::Relaxed),
+                LAST_TEX_LARGE_FRAG.load(Ordering::Relaxed),
+            ),
+            Vec::new(),
         ),
     };
-    let (sw, sf) = match TEXTURES_SMALL.try_lock() {
+    drop(drop_l);
+    let ((sw, sf), drop_s) = match TEXTURES_SMALL.try_lock() {
         Ok(mut pool) => {
             pool.rested(t);
             let r = pool.spare_and_fragmented_room();
             record_small_tex_room(r.0, r.1);
-            r
+            record_small_totals(&pool);
+            (r, pool.take_evicted())
         }
         Err(std::sync::TryLockError::Poisoned(e)) => {
             let mut pool = e.into_inner();
             pool.rested(t);
             let r = pool.spare_and_fragmented_room();
             record_small_tex_room(r.0, r.1);
-            r
+            record_small_totals(&pool);
+            (r, pool.take_evicted())
         }
         Err(std::sync::TryLockError::WouldBlock) => (
-            LAST_TEX_SMALL_WHOLE.load(Ordering::Relaxed),
-            LAST_TEX_SMALL_FRAG.load(Ordering::Relaxed),
+            (
+                LAST_TEX_SMALL_WHOLE.load(Ordering::Relaxed),
+                LAST_TEX_SMALL_FRAG.load(Ordering::Relaxed),
+            ),
+            Vec::new(),
         ),
     };
+    drop(drop_s);
     (lw + sw, lf + sf)
 }
 
@@ -918,18 +1012,22 @@ pub(crate) fn dual_pool_holes(large_size: u64, small_size: u64, alignment: u64) 
         return DualPoolHoles { large: false, small: false };
     }
     let t = now();
-    let large = {
+    let (large, drop_l) = {
         let ripe = Ripe::now();
         let mut pool = lock(&TEXTURES);
         pool.rested(t);
-        pool.has_non_empty_hole(large_size, alignment, ripe)
+        record_large_totals(&pool);
+        (pool.has_non_empty_hole(large_size, alignment, ripe), pool.take_evicted())
     };
-    let small = {
+    drop(drop_l);
+    let (small, drop_s) = {
         let ripe = Ripe::now_small();
         let mut pool = lock(&TEXTURES_SMALL);
         pool.rested(t);
-        pool.has_non_empty_hole(small_size, alignment, ripe)
+        record_small_totals(&pool);
+        (pool.has_non_empty_hole(small_size, alignment, ripe), pool.take_evicted())
     };
+    drop(drop_s);
     DualPoolHoles { large, small }
 }
 
@@ -953,6 +1051,7 @@ pub(crate) fn try_release_empty_blocks_from(release_small: bool) -> u64 {
         let res = pool.reclaim_empty_now(t);
         let (w, f) = pool.spare_and_fragmented_room();
         record_small_tex_room(w, f);
+        record_small_totals(&pool);
         res
     } else {
         let mut pool = match TEXTURES.try_lock() {
@@ -963,6 +1062,7 @@ pub(crate) fn try_release_empty_blocks_from(release_small: bool) -> u64 {
         let res = pool.reclaim_empty_now(t);
         let (w, f) = pool.spare_and_fragmented_room();
         record_large_tex_room(w, f);
+        record_large_totals(&pool);
         res
     };
     if !released.is_empty() {
@@ -976,41 +1076,130 @@ pub(crate) fn try_release_empty_blocks_from(release_small: bool) -> u64 {
 }
 
 /// Texture blocks (large + small) and the bytes their pieces hold (resting ones too),
-/// for the card census.
+/// for the card census（非阻塞 `try_lock`，争用时读上次原子镜像）。
 pub(crate) fn texture_fill() -> [u64; 2] {
-    let (lt, lu) = {
-        let pool = lock(&TEXTURES);
-        (pool.total_bytes(), pool.unavailable)
+    let (lt, lu) = match TEXTURES.try_lock() {
+        Ok(pool) => {
+            record_large_totals(&pool);
+            (pool.total_bytes(), pool.unavailable)
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let pool = e.into_inner();
+            record_large_totals(&pool);
+            (pool.total_bytes(), pool.unavailable)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => (
+            LAST_TEX_LARGE_TOTAL.load(Ordering::Relaxed),
+            LAST_TEX_LARGE_UNAVAIL.load(Ordering::Relaxed),
+        ),
     };
-    let (st, su) = {
-        let pool = lock(&TEXTURES_SMALL);
-        (pool.total_bytes(), pool.unavailable)
+    let (st, su) = match TEXTURES_SMALL.try_lock() {
+        Ok(pool) => {
+            record_small_totals(&pool);
+            (pool.total_bytes(), pool.unavailable)
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let pool = e.into_inner();
+            record_small_totals(&pool);
+            (pool.total_bytes(), pool.unavailable)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => (
+            LAST_TEX_SMALL_TOTAL.load(Ordering::Relaxed),
+            LAST_TEX_SMALL_UNAVAIL.load(Ordering::Relaxed),
+        ),
     };
     [lt + st, lu + su]
 }
 
-/// 返回大小双纹理池拆分遥测 `[大池总量MiB, 大池空闲MiB, 小池总量MiB, 小池空闲MiB]`（零锁嵌套）。
+/// 返回大小双纹理池拆分遥测 `[大池总量MiB, 大池空闲MiB, 小池总量MiB, 小池空闲MiB]`（非阻塞 `try_lock` + 锁外析构）。
 #[allow(dead_code)]
 pub(crate) fn texture_pool_split_mb() -> [u64; 4] {
     let t = now();
-    let (lt, lf) = {
-        let mut pool = lock(&TEXTURES);
-        let free = pool.reusable_bytes(t);
-        (pool.total_bytes() >> 20, free >> 20)
+    let ((lt, lf), drop_l) = match TEXTURES.try_lock() {
+        Ok(mut pool) => {
+            let free = pool.reusable_bytes(t);
+            let total = pool.total_bytes();
+            record_large_totals(&pool);
+            ((total >> 20, free >> 20), pool.take_evicted())
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut pool = e.into_inner();
+            let free = pool.reusable_bytes(t);
+            let total = pool.total_bytes();
+            record_large_totals(&pool);
+            ((total >> 20, free >> 20), pool.take_evicted())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let total = LAST_TEX_LARGE_TOTAL.load(Ordering::Relaxed);
+            let free = total.saturating_sub(LAST_TEX_LARGE_UNAVAIL.load(Ordering::Relaxed));
+            ((total >> 20, free >> 20), Vec::new())
+        }
     };
-    let (st, sf) = {
-        let mut pool = lock(&TEXTURES_SMALL);
-        let free = pool.reusable_bytes(t);
-        (pool.total_bytes() >> 20, free >> 20)
+    drop(drop_l);
+    let ((st, sf), drop_s) = match TEXTURES_SMALL.try_lock() {
+        Ok(mut pool) => {
+            let free = pool.reusable_bytes(t);
+            let total = pool.total_bytes();
+            record_small_totals(&pool);
+            ((total >> 20, free >> 20), pool.take_evicted())
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut pool = e.into_inner();
+            let free = pool.reusable_bytes(t);
+            let total = pool.total_bytes();
+            record_small_totals(&pool);
+            ((total >> 20, free >> 20), pool.take_evicted())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let total = LAST_TEX_SMALL_TOTAL.load(Ordering::Relaxed);
+            let free = total.saturating_sub(LAST_TEX_SMALL_UNAVAIL.load(Ordering::Relaxed));
+            ((total >> 20, free >> 20), Vec::new())
+        }
     };
+    drop(drop_s);
     [lt, lf, st, sf]
 }
 
-/// For the memory line: blocks of textures (large + small) and of staging buffers, in MiB.
+/// For the memory line: blocks of textures (large + small) and of staging buffers, in MiB（非阻塞 `try_lock`，遇争用读缓存镜像）。
 pub(crate) fn memory() -> [u64; 2] {
-    let large_bytes = lock(&TEXTURES).total_bytes();
-    let small_bytes = lock(&TEXTURES_SMALL).total_bytes();
-    let staging_bytes = lock(&STAGING).total_bytes();
+    let large_bytes = match TEXTURES.try_lock() {
+        Ok(pool) => {
+            record_large_totals(&pool);
+            pool.total_bytes()
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let pool = e.into_inner();
+            record_large_totals(&pool);
+            pool.total_bytes()
+        }
+        Err(std::sync::TryLockError::WouldBlock) => LAST_TEX_LARGE_TOTAL.load(Ordering::Relaxed),
+    };
+    let small_bytes = match TEXTURES_SMALL.try_lock() {
+        Ok(pool) => {
+            record_small_totals(&pool);
+            pool.total_bytes()
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let pool = e.into_inner();
+            record_small_totals(&pool);
+            pool.total_bytes()
+        }
+        Err(std::sync::TryLockError::WouldBlock) => LAST_TEX_SMALL_TOTAL.load(Ordering::Relaxed),
+    };
+    let staging_bytes = match STAGING.try_lock() {
+        Ok(pool) => {
+            let total = pool.total_bytes();
+            LAST_STAGING_TOTAL.store(total, Ordering::Relaxed);
+            total
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let pool = e.into_inner();
+            let total = pool.total_bytes();
+            LAST_STAGING_TOTAL.store(total, Ordering::Relaxed);
+            total
+        }
+        Err(std::sync::TryLockError::WouldBlock) => LAST_STAGING_TOTAL.load(Ordering::Relaxed),
+    };
     [(large_bytes + small_bytes) >> 20, staging_bytes >> 20]
 }
 
@@ -1062,47 +1251,52 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let mut pool = lock(&STAGING);
-    let current_blocks = pool.blocks() as u64;
-    let (piece, memory, again) = pool.take(bytes, 512, now(), || {
-        // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
-        // while commit is short; those a draw samples now still get one.)
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            crate::residency::note_staging_deferred();
-            return None;
-        }
-        let vmem = host.video_memory();
-        // `VICTORY_STAGING_BAR=1`: the block in the card's memory the CPU maps
-        // (resizable BAR) while the card is under 85 % of its budget, so that
-        // staging takes none of the PC's memory; else the PC's, as before.
-        let on_card = staging_bar()
-            && host.mapped_card_memory()
-            && vmem.is_none_or(|[budget, used, ..]| {
-                used + BLOCK <= budget / 100 * crate::residency::vram_policy().pool_reclaim_percent
-            });
-        if let Some((buffer, data)) = on_card.then(|| host.mapped_card_buffer(BLOCK, false)).flatten() {
-            crate::host::name(&buffer, || "staging of textures (a BAR block)".into());
-            return Some(Upload(buffer, data));
-        }
-        // Falling back to NON_LOCAL (system GPU memory): enforce ring cap and
-        // shared-segment headroom for speculative bindless textures so we never
-        // exhaust WDDM's 50%-of-RAM shared GPU segment.
-        if speculative && let Some([_, _, s_budget, s_used]) = vmem {
-            let cap = staging_nonlocal_cap_bytes(s_budget);
-            let at_ring_cap = (current_blocks + 1) * BLOCK > cap;
-            let over_shared = s_budget > 0 && u128::from(s_used + BLOCK) * 100 >= u128::from(s_budget) * 72;
-            if at_ring_cap || over_shared {
+    let (taken, evicted) = {
+        let mut pool = lock(&STAGING);
+        let current_blocks = pool.blocks() as u64;
+        let taken = pool.take(bytes, 512, now(), || {
+            // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
+            // while commit is short; those a draw samples now still get one.)
+            let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+            if speculative && !crate::residency::allow_staging_growth(false) {
                 crate::residency::note_staging_deferred();
                 return None;
             }
-        }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        STAGING_NONLOCAL.fetch_add(1, Ordering::Relaxed);
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
-    })?;
-    drop(pool);
+            let vmem = host.video_memory();
+            // `VICTORY_STAGING_BAR=1`: the block in the card's memory the CPU maps
+            // (resizable BAR) while the card is under 85 % of its budget, so that
+            // staging takes none of the PC's memory; else the PC's, as before.
+            let on_card = staging_bar()
+                && host.mapped_card_memory()
+                && vmem.is_none_or(|[budget, used, ..]| {
+                    used + BLOCK <= budget / 100 * crate::residency::vram_policy().pool_reclaim_percent
+                });
+            if let Some((buffer, data)) = on_card.then(|| host.mapped_card_buffer(BLOCK, false)).flatten() {
+                crate::host::name(&buffer, || "staging of textures (a BAR block)".into());
+                return Some(Upload(buffer, data));
+            }
+            // Falling back to NON_LOCAL (system GPU memory): enforce ring cap and
+            // shared-segment headroom for speculative bindless textures so we never
+            // exhaust WDDM's 50%-of-RAM shared GPU segment.
+            if speculative && let Some([_, _, s_budget, s_used]) = vmem {
+                let cap = staging_nonlocal_cap_bytes(s_budget);
+                let at_ring_cap = (current_blocks + 1) * BLOCK > cap;
+                let over_shared = s_budget > 0 && u128::from(s_used + BLOCK) * 100 >= u128::from(s_budget) * 72;
+                if at_ring_cap || over_shared {
+                    crate::residency::note_staging_deferred();
+                    return None;
+                }
+            }
+            let (buffer, data) = host.upload_buffer(BLOCK)?;
+            STAGING_NONLOCAL.fetch_add(1, Ordering::Relaxed);
+            crate::host::name(&buffer, || "staging of textures (a block)".into());
+            Some(Upload(buffer, data))
+        });
+        LAST_STAGING_TOTAL.store(pool.total_bytes(), Ordering::Relaxed);
+        (taken, pool.take_evicted())
+    };
+    drop(evicted);
+    let (piece, memory, again) = taken?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -1464,9 +1658,9 @@ pub(crate) unsafe fn texture_in_block(
         (&TEXTURES, BLOCK, Ripe::now())
     };
     let now_ms = now();
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = if crate::resource::allow_new_texture_heap_lately() {
-        lock(pool_mutex).take_ripe(size, align, now_ms, ripe, || {
+    let (taken, evicted) = if crate::resource::allow_new_texture_heap_lately() {
+        let mut pool = lock(pool_mutex);
+        let taken = pool.take_ripe(size, align, now_ms, ripe, || {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: block_size,
                 Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1486,17 +1680,34 @@ pub(crate) unsafe fn texture_in_block(
                 return None;
             }
             heap
-        })?
+        });
+        if is_small {
+            record_small_totals(&pool);
+        } else {
+            record_large_totals(&pool);
+        }
+        (taken, pool.take_evicted())
     } else {
         // 黄金不变量：高压空洞复用态下严格仅在本池查找现有非空块空洞，绝不让小纹理跨池写入 64 MiB 大块。
-        let taken = lock(pool_mutex).take_existing_non_empty(size, align, now_ms, ripe);
-        match taken {
-            Some(hit) => hit,
-            None => {
+        let mut pool = lock(pool_mutex);
+        let taken = pool.take_existing_non_empty(size, align, now_ms, ripe);
+        if is_small {
+            record_small_totals(&pool);
+        } else {
+            record_large_totals(&pool);
+        }
+        (taken, pool.take_evicted())
+    };
+    drop(evicted);
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (piece, heap, again) = match taken {
+        Some(hit) => hit,
+        None => {
+            if !crate::resource::allow_new_texture_heap_lately() {
                 // 必须在释放 `pool_mutex` 后再通知 `resource`（后者可能非阻塞尝试释放另一侧池的整空块），杜绝锁序环。
                 crate::resource::note_pool_hole_miss(is_small);
-                return None;
             }
+            return None;
         }
     };
     let mut made: Option<ID3D12Resource> = None;

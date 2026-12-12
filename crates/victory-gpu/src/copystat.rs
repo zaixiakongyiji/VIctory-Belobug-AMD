@@ -606,19 +606,12 @@ fn system_memory() -> (u64, u64) {
 
 /// Every how many memory lines (one each 5 s) the address space is walked
 /// for the memory map line ([`log_memory_map`]): `VICTORY_MEMORY_MAP=<n>`,
-/// 60 if unset (about every 5 minutes; 6 before), `0` leaves the walk out.
-/// (This module is in diagnostics builds only.)
-///
-/// The walk asks Windows about every region, 250,000 of them in a street
-/// (0.9 s), and its questions hold the process's memory map: the submitting
-/// thread's write-watch askings and the title's faults wait meanwhile (run
-/// lane2-0: two askings of 11 and 13 ms, each ending with one of the walk's
-/// questions).
+/// 默认关闭（`0`），仅显式设为正整数时按周期后台扫描，避免 `VirtualQuery` 全进程地址空间锁竞争。
 fn memory_map() -> u64 {
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| match std::env::var("VICTORY_MEMORY_MAP") {
-        Ok(v) => v.trim().parse().unwrap_or(60),
-        Err(_) => 60,
+        Ok(v) => v.trim().parse().unwrap_or(0),
+        Err(_) => 0,
     })
 }
 
@@ -844,6 +837,13 @@ fn log_memory() {
     let every = memory_map();
     if every > 0 && LINES.fetch_add(1, Relaxed) % every == every - 1 && !WALKING.swap(true, Relaxed) {
         let walk = std::thread::Builder::new().name("victory-memory-map".into()).spawn(|| {
+            // 后台地址空间遍历降为 BELOW_NORMAL，不抢占渲染与提交线程时间片。
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                );
+            }
             log_memory_map();
             WALKING.store(false, Relaxed);
         });
@@ -1363,11 +1363,19 @@ pub(crate) fn log(frames: f64) {
     // recording thread did.
     static CPU: Mutex<(u64, u64)> = Mutex::new((0, 0));
     let (user, kernel) = process_times();
-    let (user, kernel) = {
-        let mut last = CPU.lock().unwrap_or_else(|e| e.into_inner());
-        let spent = (user.saturating_sub(last.0), kernel.saturating_sub(last.1));
-        *last = (user, kernel);
-        (spent.0 as f64 / 1e3 / frames, spent.1 as f64 / 1e3 / frames)
+    let (user, kernel) = match CPU.try_lock() {
+        Ok(mut last) => {
+            let spent = (user.saturating_sub(last.0), kernel.saturating_sub(last.1));
+            *last = (user, kernel);
+            (spent.0 as f64 / 1e3 / frames, spent.1 as f64 / 1e3 / frames)
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut last = e.into_inner();
+            let spent = (user.saturating_sub(last.0), kernel.saturating_sub(last.1));
+            *last = (user, kernel);
+            (spent.0 as f64 / 1e3 / frames, spent.1 as f64 / 1e3 / frames)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => (0.0, 0.0),
     };
     tracing::info!(
         rendered_frames = counted,
@@ -1396,8 +1404,12 @@ pub(crate) fn log(frames: f64) {
         c[C::HostListNs as usize] / 1e6,
         c[C::PartsTogether as usize],
     );
-    // What is copied whole, largest first: memory nobody tells us about.
-    let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // What is copied whole, largest first: memory nobody tells us about（非阻塞 try_lock，遇争用顺延至下一 5s 周期）.
+    let whole = match WHOLE.try_lock() {
+        Ok(mut guard) => guard.take(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().take(),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
     let mut whole: Vec<_> = whole.into_iter().flatten().collect();
     whole.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
     tracing::info!(
@@ -1416,7 +1428,11 @@ pub(crate) fn log(frames: f64) {
     // The waiting for the card: many short waits or a few long ones, how
     // much of it is for submissions the title gets nothing back from, and
     // the longest one.
-    let longest = std::mem::take(&mut *LONGEST.lock().unwrap_or_else(|e| e.into_inner()));
+    let longest = match LONGEST.try_lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => std::mem::take(&mut *e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => (0, String::new()),
+    };
     tracing::info!(
         "  waiting for the card per frame: {:.1} submissions under 2 ms ({:.1} ms), {:.1} of 2-8 ms \
          ({:.1} ms), {:.1} of 8-32 ms ({:.1} ms), {:.1} longer ({:.1} ms); {:.1} submissions hand \
@@ -1435,7 +1451,11 @@ pub(crate) fn log(frames: f64) {
         longest.0 as f64 / 1e3,
         longest.1
     );
-    let by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let by = match WAITS_BY_WORK.try_lock() {
+        Ok(mut guard) => guard.take(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().take(),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
     for (what, (n, us)) in by.into_iter().take(12) {
@@ -1448,7 +1468,13 @@ pub(crate) fn log(frames: f64) {
     }
     // The lists of a timing run by kind: the title's, what of their time
     // their commands account for, and ours.
-    let (timed, least) = std::mem::replace(&mut *LISTS_TIMED.lock().unwrap_or_else(|e| e.into_inner()), ([[0; 3]; 5], u64::MAX));
+    let (timed, least) = match LISTS_TIMED.try_lock() {
+        Ok(mut guard) => std::mem::replace(&mut *guard, ([[0; 3]; 5], u64::MAX)),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            std::mem::replace(&mut *e.into_inner(), ([[0; 3]; 5], u64::MAX))
+        }
+        Err(std::sync::TryLockError::WouldBlock) => ([[0; 3]; 5], u64::MAX),
+    };
     if timed.iter().any(|t| t[0] > 0) {
         let per = |us: u64| us as f64 / 1e3 / frames;
         let n = |c: u64| c as f64 / frames;
@@ -1479,7 +1505,11 @@ pub(crate) fn log(frames: f64) {
             if least == u64::MAX { 0.0 } else { per(least * lists) },
         );
     }
-    let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let by = match COMMANDS_BY_WORK.try_lock() {
+        Ok(mut guard) => guard.take(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().take(),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
     // All of them together, and by their first word: the forty lines below
@@ -1525,7 +1555,11 @@ pub(crate) fn log(frames: f64) {
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
-    let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let compared = match COMPARED.try_lock() {
+        Ok(mut guard) => guard.take(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().take(),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
     let mut compared: Vec<_> = compared.into_iter().flatten().collect();
     compared.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
     tracing::info!("  compared after submissions: {} ranges; the largest follow", compared.len());
@@ -1537,7 +1571,11 @@ pub(crate) fn log(frames: f64) {
             written as f64 / 1e6 / frames
         );
     }
-    let mut submitters = std::mem::take(&mut *SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut submitters = match SUBMITTERS.try_lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => std::mem::take(&mut *e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+    };
     submitters.sort_by_key(|s| std::cmp::Reverse(s.1.submissions));
     for (id, s) in submitters.into_iter().take(4) {
         let per = |v: u64| v as f64 / 1e3 / frames;
@@ -1555,7 +1593,11 @@ pub(crate) fn log(frames: f64) {
             per(s.lock),
         );
     }
-    let mut recorders = std::mem::take(&mut *RECORDERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut recorders = match RECORDERS.try_lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => std::mem::take(&mut *e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+    };
     recorders.sort_by_key(|r| std::cmp::Reverse(r.1));
     let busiest: Vec<String> = recorders
         .iter()
@@ -1566,24 +1608,32 @@ pub(crate) fn log(frames: f64) {
     log_memory();
     #[cfg(feature = "diagnostics")]
     crate::watch::alone_line(frames);
-    let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let ranges = match RANGES.try_lock() {
+        Ok(mut guard) => guard.take(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().take(),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
-    // The kind of memory of each range, asked once per address: a question
-    // walks the page tables to the end of the pages alike, up to 10 ms in
-    // the title's heaps, and holds the memory map meanwhile (run lane2-0:
-    // 10 ms on the submitting thread, when this ran there). A line may name
-    // the kind an address had when first seen.
+    // The kind of memory of each range, asked once per address: 严格在 `KINDS` 锁外调用 `VirtualQuery`。
     static KINDS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-        let known = KINDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&src).copied();
+        let known = match KINDS.try_lock() {
+            Ok(mut guard) => guard.get_or_insert_with(HashMap::new).get(&src).copied(),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                e.into_inner().get_or_insert_with(HashMap::new).get(&src).copied()
+            }
+            Err(std::sync::TryLockError::WouldBlock) => Some(0),
+        };
         let kind = known.unwrap_or_else(|| {
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a valid out pointer of the right size.
             unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
-            KINDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(src, info.Type);
+            if let Ok(mut guard) = KINDS.try_lock() {
+                guard.get_or_insert_with(HashMap::new).insert(src, info.Type);
+            }
             info.Type
         });
         tracing::info!(

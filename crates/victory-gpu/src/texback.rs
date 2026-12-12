@@ -224,12 +224,19 @@ fn recycle(size: u64, buffer: ID3D12Resource) {
     if !pooled(size) {
         return;
     }
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let charge = size.next_multiple_of(65536);
-    if pool.bytes.saturating_add(charge) <= pool_cap() {
-        pool.bytes = pool.bytes.saturating_add(charge);
-        pool.by_size.entry(size).or_default().push(buffer);
-    }
+    let overflow = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let charge = size.next_multiple_of(65536);
+        if pool.bytes.saturating_add(charge) <= pool_cap() {
+            pool.bytes = pool.bytes.saturating_add(charge);
+            pool.by_size.entry(size).or_default().push(buffer);
+            None
+        } else {
+            Some(buffer)
+        }
+    };
+    // 超额回读缓冲在释放 `POOL` 锁后析构，避免持锁触发驱动 COM 释放阻塞。
+    drop(overflow);
 }
 
 static WAITING: Mutex<Vec<Back>> = Mutex::new(Vec::new());
@@ -446,7 +453,24 @@ pub(crate) fn land(backs: Vec<Back>) {
     flush();
 }
 
+/// 校验一组客体内存半开区间 `[at, end)` 是否两两互不重叠；
+/// 仅当全部目标地址互不相交时才允许并行写回，避免跨 `owner` 别名纹理并发覆写撕裂或新旧帧乱序。
+fn ranges_disjoint<T>(items: &[T], mut range_of: impl FnMut(&T) -> (usize, usize)) -> bool {
+    for i in 0..items.len() {
+        let (a_start, a_end) = range_of(&items[i]);
+        for item in &items[i + 1..] {
+            let (b_start, b_end) = range_of(item);
+            if a_start < b_end && b_start < a_end {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Tiles all queued completed readbacks into title memory and recycles their buffers.
+/// 当批量存在多个目标客体地址两两互不重叠的已完成纹理回读时，复用 `land::each` 并行执行 `layout.tile` + `copy_mapped`；
+/// 若存在任意跨 `owner` 区间重叠则严格按入队顺序串行写回，保证新旧帧顺序与内存一致性。
 pub(crate) fn flush() {
     if !WAITS.load(Ordering::Acquire) {
         return;
@@ -456,8 +480,14 @@ pub(crate) fn flush() {
         WAITS.store(false, Ordering::Release);
         std::mem::take(&mut *waiting)
     };
+    if backs.len() > 1 && ranges_disjoint(&backs, Back::range) {
+        crate::land::each(backs.len(), &|i| put(&backs[i]));
+    } else {
+        for back in &backs {
+            put(back);
+        }
+    }
     for back in backs {
-        put(&back);
         recycle(back.size, back.buffer);
     }
 }
@@ -653,5 +683,17 @@ mod tests {
         // Invalidating matching entries clears both entries and byte count.
         kept.retain_by(|owner, _, _| owner != 3);
         assert_eq!(kept.bytes, 0);
+    }
+
+    #[test]
+    fn ranges_disjoint_detects_cross_owner_overlap_and_allows_adjacent_or_disjoint() {
+        let id = |r: &(usize, usize)| *r;
+        assert!(ranges_disjoint(&[], id));
+        assert!(ranges_disjoint(&[(0x1000, 0x2000)], id));
+        // 首尾相接但不相交：允许并行。
+        assert!(ranges_disjoint(&[(0x1000, 0x2000), (0x2000, 0x3000), (0x5000, 0x6000)], id));
+        // 跨 owner 部分重叠或完全重合：必须退回串行按序写回。
+        assert!(!ranges_disjoint(&[(0x1000, 0x3000), (0x2800, 0x4000)], id));
+        assert!(!ranges_disjoint(&[(0x1000, 0x2000), (0x4000, 0x5000), (0x1000, 0x2000)], id));
     }
 }

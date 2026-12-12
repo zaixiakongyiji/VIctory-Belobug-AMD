@@ -109,6 +109,14 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
     let thread = std::thread::Builder::new()
         .name("victory-card-awake".into())
         .spawn(move || {
+            // 显卡保活为低优后台循环，降为 BELOW_NORMAL 避免与渲染/提交关键线程争抢时间片。
+            // SAFETY: Win32 当前线程优先级设置，失败静默忽略。
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                );
+            }
             if let Err(e) = run(&device, &wanted, &ended) {
                 tracing::warn!(error = %e, "the card is not kept awake");
             }

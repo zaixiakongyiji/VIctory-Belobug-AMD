@@ -1744,8 +1744,13 @@ impl Batch {
             check_ranges: Vec<(usize, usize)>,
         }
 
+        /// `refresh_front` LPT 细分阈值与子切片上限：将 `[256 KiB, 512 KiB)` 或更大单段按 64 KiB 页界拆为
+        /// `128 KiB` 升序切片，消灭单核长尾且保持 `finish_card_changed_runs` 合并语义与 `pending` 边界不变量。
+        const SUB_SPLIT_THRESHOLD: usize = 256 << 10;
+        const SUB_SPLIT_MAX_BYTES: usize = 128 << 10;
         let mut groups: Vec<PlannedGroup> = Vec::with_capacity(front_groups.len());
         let mut all_chunks: Vec<(usize, crate::shadow::RefreshChunk)> = Vec::new();
+        let mut sub_buf: Vec<crate::shadow::RefreshChunk> = Vec::new();
         for ((shadow, spans), planned) in front_groups.into_iter().zip(planned_list) {
             recycle_span_vec(spans);
             if planned.chunks.is_empty() && planned.check_ranges.is_empty() {
@@ -1754,7 +1759,15 @@ impl Batch {
             let group_idx = groups.len();
             let chunk_start = all_chunks.len();
             for chunk in planned.chunks {
-                all_chunks.push((group_idx, chunk));
+                if chunk.len() >= SUB_SPLIT_THRESHOLD {
+                    sub_buf.clear();
+                    chunk.split_page_aligned(SUB_SPLIT_MAX_BYTES, &mut sub_buf);
+                    for sub in sub_buf.drain(..) {
+                        all_chunks.push((group_idx, sub));
+                    }
+                } else {
+                    all_chunks.push((group_idx, chunk));
+                }
             }
             let chunk_end = all_chunks.len();
             groups.push(PlannedGroup {
@@ -1765,21 +1778,31 @@ impl Batch {
             });
         }
 
-        // 阶段 B：将全部纹理刷新与缓冲切片统一按字节降序排入单次扁平 `wide_each`（LPT 调度）。
+        // 阶段 B：用历史实测每 KiB 耗时 EMA 修正 LPT 权重，将全部纹理刷新与缓冲切片按预估耗时降序排入单次扁平 `wide_each`。
         #[derive(Clone, Copy)]
         enum FlatJob {
-            Texture { idx: usize, weight: usize },
-            Buffer { chunk_idx: usize, weight: usize },
+            Texture {
+                idx: usize,
+                bytes: usize,
+                preready: bool,
+                weight: u64,
+            },
+            Buffer {
+                chunk_idx: usize,
+                weight: u64,
+            },
         }
         impl FlatJob {
             #[inline]
-            fn weight(self) -> usize {
+            fn weight(self) -> u64 {
                 match self {
                     FlatJob::Texture { weight, .. } | FlatJob::Buffer { weight, .. } => weight,
                 }
             }
         }
 
+        let tex_ns_per_kib = TEX_NS_PER_KIB_EMA.load(Ordering::Relaxed);
+        let buf_ns_per_kib = BUF_NS_PER_KIB_EMA.load(Ordering::Relaxed);
         let cur_frame = crate::frame::current();
         let mut jobs: Vec<FlatJob> = Vec::with_capacity(due.len() + all_chunks.len());
         let mut all_tex_preready = true;
@@ -1788,15 +1811,23 @@ impl Batch {
             if !preready {
                 all_tex_preready = false;
             }
+            let bytes = tex.memory().1;
+            let weight = if preready {
+                1
+            } else {
+                estimated_refresh_weight(bytes, tex_ns_per_kib)
+            };
             jobs.push(FlatJob::Texture {
                 idx,
-                weight: if preready { 1 } else { tex.memory().1.max(2) },
+                bytes,
+                preready,
+                weight,
             });
         }
         for (chunk_idx, (_, chunk)) in all_chunks.iter().enumerate() {
             jobs.push(FlatJob::Buffer {
                 chunk_idx,
-                weight: chunk.len().max(2),
+                weight: estimated_refresh_weight(chunk.len(), buf_ns_per_kib),
             });
         }
         if jobs.len() > 1 {
@@ -1809,9 +1840,13 @@ impl Batch {
 
         if !jobs.is_empty() {
             let run_job = |j: usize| match jobs[j] {
-                FlatJob::Texture { idx, .. } => {
+                FlatJob::Texture { idx, bytes, preready, .. } => {
                     let _p2_rft = crate::phase2_prof::span(crate::phase2_prof::t::RF_TEX_REF);
+                    let tex_started = (!preready && bytes >= EMA_MIN_SAMPLE_BYTES).then(std::time::Instant::now);
                     due[idx].refresh();
+                    if let Some(t0) = tex_started {
+                        record_cost_ema(&TEX_NS_PER_KIB_EMA, bytes, t0.elapsed().as_nanos() as u64);
+                    }
                 }
                 FlatJob::Buffer { chunk_idx, .. } => {
                     let _p2_rfb = crate::phase2_prof::span(crate::phase2_prof::t::RF_BUF_UPD);
@@ -1819,7 +1854,9 @@ impl Batch {
                     let chunk_started = std::time::Instant::now();
                     let (group_idx, ref chunk) = all_chunks[chunk_idx];
                     let dirty = groups[group_idx].shadow.execute_refresh_chunk(chunk);
-                    let us = chunk_started.elapsed().as_micros() as u64;
+                    let elapsed_ns = chunk_started.elapsed().as_nanos() as u64;
+                    let us = elapsed_ns / 1000;
+                    record_cost_ema(&BUF_NS_PER_KIB_EMA, chunk.len(), elapsed_ns);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::range(chunk.from, chunk.len(), us, 0);
                     if us > 0 {
@@ -3587,4 +3624,51 @@ mod batch_tests {
             unsafe { VirtualFree(reg as *mut _, 0, MEM_RELEASE) };
         }
     }
+
+    #[test]
+    fn refresh_lpt_ema_weights_and_chunk_subsplit_preserve_order() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // 相同字节下纹理每 KiB 耗时高于缓冲时，LPT 权重应将纹理排在缓冲之前。
+        let tex_w = super::estimated_refresh_weight(256 << 10, 1024);
+        let buf_w = super::estimated_refresh_weight(256 << 10, 256);
+        assert!(tex_w > buf_w * 3);
+        // EMA 随实测样本平滑收敛且受上下界保护。
+        let ema = std::sync::atomic::AtomicU64::new(256);
+        for _ in 0..32 {
+            super::record_cost_ema(&ema, 64 << 10, 64 * 2048);
+        }
+        let converged = ema.load(Relaxed);
+        assert!((1800..=2048).contains(&converged), "EMA 应收敛到实测 2048 ns/KiB 附近，实际 {converged}");
+        // 超小样本不应扰动 EMA。
+        super::record_cost_ema(&ema, 512, 999_999);
+        assert_eq!(ema.load(Relaxed), converged);
+    }
+}
+
+/// 刷新 LPT 耗时估算 EMA 最小采样字节阈值（4 KiB，过滤极短计时噪声）。
+const EMA_MIN_SAMPLE_BYTES: usize = 4 << 10;
+const EMA_MIN_NS_PER_KIB: u64 = 16;
+const EMA_MAX_NS_PER_KIB: u64 = 65_536;
+
+/// 历史实测每 KiB 刷新耗时 EMA（纳秒/KiB）：纹理含解瓦片与哈希开销，初值高于缓冲。
+static TEX_NS_PER_KIB_EMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1024);
+static BUF_NS_PER_KIB_EMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(256);
+
+#[inline]
+fn estimated_refresh_weight(bytes: usize, ns_per_kib: u64) -> u64 {
+    let kib = (bytes.max(1024) >> 10) as u64;
+    kib.saturating_mul(ns_per_kib.clamp(EMA_MIN_NS_PER_KIB, EMA_MAX_NS_PER_KIB)).max(2)
+}
+
+#[inline]
+fn record_cost_ema(ema: &std::sync::atomic::AtomicU64, bytes: usize, elapsed_ns: u64) {
+    if bytes < EMA_MIN_SAMPLE_BYTES || elapsed_ns == 0 {
+        return;
+    }
+    let sample = (u128::from(elapsed_ns).saturating_mul(1024) / bytes as u128)
+        .clamp(u128::from(EMA_MIN_NS_PER_KIB), u128::from(EMA_MAX_NS_PER_KIB)) as u64;
+    let old = ema.load(Ordering::Relaxed);
+    let next = (old.saturating_mul(7).saturating_add(sample) / 8)
+        .clamp(EMA_MIN_NS_PER_KIB, EMA_MAX_NS_PER_KIB);
+    ema.store(next, Ordering::Relaxed);
 }

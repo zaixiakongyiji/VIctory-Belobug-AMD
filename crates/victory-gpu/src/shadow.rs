@@ -770,6 +770,8 @@ pub(crate) fn card_room_kept_for(vram_budget: Option<u64>) -> u64 {
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// 活跃已登记显存副本数镜像（`register_carded` 增、`Shadow::drop` 减，供 5s `card_stats()` O(1) 零锁读取）。
+static CARDED_LIVE: AtomicU64 = AtomicU64::new(0);
 /// Subset of [`CARDED`] that actually received dirty ranges since the last
 /// [`card_dirty`] drain, avoiding an O(4,900+) `Weak::upgrade` scan on every
 /// submission.
@@ -779,7 +781,9 @@ static DIRTY_CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new()
 /// its `self_weak` handle for O(dirty) tracking.
 fn register_carded(shadow: &Arc<Shadow>) {
     let weak = Arc::downgrade(shadow);
-    let _ = shadow.self_weak.set(weak.clone());
+    if shadow.self_weak.set(weak.clone()).is_ok() {
+        CARDED_LIVE.fetch_add(1, Ordering::Relaxed);
+    }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     // Lazily prune dead weak entries when the vec grows large.
     if carded.len() >= 1024 && carded.len().is_multiple_of(512) {
@@ -823,13 +827,13 @@ pub(crate) fn live_span_bytes() -> u64 {
 }
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
-/// bytes and their "before" twins' bytes.
+/// bytes and their "before" twins' bytes（100% 零锁原子读取）。
 pub(crate) fn card_stats() -> [u64; 10] {
     let mut out = [0u64; 10];
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED_LIVE.load(Ordering::Relaxed);
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -846,7 +850,11 @@ pub(crate) fn card_census() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_CENSUS").is_some_and(|v| v == "1")) {
         return;
     }
-    let live: Vec<Arc<Shadow>> = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
+    let Ok(carded) = CARDED.try_lock() else {
+        return;
+    };
+    let live: Vec<Arc<Shadow>> = carded.iter().filter_map(std::sync::Weak::upgrade).collect();
+    drop(carded);
     let mut out = String::new();
     for window in [false, true] {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -2073,6 +2081,9 @@ mod relay_tests {
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// 快照复用池条目数与预留字节数原子镜像（在 `POOL` 锁内维护，供 `shadow::memory()` 零锁读取）。
+static POOL_LEN: AtomicU64 = AtomicU64::new(0);
+static POOL_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
@@ -2088,7 +2099,14 @@ fn pooled(n: usize) -> Vec<u8> {
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
     let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
+        Some(i) => {
+            let taken = pool.swap_remove(i);
+            POOL_LEN.store(pool.len() as u64, Ordering::Relaxed);
+            let _ = POOL_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(taken.capacity() as u64))
+            });
+            taken
+        }
         None => Vec::with_capacity(n),
     };
     v.clear();
@@ -2127,12 +2145,20 @@ fn give_back(v: Vec<u8>) {
     }
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept_count);
+    let kept_bytes: u64 = pool.iter().map(|buf| buf.capacity() as u64).sum();
+    POOL_LEN.store(pool.len() as u64, Ordering::Relaxed);
+    POOL_BYTES.store(kept_bytes, Ordering::Relaxed);
     drop(pool);
     drop(gone);
 }
 
 pub(crate) fn trim_snapshots() {
-    let gone = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        POOL_LEN.store(0, Ordering::Relaxed);
+        POOL_BYTES.store(0, Ordering::Relaxed);
+        std::mem::take(&mut *pool)
+    };
     drop(gone);
 }
 
@@ -2299,8 +2325,8 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`]: (hazza) `VICTORY_WIDE_THREADS=<n>` (1-15), else three
-/// quarters of the logical processors, 2 to 6.
+/// How many threads are kept for [`wide`]: `VICTORY_WIDE_THREADS=<n>` (1-15)；
+/// 8C/16T 及以下逻辑核默认收敛为 3（含调用线程共 4 并发），消除与主渲染/薄列表争核；更高核数沿用 3/4 上限 6。
 fn wide_threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -2308,7 +2334,10 @@ fn wide_threads() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| (1..=15).contains(n))
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| (n.get() * 3) / 4).clamp(2, 6))
+            .unwrap_or_else(|| {
+                let cpus = std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get);
+                if cpus <= 16 { 3 } else { (cpus * 3 / 4).clamp(4, 6) }
+            })
     })
 }
 
@@ -4072,6 +4101,11 @@ pub(crate) fn live_stats() -> (u64, u64, u64) {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if self.self_weak.get().is_some() {
+            let _ = CARDED_LIVE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -4434,11 +4468,12 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    for_each_loose_shard_read(|loose| {
+    for_each_loose_shard_try_read(|loose| {
         for s in loose.values() {
-            let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
-            let pages = copied.pages.iter().filter(|&&at| at != 0).count() as u64;
-            out[0] += (pages * PAGE as u64).min(s.len);
+            if let Ok(copied) = s.copied.try_lock() {
+                let pages = copied.pages.iter().filter(|&&at| at != 0).count() as u64;
+                out[0] += (pages * PAGE as u64).min(s.len);
+            }
             if crate::host::references(&s.buffer) > 1 {
                 out[1] += 1;
                 out[2] += s.len;
@@ -4805,26 +4840,32 @@ fn evict_loose_shard_locked(
 
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
-/// buffers kept for reuse and the bytes they reserve.
+/// buffers kept for reuse and the bytes they reserve（非阻塞 `try_read` + 原子镜像，零阻塞 5s 遥测）。
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
+    static LAST_LOOSE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let (windows, window_bytes) = {
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let mut bytes: u64 = 0;
-        for_each_loose_shard_read(|loose| {
+        let complete = for_each_loose_shard_try_read(|loose| {
             bytes += loose
                 .values()
                 .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
                 .map(|s| s.len)
                 .sum::<u64>();
         });
-        (seen.len() as u64, bytes)
+        if complete {
+            let count = seen.len() as u64;
+            LAST_LOOSE[0].store(count, Ordering::Relaxed);
+            LAST_LOOSE[1].store(bytes, Ordering::Relaxed);
+            (count, bytes)
+        } else {
+            (LAST_LOOSE[0].load(Ordering::Relaxed), LAST_LOOSE[1].load(Ordering::Relaxed))
+        }
     };
-    let (kept, kept_bytes) = {
-        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
-    };
+    let kept = POOL_LEN.load(Ordering::Relaxed);
+    let kept_bytes = POOL_BYTES.load(Ordering::Relaxed);
     [
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed),
@@ -4861,6 +4902,26 @@ impl RefreshChunk {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.to - self.from
+    }
+
+    /// 将超大脏切片按 64 KiB 页边界拆分为长度不超过 `max_bytes` 的严格升序互斥子切片，
+    /// 严格维持原 `[self.from, self.to)` 边界（绝不跨越 `pending` 写区），供 `refresh_front` 做细粒度 LPT 负载均衡。
+    pub(crate) fn split_page_aligned(self, max_bytes: usize, out: &mut Vec<RefreshChunk>) {
+        if self.len() <= max_bytes || max_bytes < PAGE {
+            out.push(self);
+            return;
+        }
+        let step = (max_bytes / PAGE) * PAGE;
+        let mut at = self.from;
+        while at < self.to {
+            let next = ((at / PAGE) * PAGE + step).min(self.to);
+            out.push(RefreshChunk {
+                from: at,
+                to: next,
+                kind: self.kind,
+            });
+            at = next;
+        }
     }
 }
 
@@ -9381,6 +9442,20 @@ fn for_each_loose_shard_read(mut f: impl FnMut(&BTreeMap<(u64, u64), Arc<Shadow>
     }
 }
 
+/// 非阻塞逐片尝试只读遍历全部 `LOOSE` 窗口，返回是否全部分片均无争用完成（供 5s 统计线程零阻塞读取）。
+#[cfg(feature = "diagnostics")]
+fn for_each_loose_shard_try_read(mut f: impl FnMut(&BTreeMap<(u64, u64), Arc<Shadow>>)) -> bool {
+    let mut complete = true;
+    for shard in &LOOSE_SHARDS {
+        match shard.try_read() {
+            Ok(map) => f(&map),
+            Err(std::sync::TryLockError::Poisoned(e)) => f(&e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => complete = false,
+        }
+    }
+    complete
+}
+
 /// 读取指定标题地址所在分片的缓冲/窗口失效代计数 `(exact_epoch, shard_epoch, loose_epoch)`，
 /// 供跨帧描述符缓存（`ListViews` / `FreshTable` / `DirectSrvCache`）零锁校验缓冲视图是否仍有效。
 /// 完整覆盖全部 5 条 `Shadow::invalidate()` 路径（`exact`/`register`/`unregister`/`in_place_let_go`/`let_go_idle`），
@@ -9628,6 +9703,8 @@ static EXACT_TICK: AtomicU64 = AtomicU64::new(0);
 static EXACT_SWEEP_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Since the last frame line: askings for such copies, and copies made.
+/// `EXACT` 活跃条目数原子镜像（在写锁内同步，供 `exact_line()` 零锁读取）。
+static EXACT_LEN: AtomicU64 = AtomicU64::new(0);
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// 计算 `EXACT` 表的下一次线性清扫阈值：每次增量不超过 128 条（避免 2× 翻倍囤积上千条环形视图，
@@ -9721,9 +9798,11 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let evicted = if map.len() >= EXACT_SWEEP_AT.load(Ordering::Relaxed).max(MANY) {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
-        sweep_exact_locked(&mut map, now, LATELY, MANY, |shadow| {
+        let out = sweep_exact_locked(&mut map, now, LATELY, MANY, |shadow| {
             Arc::strong_count(shadow) == 1 && crate::host::references(&shadow.buffer) == 1
-        })
+        });
+        EXACT_LEN.store(map.len() as u64, Ordering::Relaxed);
+        out
     } else {
         Vec::new()
     };
@@ -9748,6 +9827,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             theirs.clone()
         } else {
             map.insert((address, len), (shadow.clone(), AtomicU64::new(now)));
+            EXACT_LEN.store(map.len() as u64, Ordering::Relaxed);
             EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
             OWN_MADE.fetch_add(1, Ordering::Relaxed);
             shadow
@@ -9769,7 +9849,7 @@ pub(crate) fn exact_line(frames: f64) {
     if asked == 0 {
         return;
     }
-    let kept = EXACT.read().unwrap_or_else(|e| e.into_inner()).len();
+    let kept = EXACT_LEN.load(Ordering::Relaxed);
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
          {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",

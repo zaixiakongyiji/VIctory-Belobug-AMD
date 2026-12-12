@@ -1301,6 +1301,18 @@ struct Hosted {
     /// 记录短跳过冷却截止时间（`now_ms + PINNED_SWEEP_COOLDOWN_MS`），冷却期内阶段一零锁跳过；
     /// `emergency` 紧急压力或宿主副本创建/释放时立即绕过或清零。
     pin_skip_until_ms: std::sync::atomic::AtomicU64,
+    /// 标题纹理未托管时的估算字节（构造时一次性写入，供零锁普查镜像精确加减）。
+    #[cfg(feature = "diagnostics")]
+    unhosted_bytes: u64,
+    /// 零锁普查状态（在 `made` 锁内维护）：低 2 位 `0`=无副本、`1`=目标(`!filled`)、`2`=填充(`filled`)，bit 2 (`4`)=已计入 `placed`。
+    #[cfg(feature = "diagnostics")]
+    census_state: std::sync::atomic::AtomicU8,
+    /// 宿主副本与孪生总字节（在 `made` 锁内同步维护，供零锁普查与无锁深扫描读取）。
+    #[cfg(feature = "diagnostics")]
+    census_host_bytes: std::sync::atomic::AtomicU64,
+    /// 宿主孪生字节（在 `made` 锁内同步维护）。
+    #[cfg(feature = "diagnostics")]
+    census_twin_bytes: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1538,6 +1550,8 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.grown.store(true, Relaxed);
         HELD[2].fetch_add(1, Relaxed);
         if let Some(old) = made.take() {
+            #[cfg(feature = "diagnostics")]
+            census_note_unhosted(r);
             r.host.used.store(0, Relaxed);
             r.host.pool_block.store(u32::MAX, Relaxed);
             r.host.pin_skip_until_ms.store(0, Relaxed);
@@ -2052,6 +2066,8 @@ fn hosted_outcome(this: This, make: bool) -> HostedOutcome {
             }
             KINDS[6].fetch_add(1, Relaxed);
             let block_u32 = host.pool_block.unwrap_or(u32::MAX);
+            #[cfg(feature = "diagnostics")]
+            census_note_hosted(r, host.filled, host.bytes, twin.as_ref().map_or(0, |t| t.colour.bytes));
             *made = Some((std::sync::Arc::new(host), twin));
             r.host.pool_block.store(block_u32, Relaxed);
             r.host.pin_skip_until_ms.store(0, Relaxed);
@@ -3654,7 +3670,12 @@ pub(crate) fn let_go_idle() {
                     r.host.has_host.store(false, std::sync::atomic::Ordering::Release);
                     bump_tex_desc_epoch(at);
                     to_remove.push(at);
-                    made.take()
+                    let taken = made.take();
+                    #[cfg(feature = "diagnostics")]
+                    if taken.is_some() {
+                        census_note_unhosted(r);
+                    }
+                    taken
                 } else {
                     if pinned && !emergency {
                         r.host
@@ -3752,107 +3773,259 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 /// or writes; of them, those whose title memory is not mapped now (its
 /// first page); those nothing has used for 30 seconds and 60 frames and
 /// that no list and no slot holds; those that are both; the copies of
+/// 零锁普查镜像计数（仅在纹理创建/托管/驱逐/释放/放置登记时原子增量维护，5s 统计读取 100% O(1) 零锁）：
+/// `[0..2]` 目标计数/字节、`[2..4]` 未托管计数/字节、`[4..6]` 填充计数/字节、
+/// `[6]` 已放置且有宿主副本计数、`[7]` 孪生字节、`[8..10]` 已放置目标计数/字节。
+#[cfg(all(windows, feature = "diagnostics"))]
+static CENSUS_MIRROR: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// `PLACED_TEXTURES` 累计已登记放置纹理总数（零锁读取，替代遍历 64 个 RwLock 分片）。
+#[cfg(all(windows, feature = "diagnostics"))]
+static PLACED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 是否启用带 `VirtualQuery` 的深扫描普查（`VICTORY_DEEP_CENSUS=1` 开启，默认关闭以彻底消除 5s 周期卡顿）。
+#[cfg(all(windows, feature = "diagnostics"))]
+fn deep_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DEEP_CENSUS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+#[inline]
+fn census_sub(slot: &std::sync::atomic::AtomicU64, n: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if n == 0 {
+        return;
+    }
+    let _ = slot.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn census_note_created(r: &Resource) {
+    use std::sync::atomic::Ordering::Relaxed;
+    CENSUS_MIRROR[2].fetch_add(1, Relaxed);
+    CENSUS_MIRROR[3].fetch_add(r.host.unhosted_bytes, Relaxed);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn census_note_hosted(r: &Resource, filled: bool, host_bytes: u64, twin_bytes: u64) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let total = host_bytes.saturating_add(twin_bytes);
+    // 与 `mark_placed_locked` 同在 `r.host.made` 锁内互斥执行，Acquire 读取确保绝不漏计并发 `placed` 标记。
+    let placed = r.host.placed.load(Acquire);
+    let state = (if filled { 2u8 } else { 1u8 }) | if placed { 4u8 } else { 0u8 };
+    r.host.census_host_bytes.store(total, Relaxed);
+    r.host.census_twin_bytes.store(twin_bytes, Relaxed);
+    let prev = r.host.census_state.swap(state, Relaxed);
+    if (prev & 3) == 0 {
+        census_sub(&CENSUS_MIRROR[2], 1);
+        census_sub(&CENSUS_MIRROR[3], r.host.unhosted_bytes);
+    }
+    if filled {
+        CENSUS_MIRROR[4].fetch_add(1, Relaxed);
+        CENSUS_MIRROR[5].fetch_add(total, Relaxed);
+    } else {
+        CENSUS_MIRROR[0].fetch_add(1, Relaxed);
+        CENSUS_MIRROR[1].fetch_add(total, Relaxed);
+    }
+    CENSUS_MIRROR[7].fetch_add(twin_bytes, Relaxed);
+    if placed {
+        CENSUS_MIRROR[6].fetch_add(1, Relaxed);
+        if !filled {
+            CENSUS_MIRROR[8].fetch_add(1, Relaxed);
+            CENSUS_MIRROR[9].fetch_add(total, Relaxed);
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn census_note_unhosted(r: &Resource) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let st = r.host.census_state.swap(0, Relaxed);
+    let total = r.host.census_host_bytes.swap(0, Relaxed);
+    let twin = r.host.census_twin_bytes.swap(0, Relaxed);
+    let kind = st & 3;
+    if kind == 0 {
+        return;
+    }
+    if kind == 1 {
+        census_sub(&CENSUS_MIRROR[0], 1);
+        census_sub(&CENSUS_MIRROR[1], total);
+    } else if kind == 2 {
+        census_sub(&CENSUS_MIRROR[4], 1);
+        census_sub(&CENSUS_MIRROR[5], total);
+    }
+    census_sub(&CENSUS_MIRROR[7], twin);
+    if (st & 4) != 0 {
+        census_sub(&CENSUS_MIRROR[6], 1);
+        if kind == 1 {
+            census_sub(&CENSUS_MIRROR[8], 1);
+            census_sub(&CENSUS_MIRROR[9], total);
+        }
+    }
+    CENSUS_MIRROR[2].fetch_add(1, Relaxed);
+    CENSUS_MIRROR[3].fetch_add(r.host.unhosted_bytes, Relaxed);
+}
+
+/// 在 `r.host.made` 锁内原子写入 `placed = true` 并同步更新零锁普查镜像，
+/// 与 `hosted()` 中的 `census_note_hosted()` 严格互斥，杜绝并发托管与置位竞态导致的永久计数漂移。
+#[cfg(windows)]
+fn mark_placed_locked(r: &Resource) {
+    use std::sync::atomic::Ordering::Release;
+    let _made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    r.host.placed.store(true, Release);
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let st = r.host.census_state.load(Relaxed);
+        if (st & 3) != 0 && (st & 4) == 0 {
+            r.host.census_state.store(st | 4, Relaxed);
+            CENSUS_MIRROR[6].fetch_add(1, Relaxed);
+            if (st & 3) == 1 {
+                let total = r.host.census_host_bytes.load(Relaxed);
+                CENSUS_MIRROR[8].fetch_add(1, Relaxed);
+                CENSUS_MIRROR[9].fetch_add(total, Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn census_note_dropped(r: &Resource) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let st = r.host.census_state.swap(0, Relaxed);
+    let total = r.host.census_host_bytes.swap(0, Relaxed);
+    let twin = r.host.census_twin_bytes.swap(0, Relaxed);
+    let kind = st & 3;
+    if kind == 0 {
+        census_sub(&CENSUS_MIRROR[2], 1);
+        census_sub(&CENSUS_MIRROR[3], r.host.unhosted_bytes);
+        return;
+    }
+    if kind == 1 {
+        census_sub(&CENSUS_MIRROR[0], 1);
+        census_sub(&CENSUS_MIRROR[1], total);
+    } else if kind == 2 {
+        census_sub(&CENSUS_MIRROR[4], 1);
+        census_sub(&CENSUS_MIRROR[5], total);
+    }
+    census_sub(&CENSUS_MIRROR[7], twin);
+    if (st & 4) != 0 {
+        census_sub(&CENSUS_MIRROR[6], 1);
+        if kind == 1 {
+            census_sub(&CENSUS_MIRROR[8], 1);
+            census_sub(&CENSUS_MIRROR[9], total);
+        }
+    }
+}
+
 /// textures the title fills that the host copied into; and, of the first,
-/// the placed ones. Render-target copies grew from 2,319 MB at the world's
-/// first frame to 3,075 MB 150 s later in run 197 and never shrank, while
-/// 26,517 copies of filled textures were let go to stay under the card's
-/// line.
+/// the placed ones. 默认 100% O(1) 零锁读取原子镜像；仅 `VICTORY_DEEP_CENSUS=1` 时
+/// 在 `TEXTURES.try_lock()` 内仅快照轻量元组并立即放锁，所有 `VirtualQuery` / `host_wrote` 查询均在锁外执行。
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn targets_census() -> [u64; 12] {
     use std::sync::atomic::Ordering::Relaxed;
     let mut c = [0u64; 12];
-    let all = textures();
-    for &at in all.iter() {
-        // SAFETY: as in `let_go_idle`.
-        let r = unsafe { &*(at as *const Resource) };
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((host, twin)) = made.as_ref() else {
-            continue;
+    c[0] = CENSUS_MIRROR[0].load(Relaxed);
+    c[1] = CENSUS_MIRROR[1].load(Relaxed);
+    c[10] = CENSUS_MIRROR[8].load(Relaxed);
+    c[11] = CENSUS_MIRROR[9].load(Relaxed);
+    if !deep_census_on() {
+        return c;
+    }
+    // 锁内仅做 O(1) 原子统计并快照需 `VirtualQuery` 的纯地址元组（零 `r.host.made` 锁、零 `VirtualQuery`、零锁外解引用）。
+    let targets: Vec<(usize, u64, bool, u64)> = {
+        let Ok(all) = TEXTURES.try_lock() else {
+            return c;
         };
-        let copied_into = host.filled && crate::texture::host_wrote(at);
-        if host.filled && !copied_into {
-            continue;
+        let mut items = Vec::with_capacity(all.len() / 4);
+        for &at in all.iter() {
+            // SAFETY: `TEXTURES` 持锁期间元素未释放，仅读取原子字段与只读指针。
+            let r = unsafe { &*(at as *const Resource) };
+            let st = r.host.census_state.load(Relaxed);
+            let kind = st & 3;
+            if kind == 0 {
+                continue;
+            }
+            let bytes = r.host.census_host_bytes.load(Relaxed);
+            if kind == 2 {
+                if r.host.host_written.load(std::sync::atomic::Ordering::Acquire) {
+                    c[8] += 1;
+                    c[9] += bytes;
+                }
+            } else {
+                items.push((
+                    r.data() as usize,
+                    bytes,
+                    (st & 4) != 0 || r.host.placed.load(Relaxed),
+                    r.host.used.load(Relaxed),
+                ));
+            }
         }
-        let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
-        let mut add = |i: usize| {
-            c[i] += 1;
-            c[i + 1] += bytes;
-        };
-        if copied_into {
-            add(8);
-            continue;
-        }
-        add(0);
-        let placed = r.host.placed.load(Relaxed);
-        // Its first page: what is there of a texture starts there.
-        let unmapped = placed && !crate::texture::committed(r.data().cast_const(), 1);
-        let idle = crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
-            && std::sync::Arc::strong_count(host) == 1
-            && crate::host::references(&host.texture) == 1;
+        items
+    };
+    for (data_addr, bytes, placed, used) in targets {
+        // `VirtualQuery` 仅查询虚拟地址元数据，绝不解引用 `Resource`。
+        let unmapped = placed && !crate::texture::committed(data_addr as *const u8, 1);
+        let idle = crate::host::long_ago(used, 30_000, 60);
         if unmapped {
-            add(2);
+            c[2] += 1;
+            c[3] += bytes;
         }
         if idle {
-            add(4);
+            c[4] += 1;
+            c[5] += bytes;
         }
         if unmapped && idle {
-            add(6);
-        }
-        if placed {
-            add(10);
+            c[6] += 1;
+            c[7] += bytes;
         }
     }
     c
 }
 
-/// For the memory line: title textures with a host copy the host renders
-/// to or writes and those copies' bytes (twins included); title textures
-/// without a host copy and the bytes of title memory they are; host copies
-/// of textures the title fills and their bytes; of all title textures,
-/// the placed ones with a host copy; the bytes of the twins alone (the
-/// layer's own: the console has no second texture for a depth texture
-/// shaders write); and, of the host copies of placed textures the title
-/// fills, the bytes of those whose title memory is not mapped any more and
-/// of those a descriptor slot still shows (the card holds a texture the
-/// title has given up for as long as a slot shows it). The last two are
-/// estimates from every 16th such texture: asking Windows about the memory
-/// of all 16,000 takes too long.
+/// 5 秒内存统计行普查数据：常规计数与字节 100% O(1) 零锁读取原子镜像；
+/// 仅 `VICTORY_DEEP_CENSUS=1` 时在 `TEXTURES.try_lock()` 内仅采样 `(data_addr, host_only)` 后立即放锁，
+/// `VirtualQuery` 严格在锁外执行（绝不锁 `r.host.made`）。
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn census() -> [u64; 10] {
+    use std::sync::atomic::Ordering::Relaxed;
     const EVERY: u64 = 16;
     let mut count = [0u64; 10];
-    let mut placed_filled = 0u64;
-    let all = textures();
-    for &at in all.iter() {
-        // SAFETY: as in `let_go_idle`.
-        let r = unsafe { &*(at as *const Resource) };
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        match made.as_ref() {
-            Some((host, twin)) => {
-                let kind = if host.filled { 4 } else { 0 };
-                count[kind] += 1;
-                count[kind + 1] += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
-                count[7] += twin.as_ref().map_or(0, |t| t.colour.bytes);
-                let placed = r.host.placed.load(std::sync::atomic::Ordering::Relaxed);
-                if placed {
-                    count[6] += 1;
-                }
-                if placed && host.filled {
-                    placed_filled += 1;
-                    // Its first page: a texture's smallest mips lie there,
-                    // and are mapped first and unmapped last.
-                    if placed_filled.is_multiple_of(EVERY) && !crate::texture::committed(r.data().cast_const(), 1) {
-                        count[8] += host.bytes * EVERY;
-                        if crate::host::references(&host.texture) > 1 {
-                            count[9] += host.bytes * EVERY;
-                        }
-                    }
+    for (slot, mirror) in count.iter_mut().take(8).zip(CENSUS_MIRROR.iter()) {
+        *slot = mirror.load(Relaxed);
+    }
+    if !deep_census_on() {
+        return count;
+    }
+    let sampled: Vec<(usize, u64)> = {
+        let Ok(all) = TEXTURES.try_lock() else {
+            return count;
+        };
+        let mut placed_filled = 0u64;
+        let mut out = Vec::new();
+        for &at in all.iter() {
+            // SAFETY: `TEXTURES` 持锁期间元素存活，仅读取原子镜像与只读指针，绝不锁 `r.host.made`。
+            let r = unsafe { &*(at as *const Resource) };
+            let st = r.host.census_state.load(Relaxed);
+            if (st & 3) == 2 && ((st & 4) != 0 || r.host.placed.load(Relaxed)) {
+                placed_filled += 1;
+                if placed_filled.is_multiple_of(EVERY) {
+                    let host_only = r
+                        .host
+                        .census_host_bytes
+                        .load(Relaxed)
+                        .saturating_sub(r.host.census_twin_bytes.load(Relaxed));
+                    out.push((r.data() as usize, host_only));
                 }
             }
-            None => {
-                count[2] += 1;
-                count[3] += footprint(&r.desc).map_or(0, |f| f.size);
-            }
+        }
+        out
+    };
+    for (data_addr, host_only) in sampled {
+        if !crate::texture::committed(data_addr as *const u8, 1) {
+            count[8] += host_only * EVERY;
         }
     }
     count
@@ -3953,10 +4126,10 @@ impl Drop for HostTexture {
 }
 
 /// How many textures placed in title memory have a resource of ours
-/// (never released), for the memory line.
+/// (never released), for the memory line（O(1) 零锁原子镜像）。
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
-    placed_shards().iter().map(|s| s.read().unwrap_or_else(|e| e.into_inner()).len() as u64).sum()
+    PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
@@ -4429,12 +4602,26 @@ fn hand_out_resource(
             pool_block: std::sync::atomic::AtomicU32::new(u32::MAX),
             in_reduced_queue: std::sync::atomic::AtomicBool::new(false),
             pin_skip_until_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            unhosted_bytes: if desc.dimension != BUFFER {
+                footprint(&desc).map_or(0, |f| f.size)
+            } else {
+                0
+            },
+            #[cfg(feature = "diagnostics")]
+            census_state: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(feature = "diagnostics")]
+            census_host_bytes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            census_twin_bytes: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        #[cfg(feature = "diagnostics")]
+        census_note_created(&resource);
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
@@ -4482,6 +4669,8 @@ impl Drop for Resource {
             if !fills(&self.desc) {
                 unregister_target(self.data() as u64, address);
             }
+            #[cfg(feature = "diagnostics")]
+            census_note_dropped(self);
         }
         let made = self
             .host
@@ -4953,12 +5142,13 @@ fn lookup_placed_texture(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
+    // 必须在向 `PLACED_TEXTURES` 发布 `out` 之前完成 `placed_in_host_written` 与 `mark_placed_locked`，
+    // 确保任何并发读者经分片查得 `out` 时均立刻观测到 `placed == true`（不破坏 `held_only` / `tiles` 判定）。
     crate::texture::placed_in_host_written(address, desc);
-    resource(out)
-        .host
-        .placed
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    mark_placed_locked(resource(out));
+    map.insert((address, *desc), out as usize);
+    #[cfg(feature = "diagnostics")]
+    PLACED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(out)
 }
 

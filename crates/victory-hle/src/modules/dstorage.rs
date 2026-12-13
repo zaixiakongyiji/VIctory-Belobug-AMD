@@ -609,13 +609,14 @@ impl Drop for SpanGuard {
     }
 }
 
-/// 根据逻辑核数计算 DirectStorage 默认工作线程数：`(n / 4).clamp(2, 4)`（8C/16T 为 4）。
+/// 根据逻辑核数计算 DirectStorage 默认工作线程数：`(n / 2).clamp(4, 12)`
+/// （6C/12T 为 6，8C/16T 为 8，16C/32T 为 12）。
 const fn default_workers_for(logical_cores: usize) -> usize {
-    let q = logical_cores / 4;
-    if q < 2 {
-        2
-    } else if q > 4 {
+    let q = logical_cores / 2;
+    if q < 4 {
         4
+    } else if q > 12 {
+        12
     } else {
         q
     }
@@ -626,7 +627,7 @@ fn dstorage_workers() -> usize {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     *WORKERS.get_or_init(|| {
         let default = std::thread::available_parallelism()
-            .map_or(4, |n| default_workers_for(n.get()));
+            .map_or(8, |n| default_workers_for(n.get()));
         std::env::var("VICTORY_DSTORAGE_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -879,14 +880,8 @@ pub(crate) mod stream_log {
 
 /// A worker: runs the next read (or contiguous same-file run) of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
-    // 后台流式解压与 IO 降为 BELOW_NORMAL，避免与关键渲染/提交线程抢核。
-    {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-        };
-        // SAFETY: 修改当前自建工作线程的调度优先级。
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-    }
+    // 保持标准 NORMAL 优先级：低于 ABOVE_NORMAL 提交/同步关键链，高于 BELOW_NORMAL 后台统计/管线线程，
+    // 避免 CPU 高负载下流式解压被饿死导致加载断流。
     let mut lanes = scheduler.lock();
     loop {
         let Some(jobs) = lanes.start_merged() else {
@@ -3246,12 +3241,13 @@ mod tests {
 
     #[test]
     fn default_workers_and_precise_wake_count_match_merged_batches() {
-        // 默认工作线程数按 `(n / 4).clamp(2, 4)` 收敛，8C/16T 为 4。
-        assert_eq!(default_workers_for(4), 2);
-        assert_eq!(default_workers_for(8), 2);
-        assert_eq!(default_workers_for(12), 3);
-        assert_eq!(default_workers_for(16), 4);
-        assert_eq!(default_workers_for(32), 4);
+        // 默认工作线程数按 `(n / 2).clamp(4, 12)` 计算：6C/12T 为 6，8C/16T 为 8，16C/32T 为 12。
+        assert_eq!(default_workers_for(4), 4);
+        assert_eq!(default_workers_for(8), 4);
+        assert_eq!(default_workers_for(12), 6);
+        assert_eq!(default_workers_for(16), 8);
+        assert_eq!(default_workers_for(24), 12);
+        assert_eq!(default_workers_for(32), 12);
 
         const FILE_A: usize = 0x1000;
         const FILE_B: usize = 0x2000;

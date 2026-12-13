@@ -2758,54 +2758,142 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     ok
 }
 
+/// 锁外贪心合并后的 `scatter` 连续映射/解映射段。
+struct ScatterRun {
+    at: usize,
+    len: usize,
+    slice: Option<Slice>,
+}
+
+/// 锁外一次性查 `PAGES.read()` 解析 `wanted` 中的物理页，并将相邻且虚拟地址连续、
+/// 同为解映射或同 Section 物理页号连续递增的项贪心合并为多页段，避免逐页克隆 `Arc<Section>`。
+fn coalesce_scatter_runs(wanted: &[(usize, usize)]) -> (Vec<ScatterRun>, bool) {
+    let mut ok = true;
+    let table = page_table();
+    let mut runs: Vec<ScatterRun> = Vec::with_capacity(wanted.len());
+    for &(to, page) in wanted {
+        let slice_ref = if page == 0 {
+            None
+        } else {
+            let s = table.pages.get(&page);
+            if s.is_none() {
+                tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+                ok = false;
+            }
+            s
+        };
+        if let Some(last) = runs.last_mut()
+            && last.at.saturating_add(last.len) == to
+            && match (&last.slice, slice_ref) {
+                (None, None) => true,
+                (Some(ls), Some(ps)) => {
+                    Arc::ptr_eq(&ls.section, &ps.section) && ps.index == ls.index + last.len / PAGE
+                }
+                _ => false,
+            }
+        {
+            last.len = last.len.saturating_add(PAGE);
+            continue;
+        }
+        runs.push(ScatterRun { at: to, len: PAGE, slice: slice_ref.cloned() });
+    }
+    (runs, ok)
+}
+
 /// Maps (page number not 0) or unmaps each address; false if a page is not
 /// the title's or the host refuses one.
-/// 在 `PHYSICAL` 锁外一次性查 `PAGES.read()` 并复用 `ops`/`touched` 缓冲，避免锁内查表与逐块克隆 `Arc<Section>`。
+/// 锁外合并同 Section 连续虚拟/物理页为多页 `Op` 后经多页 `change()` 执行，
+/// 严格守住 `< 4 GiB` Port 1 单视图连续不变量、按 `adaptive_group()` 自适应分批并在批间让出 `PHYSICAL`。
 fn scatter(wanted: &[(usize, usize)]) -> bool {
+    if wanted.is_empty() {
+        return true;
+    }
     let _caller = probe::CallerGuard::enter(probe::CALLER_SCATTER);
     let mut costed = Costed::begin(Some(wanted.len()));
-    let mut ok = true;
-    let mut resolved: Vec<(usize, Option<Slice>)> = {
-        let table = page_table();
-        let mut v = Vec::with_capacity(wanted.len());
-        for &(to, page) in wanted {
-            let slice = if page == 0 {
-                None
-            } else {
-                let s = table.pages.get(&page).cloned();
-                if s.is_none() {
-                    tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
-                    ok = false;
-                }
-                s
-            };
-            v.push((to, slice));
-        }
-        v
-    };
+    let (mut runs, mut ok) = coalesce_scatter_runs(wanted);
 
-    let mut at = 0usize;
-    let mut ops: Vec<Op> = Vec::with_capacity(GROUP.min(resolved.len()));
-    let mut touched: std::collections::HashSet<usize> =
-        std::collections::HashSet::with_capacity(GROUP.min(resolved.len()));
-    while at < resolved.len() {
+    let mut idx = 0usize;
+    let mut ops: Vec<Op> = Vec::with_capacity(GROUP.min(runs.len()));
+    let mut touched: Vec<(usize, usize)> = Vec::with_capacity(GROUP.min(runs.len()));
+    while idx < runs.len() {
         let _busy = Busy::begin();
-        let max_ops = adaptive_group();
+        let mut physical = lock_physical(&mut costed);
+        let mut max_ops = adaptive_group();
         ops.clear();
         touched.clear();
-        while at < resolved.len() && ops.len() < max_ops {
-            let to = resolved[at].0;
-            if !touched.insert(to) {
+        let mut cost_used = 0usize;
+        let mut skipped_same = 0u64;
+
+        while idx < runs.len() {
+            let cur_to = runs[idx].at;
+            let run_len = runs[idx].len;
+            let run_end = cur_to.saturating_add(run_len);
+
+            // 若当前段与本批已入队区间存在任意重叠，先提交前序批次以保持严格顺序语义，
+            // 同时避免切碎合并后的多页段（守住 `< 4 GiB` Port 1 单视图连续不变量）。
+            if earliest_touched_overlap(&touched, cur_to, run_end).is_some() {
                 break;
             }
-            let slice = resolved[at].1.take();
-            ops.push(Op::new(to, slice));
-            at += 1;
+
+            let skip_unchanged = match runs[idx].slice.as_ref() {
+                Some(s) => map_same_skip() && run_already_mapped(&physical, cur_to, run_len / PAGE, s),
+                None => !has_view_in(&physical, cur_to, run_len),
+            };
+            if skip_unchanged {
+                if runs[idx].slice.is_some() {
+                    skipped_same += (run_len / PAGE) as u64;
+                }
+                idx += 1;
+                cost_used += 1;
+                if cost_used >= max_ops {
+                    break;
+                }
+                continue;
+            }
+
+            // 若单个合并多页段覆盖超过本批预算的严格内部碎视图，先提交已有 `ops`，
+            // 再复用 `unmap_excess_views_yielding` 分段放锁剥离多余内部碎视图，最后一轮整段单视图映射。
+            let interior_views = physical.count_interior_views_in(cur_to, run_len, max_ops + 1);
+            if interior_views > max_ops {
+                if !ops.is_empty() {
+                    break;
+                }
+                let unmapped;
+                (physical, unmapped) =
+                    unmap_excess_views_yielding(physical, cur_to, run_len, max_ops, &mut costed);
+                max_ops = adaptive_group();
+                if unmapped > 0 {
+                    continue;
+                }
+            }
+
+            let existing_views = physical.count_views_in(cur_to, run_len, max_ops + 1);
+            let op_cost = existing_views.max(1);
+            if !ops.is_empty() && cost_used + op_cost > max_ops {
+                break;
+            }
+
+            let slice = runs[idx].slice.take();
+            ops.push(Op::new_run(cur_to, run_len, slice));
+            if let Some((_, t_end)) = touched.last_mut()
+                && *t_end == cur_to
+            {
+                *t_end = run_end;
+            } else {
+                touched.push((cur_to, run_end));
+            }
+            cost_used += op_cost;
+            idx += 1;
         }
-        let mut physical = lock_physical(&mut costed);
-        let batch = std::mem::take(&mut ops);
-        ok &= change(&mut physical, batch);
-        ops = Vec::with_capacity(GROUP.min(resolved.len().saturating_sub(at)));
+
+        if skipped_same > 0 {
+            MAP_SAME.fetch_add(skipped_same, Ordering::Relaxed);
+        }
+        if !ops.is_empty() {
+            let batch = std::mem::take(&mut ops);
+            ok &= change(&mut physical, batch);
+            ops = Vec::with_capacity(GROUP.min(runs.len().saturating_sub(idx)));
+        }
         drop(physical);
         yield_if_physical_contended();
     }
@@ -4942,13 +5030,13 @@ mod tests {
         assert_ne!(a, 0);
         let at = |k: usize| (a + k * PAGE) as *mut c_void;
 
-        // 1. 用 Scatter 将前 N 页映射为 N 块独立 64 KiB 碎视图（同 Section 连续页号），写入唯一字节。
-        let addrs: Vec<*mut c_void> = (0..N).map(at).collect();
-        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), N, pages.as_ptr()), 1);
+        // 1. 逐页映射构造 N 块独立 64 KiB 源端碎视图（同 Section 连续页号），写入唯一字节。
         for i in 0..N {
+            assert_eq!(XMemMapPhysicalPages(at(i), 1, &pages[i]), at(i));
             // SAFETY: 第 i 页已映射可读写。
             unsafe { *at(i).cast::<u64>() = 0xAA00_0000 + i as u64 };
         }
+        assert_eq!(physical().views.range(a..a + N * PAGE).count(), N);
 
         // 2. 通过 `map_aliases` 跨两段连续范围复制到 `[N..2N)`：应自动贪心合并为 1 块整段多页视图。
         let half = (N / 2 * PAGE) as u64;
@@ -5051,12 +5139,12 @@ mod tests {
         assert!(low + N * PAGE <= FOUR_GIB, "32 位保留区必须位于 4 GiB 以下");
         let at = |k: usize| (low + k * PAGE) as *mut c_void;
 
-        // 先用 Scatter 映射为 N 块 64 KiB 碎视图（同 Section 连续页号），再模拟慢态缩窗（EMA -> 800us -> adaptive_group=4）。
-        let addrs: Vec<*mut c_void> = (0..N).map(at).collect();
-        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), N, pages.as_ptr()), 1);
+        // 先逐页构造 N 块 64 KiB 碎视图（同 Section 连续页号），再模拟慢态缩窗（EMA -> 800us -> adaptive_group=4）。
         for i in 0..N {
+            assert_eq!(XMemMapPhysicalPages(at(i), 1, &pages[i]), at(i));
             unsafe { *at(i).cast::<u32>() = 0x5500 + i as u32 };
         }
+        assert_eq!(physical().views.range(low..low + N * PAGE).count(), N);
         let _ema = EmaGuard::set(800);
         assert_eq!(adaptive_group(), MIN_GROUP);
 
@@ -5267,8 +5355,10 @@ mod tests {
         // 必须直接通过而绝不进入让锁空转死循环。
         assert_eq!(XMemMapPhysicalPages(at(24), 4, pages[12..16].as_ptr()), at(24));
         let mid_addrs: Vec<*mut c_void> = (28..32).map(at).collect();
-        assert_eq!(XMemMapPhysicalPagesScatter(mid_addrs.as_ptr(), 4, pages[16..20].as_ptr()), 1);
+        let mid_rev: Vec<usize> = pages[16..20].iter().rev().copied().collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(mid_addrs.as_ptr(), 4, mid_rev.as_ptr()), 1);
         assert_eq!(XMemMapPhysicalPages(at(32), 4, pages[20..24].as_ptr()), at(32));
+        assert_eq!(physical().count_interior_views_in(base + 26 * PAGE, 8 * PAGE, 16), 4);
 
         assert!(map_aliases(&[(at(26) as u64, at(0) as u64, (8 * PAGE) as u64)]));
         assert_eq!(unsafe { *at(24).cast::<u64>() }, 0x7700 + 12);
@@ -5284,8 +5374,10 @@ mod tests {
         assert!(map_aliases(&[(at(24) as u64, 0, (SRC * PAGE) as u64)]));
         assert_eq!(XMemMapPhysicalPages(at(24), 4, pages[10..14].as_ptr()), at(24));
         let many_addrs: Vec<*mut c_void> = (28..38).map(at).collect();
-        assert_eq!(XMemMapPhysicalPagesScatter(many_addrs.as_ptr(), 10, pages[14..24].as_ptr()), 1);
+        let many_rev: Vec<usize> = pages[14..24].iter().rev().copied().collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(many_addrs.as_ptr(), 10, many_rev.as_ptr()), 1);
         assert_eq!(XMemMapPhysicalPages(at(38), 4, pages[16..20].as_ptr()), at(38));
+        assert_eq!(physical().count_interior_views_in(base + 26 * PAGE, 14 * PAGE, 16), 10);
 
         // 模拟慢态开始、让锁过程中 EMA 恢复变大仍不会回退空转。
         EMA_OP_US.store(800, Ordering::Relaxed);
@@ -5369,6 +5461,275 @@ mod tests {
 
         assert_eq!(XMemMapPhysicalPages(at(0), N, std::ptr::null()), at(0));
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn scatter_coalesces_contiguous_runs_splits_breaks_and_tracks_active_views() {
+        let pages_a = allocate(16);
+        let pages_b = allocate(8);
+        let (sec_a, sec_b) = {
+            let table = page_table();
+            (table.pages[&pages_a[0]].section.clone(), table.pages[&pages_b[0]].section.clone())
+        };
+        assert!(!Arc::ptr_eq(&sec_a, &sec_b), "两次独立物理分配必须属于不同 Section");
+        assert_eq!(sec_a.active_views.load(Ordering::Relaxed), 0);
+        assert_eq!(sec_b.active_views.load(Ordering::Relaxed), 0);
+
+        for i in 0..16 {
+            assert!(write_physical(&pages_a, i * PAGE, &(0xA000u64 + i as u64).to_le_bytes()));
+        }
+        for i in 0..8 {
+            assert!(write_physical(&pages_b, i * PAGE, &(0xB000u64 + i as u64).to_le_bytes()));
+        }
+
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            20 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(base, 0);
+        assert!(base >= FOUR_GIB);
+        let at = |k: usize| (base + k * PAGE) as *mut c_void;
+
+        // 1. 连续虚拟地址 + 同 Section 连续物理页 -> 合并为 1 块 12 页大视图，`active_views == 1`。
+        let addrs12: Vec<*mut c_void> = (0..12).map(at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs12.as_ptr(), 12, pages_a[0..12].as_ptr()), 1);
+        {
+            let phys = physical();
+            let views: Vec<(usize, usize)> = phys
+                .views
+                .range(base..base + 20 * PAGE)
+                .map(|(&b, &(l, _))| (b, l))
+                .collect();
+            assert_eq!(views, vec![(base, 12 * PAGE)], "连续物理页必须合并为单块多页视图");
+        }
+        assert_eq!(sec_a.active_views.load(Ordering::Relaxed), 1, "多页大视图只计 1 个活跃内核视图");
+        for i in 0..12 {
+            assert_eq!(unsafe { *at(i).cast::<u64>() }, 0xA000 + i as u64);
+        }
+
+        // 2. 混合切分：连续段 + 跨 Section + 含 0 解映射 + 非连续物理页 + 虚拟地址跳跃（>=3 个 Op 走并行/内联双路径）。
+        let mixed_addrs = vec![
+            at(0), at(1), at(2), at(3), // [0..4): sec_a[4..8] -> 4 页视图
+            at(4), at(5), at(6),        // [4..7): sec_b[0..3] -> 跨 Section 切分为 3 页视图
+            at(7), at(8),               // [7..9): 0, 0 -> 连续解映射切分
+            at(9), at(10),              // [9..11): sec_a[15], sec_a[12] -> 非连续物理页切分为 2 块单页视图
+            at(11), at(12),             // [11..13): sec_b[4..6] -> 2 页视图
+            at(14), at(15),             // [14..16): sec_b[6..8] -> 虚拟页跳过 13，必须切分为独立 2 页视图
+        ];
+        let mixed_pages = vec![
+            pages_a[4], pages_a[5], pages_a[6], pages_a[7],
+            pages_b[0], pages_b[1], pages_b[2],
+            0, 0,
+            pages_a[15], pages_a[12],
+            pages_b[4], pages_b[5],
+            pages_b[6], pages_b[7],
+        ];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(mixed_addrs.as_ptr(), mixed_addrs.len(), mixed_pages.as_ptr()),
+            1
+        );
+        {
+            let phys = physical();
+            let views: Vec<(usize, usize)> = phys
+                .views
+                .range(base..base + 20 * PAGE)
+                .map(|(&b, &(l, _))| (b, l))
+                .collect();
+            assert_eq!(
+                views,
+                vec![
+                    (base, 4 * PAGE),
+                    (base + 4 * PAGE, 3 * PAGE),
+                    (base + 9 * PAGE, PAGE),
+                    (base + 10 * PAGE, PAGE),
+                    (base + 11 * PAGE, 2 * PAGE),
+                    (base + 14 * PAGE, 2 * PAGE),
+                ]
+            );
+        }
+        assert_eq!(sec_a.active_views.load(Ordering::Relaxed), 3);
+        assert_eq!(sec_b.active_views.load(Ordering::Relaxed), 3);
+        for k in 0..4 {
+            assert_eq!(unsafe { *at(k).cast::<u64>() }, 0xA004 + k as u64);
+        }
+        for k in 0..3 {
+            assert_eq!(unsafe { *at(4 + k).cast::<u64>() }, 0xB000 + k as u64);
+        }
+        assert_eq!(query(at(7)).host.State, MEM_RESERVE);
+        assert_eq!(query(at(8)).host.State, MEM_RESERVE);
+        assert_eq!(unsafe { *at(9).cast::<u64>() }, 0xA00F);
+        assert_eq!(unsafe { *at(10).cast::<u64>() }, 0xA00C);
+        assert_eq!(unsafe { *at(11).cast::<u64>() }, 0xB004);
+        assert_eq!(unsafe { *at(12).cast::<u64>() }, 0xB005);
+        assert_eq!(query(at(13)).host.State, MEM_RESERVE);
+        assert_eq!(unsafe { *at(14).cast::<u64>() }, 0xB006);
+        assert_eq!(unsafe { *at(15).cast::<u64>() }, 0xB007);
+
+        // 3. 同次 scatter 调用中后段与前序合并多页段重叠（含首部偏移 > 0 的区间重叠）：须分段提交保序。
+        let overlap_addrs = vec![at(2), at(0), at(1), at(2), at(3), at(1), at(2)];
+        let overlap_pages = vec![
+            pages_b[7],
+            pages_a[0], pages_a[1], pages_a[2], pages_a[3],
+            pages_b[1], pages_b[2],
+        ];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(overlap_addrs.as_ptr(), overlap_addrs.len(), overlap_pages.as_ptr()),
+            1
+        );
+        assert_eq!(unsafe { *at(0).cast::<u64>() }, 0xA000);
+        assert_eq!(unsafe { *at(1).cast::<u64>() }, 0xB001);
+        assert_eq!(unsafe { *at(2).cast::<u64>() }, 0xB002);
+        assert_eq!(unsafe { *at(3).cast::<u64>() }, 0xA003);
+
+        // 4. 连续解映射全部页面并校验 `active_views` 精确归零。
+        let all_addrs: Vec<*mut c_void> = (0..16).map(at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(all_addrs.as_ptr(), 16, std::ptr::null()), 1);
+        assert!(physical().views.range(base..base + 20 * PAGE).next().is_none());
+        assert_eq!(sec_a.active_views.load(Ordering::Relaxed), 0);
+        assert_eq!(sec_b.active_views.load(Ordering::Relaxed), 0);
+
+        assert_eq!(XMemFreePhysicalPages(16, pages_a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(8, pages_b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn scatter_overwrites_fragmented_and_boundary_views_low_and_high_4gib() {
+        let _ema_lock = EMA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ema = EmaGuard::set(800);
+        assert_eq!(adaptive_group(), MIN_GROUP);
+
+        let pages = allocate(20);
+        let sec = page_table().pages[&pages[0]].section.clone();
+        for i in 0..20 {
+            assert!(write_physical(&pages, i * PAGE, &(0xC000u64 + i as u64).to_le_bytes()));
+        }
+
+        // 场景 A：`< 4 GiB` Port 1 保留区。先铺 12 块碎视图（> MIN_GROUP），再经 scatter 重映同内容：
+        // 严禁跳过或修剪，必须经 `unmap_excess_views_yielding` 剥离后合并为单块 12 页连续视图。
+        const LOW_N: usize = 12;
+        let low = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            LOW_N * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(low, 0);
+        assert!(low + LOW_N * PAGE <= FOUR_GIB);
+        let low_at = |k: usize| (low + k * PAGE) as *mut c_void;
+
+        for i in 0..LOW_N {
+            assert_eq!(XMemMapPhysicalPages(low_at(i), 1, &pages[i]), low_at(i));
+        }
+        assert_eq!(physical().views.range(low..low + LOW_N * PAGE).count(), LOW_N);
+        assert_eq!(sec.active_views.load(Ordering::Relaxed), LOW_N as u32);
+
+        let low_addrs: Vec<*mut c_void> = (0..LOW_N).map(low_at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(low_addrs.as_ptr(), LOW_N, pages[0..LOW_N].as_ptr()), 1);
+        {
+            let phys = physical();
+            let views: Vec<(usize, usize)> = phys
+                .views
+                .range(low..low + LOW_N * PAGE)
+                .map(|(&b, &(l, _))| (b, l))
+                .collect();
+            assert_eq!(views, vec![(low, LOW_N * PAGE)], "< 4 GiB scatter 合并段必须保持整段单视图");
+        }
+        assert_eq!(sec.active_views.load(Ordering::Relaxed), 1);
+        for i in 0..LOW_N {
+            assert_eq!(unsafe { *low_at(i).cast::<u64>() }, 0xC000 + i as u64);
+        }
+
+        // 再次 scatter 映射相同 `< 4 GiB` 单视图应命中同页跳过。
+        let same_before = MAP_SAME.load(Ordering::Relaxed);
+        assert_eq!(XMemMapPhysicalPagesScatter(low_addrs.as_ptr(), LOW_N, pages[0..LOW_N].as_ptr()), 1);
+        if map_same_skip() {
+            assert!(MAP_SAME.load(Ordering::Relaxed) >= same_before + LOW_N as u64);
+        }
+
+        // 跨大视图中部覆写 `[4..8)` -> 精准拆分为 3 块多页视图且 `active_views == 3`。
+        let mid_low: Vec<*mut c_void> = (4..8).map(low_at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(mid_low.as_ptr(), 4, pages[12..16].as_ptr()), 1);
+        {
+            let phys = physical();
+            let views: Vec<(usize, usize)> = phys
+                .views
+                .range(low..low + LOW_N * PAGE)
+                .map(|(&b, &(l, _))| (b, l))
+                .collect();
+            assert_eq!(
+                views,
+                vec![(low, 4 * PAGE), (low + 4 * PAGE, 4 * PAGE), (low + 8 * PAGE, 4 * PAGE)]
+            );
+        }
+        assert_eq!(sec.active_views.load(Ordering::Relaxed), 3);
+        for i in 0..4 {
+            assert_eq!(unsafe { *low_at(i).cast::<u64>() }, 0xC000 + i as u64);
+            assert_eq!(unsafe { *low_at(4 + i).cast::<u64>() }, 0xC00C + i as u64);
+            assert_eq!(unsafe { *low_at(8 + i).cast::<u64>() }, 0xC008 + i as u64);
+        }
+        assert_eq!(XMemMapPhysicalPagesScatter(low_addrs.as_ptr(), LOW_N, std::ptr::null()), 1);
+        assert_eq!(sec.active_views.load(Ordering::Relaxed), 0);
+
+        // 场景 B：`>= 4 GiB` 覆盖 10 块严格内部碎视图（> MIN_GROUP）+ 左右各 1 块跨边界大视图。
+        let high = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            18 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(high, 0);
+        assert!(high >= FOUR_GIB);
+        let high_at = |k: usize| (high + k * PAGE) as *mut c_void;
+
+        assert_eq!(XMemMapPhysicalPages(high_at(0), 4, pages[0..4].as_ptr()), high_at(0));
+        let frag_addrs: Vec<*mut c_void> = (4..14).map(high_at).collect();
+        let frag_rev: Vec<usize> = pages[10..20].iter().rev().copied().collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(frag_addrs.as_ptr(), 10, frag_rev.as_ptr()), 1);
+        assert_eq!(XMemMapPhysicalPages(high_at(14), 4, pages[4..8].as_ptr()), high_at(14));
+        assert_eq!(physical().count_interior_views_in(high + 2 * PAGE, 14 * PAGE, 16), 10);
+        assert_eq!(sec.active_views.load(Ordering::Relaxed), 12);
+
+        EMA_OP_US.store(800, Ordering::Relaxed);
+        let span_addrs: Vec<*mut c_void> = (2..16).map(high_at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(span_addrs.as_ptr(), 14, pages[0..14].as_ptr()), 1);
+        {
+            let phys = physical();
+            let views: Vec<(usize, usize)> = phys
+                .views
+                .range(high..high + 18 * PAGE)
+                .map(|(&b, &(l, _))| (b, l))
+                .collect();
+            assert_eq!(
+                views,
+                vec![(high, 2 * PAGE), (high + 2 * PAGE, 14 * PAGE), (high + 16 * PAGE, 2 * PAGE)]
+            );
+        }
+        assert_eq!(sec.active_views.load(Ordering::Relaxed), 3);
+        assert_eq!(unsafe { *high_at(0).cast::<u64>() }, 0xC000);
+        assert_eq!(unsafe { *high_at(1).cast::<u64>() }, 0xC001);
+        for k in 0..14 {
+            assert_eq!(unsafe { *high_at(2 + k).cast::<u64>() }, 0xC000 + k as u64);
+        }
+        assert_eq!(unsafe { *high_at(16).cast::<u64>() }, 0xC006);
+        assert_eq!(unsafe { *high_at(17).cast::<u64>() }, 0xC007);
+
+        // `>= 4 GiB` 重复 scatter 映射相同多页段命中跳过并归零清理。
+        let same_before = MAP_SAME.load(Ordering::Relaxed);
+        assert_eq!(XMemMapPhysicalPagesScatter(span_addrs.as_ptr(), 14, pages[0..14].as_ptr()), 1);
+        if map_same_skip() {
+            assert!(MAP_SAME.load(Ordering::Relaxed) >= same_before + 14);
+        }
+        let all_high: Vec<*mut c_void> = (0..18).map(high_at).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(all_high.as_ptr(), 18, std::ptr::null()), 1);
+        assert!(physical().views.range(high..high + 18 * PAGE).next().is_none());
+        assert_eq!(sec.active_views.load(Ordering::Relaxed), 0);
+
+        assert_eq!(XMemFreePhysicalPages(20, pages.as_ptr()), 1);
     }
 }
 

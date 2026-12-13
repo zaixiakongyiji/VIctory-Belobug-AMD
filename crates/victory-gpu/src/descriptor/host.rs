@@ -578,6 +578,9 @@ struct Flip {
     late: Option<u64>,
     /// When it was asked (`crate::host::now_ms`), for `crate::texlate`.
     asked: u64,
+    /// 是否要求对应宿主纹理已确认完成首传落地（`show_after` / `show_ahead` 为 `true`）；
+    /// 若所属列表未实际上传（如 `staging()` 暂挂或 `detile_checked` 失败），重入队列而非暴露脏回收显存。
+    require_uploaded: bool,
 }
 
 /// Whether a title slot shows a texture that is new to it only once the
@@ -3391,7 +3394,7 @@ impl HostHeap {
             } else {
                 0
             };
-            let flip = Flip { after, heap, index, handle, key, late, asked };
+            let flip = Flip { after, heap, index, handle, key, late, asked, require_uploaded: true };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
         job.on_fail(move || requeue_ahead(heap, index, handle, key));
@@ -3407,7 +3410,8 @@ impl HostHeap {
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
-            && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
+            && crate::resource::host_copy(resource as crate::object::This)
+                .is_some_and(|copy| !copy.is_uploaded_on_gpu())
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
             return self.texture_slot_show_after(list, index, handle);
@@ -3488,8 +3492,9 @@ impl HostHeap {
         if show_after()
             && self.made.get(index).unwrap_or(0) != key
             && let Some(res) = resolved_texture
-            && let Some(tex) = made.kept.as_ref()
-            && crate::pool::fresh(tex)
+            && made.kept.is_some()
+            && crate::resource::made_copy(res as crate::object::This)
+                .is_some_and(|copy| !copy.is_uploaded_on_gpu())
             && !crate::texture::ahead::there(res as crate::object::This)
         {
             return self.texture_slot_show_after(list, index, handle);
@@ -3616,8 +3621,9 @@ impl HostHeap {
                 if show_after_on
                     && self.made.get(it.index).unwrap_or(0) != key
                     && let Some(res) = resolved_texture
-                    && let Some(tex) = made.kept.as_ref()
-                    && crate::pool::fresh(tex)
+                    && made.kept.is_some()
+                    && crate::resource::made_copy(res as crate::object::This)
+                        .is_some_and(|copy| !copy.is_uploaded_on_gpu())
                     && !crate::texture::ahead::there(res as crate::object::This)
                 {
                     fallbacks.push((1, it.index, it.handle));
@@ -3711,7 +3717,9 @@ impl HostHeap {
         let asked = crate::host::now_ms();
         list.defer_host(move || {
             let after = crate::host::submissions().0;
-            let flip = Flip { after, heap, index, handle, key, late, asked };
+            // `texture_slot_show_after` 与 `texture_slot_flip`（`shows_other` 换图）统一要求目标纹理已首传落地；
+            // RTV/DSV/UAV 等非流式纹理创建即 `UPLOAD_READY`，不会被误拦。
+            let flip = Flip { after, heap, index, handle, key, late, asked, require_uploaded: true };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -3772,6 +3780,18 @@ impl HostHeap {
                     requeue.push(f.index);
                     continue;
                 }
+            }
+            // 确认延迟翻页的流式纹理已真正完成首传落地；若所属列表因 staging 暂挂、解平铺失败未实际上传，
+            // 或宿主副本在翻页前被淘汰（`made_copy == None` 且需 CPU 首传），维持原图/`neutral` 占位并重入队列，
+            // 严禁落入 `make()` 现分配未上传池块暴露脏回收显存。
+            if f.require_uploaded
+                && let Some(View::Shader(res, _)) = placed_texture(&view).or_else(|| Some(view.clone()))
+                && crate::resource::buffer_bytes(res as crate::object::This).is_none()
+                && !crate::resource::is_texture_uploaded_on_gpu(res as crate::object::This)
+            {
+                TEX_HEALTH[0].fetch_add(1, Relaxed);
+                requeue.push(f.index);
+                continue;
             }
             if let Some(kept) = make(&view, self.at(f.index)) {
                 TEX_HEALTH[5].fetch_add(1, Relaxed);
@@ -4660,6 +4680,42 @@ impl HostHeap {
             }
         } else {
             self.keep(index, res);
+        }
+    }
+
+    /// 当动态描述符槽对应的流式纹理尚未完成首传且本列表未能排入有效上传（如 `staging()` 暂挂或 `detile_checked` 失败）时，
+    /// 用安全 `neutral_for`（或对应空视图）覆写动态槽 `index`，严禁将未初始化回收显存直接暴露给着色器。
+    pub(crate) fn make_neutral_dynamic(
+        &self,
+        index: u32,
+        view: &View,
+        mut keep_dynamic: impl FnMut(&ID3D12Resource),
+    ) {
+        let kept = neutral_for(view, self.at(index));
+        self.put(index);
+        self.clear_twin(index);
+        if index >= self.count {
+            self.keep_none_fast(index);
+            if let Some(r) = kept.as_ref() {
+                keep_dynamic(r);
+            }
+        } else {
+            self.keep(index, kept);
+        }
+    }
+
+    /// 供 `ListViews` 动态表快速路径按槽记录词覆写安全 `neutral` 占位视图；
+    /// 若并发下视图已失效（`view_at` 返回 `None`），立即回退 `make_null` 清空动态槽防脏 SRV 残留。
+    pub(crate) fn make_neutral_dynamic_words(
+        &self,
+        index: u32,
+        words: [u32; 3],
+        keep_dynamic: impl FnMut(&ID3D12Resource),
+    ) {
+        if let Some(view) = super::view_at(words[1], words[2]) {
+            self.make_neutral_dynamic(index, &view, keep_dynamic);
+        } else {
+            self.make_null(index);
         }
     }
 
@@ -6413,7 +6469,16 @@ impl HostHeap {
                 self.keep_or_retire(index, kept, to_retire);
             }
             let late = Some(crate::frame::current());
-            let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::now_ms() };
+            let flip = Flip {
+                after,
+                heap: std::ptr::from_ref(self) as usize,
+                index,
+                handle,
+                key,
+                late,
+                asked: crate::host::now_ms(),
+                require_uploaded: false,
+            };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
             NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return (Some(view), stale);
@@ -12448,6 +12513,178 @@ mod tests {
         assert_eq!(heap.kept_raw[2].load(Acquire), 0);
         assert_eq!(heap.kept_raw[3].load(Acquire), 0);
         assert!(!heap.made(1) && !heap.made(2) && !heap.made(3));
+    }
+
+    #[test]
+    fn show_after_flip_requires_uploaded_once_past_1000ms_and_dynamic_neutral_fallback() {
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let stream_desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let stream_bytes = crate::resource::placed_bytes(&stream_desc).unwrap() as usize;
+        let stream_buf = Box::leak(vec![0x42u8; stream_bytes].into_boxed_slice());
+        let stream_tex = crate::resource::texture_at(stream_buf.as_ptr() as u64, &stream_desc).unwrap();
+        let stream_copy = crate::resource::host_copy(stream_tex).unwrap();
+        assert!(stream_copy.is_never_uploaded());
+        assert!(!stream_copy.is_uploaded_on_gpu());
+
+        // 超过原 `pool::fresh` 1000 ms 墙钟窗口后，只要未完成首传，仍必须严格受首传守卫保护。
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+        assert!(!stream_copy.is_uploaded_on_gpu());
+
+        let srv_desc = [98u32, 4, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, 0, 1, 0, 0, 0, 0];
+        let mut records = [[0u32; 8]; 4];
+        let h_stream = records[0].as_mut_ptr() as u64;
+        let view_stream = View::Shader(stream_tex as usize, Some(srv_desc));
+        crate::descriptor::record(h_stream, view_stream.clone());
+        let key_stream = record_key(h_stream);
+        assert_ne!(key_stream, 0);
+
+        // `show_later` 将标题槽置于 `neutral` 占位，且 `require_uploaded = true` 的 `Flip` 在未上传时禁止翻成真实 SRV 并自动重入队。
+        assert!(heap.show_later(5, h_stream));
+        assert!(!heap.made(5));
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip {
+            after: 0,
+            heap: std::ptr::from_ref(&heap) as usize,
+            index: 5,
+            handle: h_stream,
+            key: key_stream,
+            late: Some(1),
+            asked: crate::host::now_ms(),
+            require_uploaded: true,
+        });
+        let _ = heap.texture_slots_flip();
+        assert!(!heap.made(5), "未完成首传的流式纹理绝不可翻成真实 SRV 暴露脏显存");
+        assert!(heap.queued.may(5), "被首传守卫拦截的槽位必须重入纹理队列等待重试");
+
+        // 一旦首传落地，`Flip` 立即放行真实 SRV。
+        stream_copy.mark_uploaded_ready();
+        assert!(stream_copy.is_uploaded_on_gpu());
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip {
+            after: 0,
+            heap: std::ptr::from_ref(&heap) as usize,
+            index: 5,
+            handle: h_stream,
+            key: key_stream,
+            late: Some(1),
+            asked: crate::host::now_ms(),
+            require_uploaded: true,
+        });
+        let _ = heap.texture_slots_flip();
+        assert!(heap.made(5), "完成首传后必须立即放行真实 SRV");
+
+        // RTV 目标纹理创建即就绪，绝不被 `require_uploaded` 误拦。
+        let rt_desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0, 1, 0];
+        let rt_buf = Box::leak(vec![0u8; 64 * 64 * 4].into_boxed_slice());
+        let rt_tex = crate::resource::texture_at(rt_buf.as_ptr() as u64, &rt_desc).unwrap();
+        let rt_copy = crate::resource::host_copy(rt_tex).unwrap();
+        assert!(rt_copy.is_uploaded_on_gpu());
+        let h_rt = records[1].as_mut_ptr() as u64;
+        let rt_srv = [28u32, 4, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, 0, 1, 0, 0, 0, 0];
+        crate::descriptor::record(h_rt, View::Shader(rt_tex as usize, Some(rt_srv)));
+        let key_rt = record_key(h_rt);
+        assert!(heap.show_later(6, h_rt));
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip {
+            after: 0,
+            heap: std::ptr::from_ref(&heap) as usize,
+            index: 6,
+            handle: h_rt,
+            key: key_rt,
+            late: Some(1),
+            asked: crate::host::now_ms(),
+            require_uploaded: true,
+        });
+        let _ = heap.texture_slots_flip();
+        assert!(heap.made(6), "RTV 目标纹理必须立即可翻页放行");
+
+        // 验证动态表安全占位覆写 `make_neutral_dynamic` 与失效记录词回退 `make_null`。
+        let mut kept_neutral = false;
+        heap.make_neutral_dynamic(heap.count, &view_stream, |_| {
+            kept_neutral = true;
+        });
+        assert!(kept_neutral);
+        heap.make_neutral_dynamic_words(heap.count + 1, [0, 0, 0], |_| {});
+
+        // 回归 1：`made_copy == None`（尚未创建或翻页前被淘汰）的流式纹理必须被 `require_uploaded` 拦截重排，
+        // 且不得在拦截过程中触发 `host_copy` 分配；同条件下 RTV 纹理仍应直接放行。
+        let evicted_buf = Box::leak(vec![0x19u8; stream_bytes].into_boxed_slice());
+        let evicted_tex = crate::resource::texture_at(evicted_buf.as_ptr() as u64, &stream_desc).unwrap();
+        assert!(crate::resource::made_copy(evicted_tex).is_none());
+        let h_evicted = records[2].as_mut_ptr() as u64;
+        crate::descriptor::record(h_evicted, View::Shader(evicted_tex as usize, Some(srv_desc)));
+        let key_evicted = record_key(h_evicted);
+        assert!(heap.show_later(7, h_evicted));
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip {
+            after: 0,
+            heap: std::ptr::from_ref(&heap) as usize,
+            index: 7,
+            handle: h_evicted,
+            key: key_evicted,
+            late: Some(1),
+            asked: crate::host::now_ms(),
+            require_uploaded: true,
+        });
+        let _ = heap.texture_slots_flip();
+        assert!(!heap.made(7), "made_copy == None 的流式纹理严禁绕过首传守卫");
+        assert!(crate::resource::made_copy(evicted_tex).is_none(), "拦截路径不得触发宿主纹理分配");
+        assert!(heap.queued.may(7), "被拦截的淘汰纹理槽位必须重入纹理队列");
+
+        let unmade_rt_buf = Box::leak(vec![0u8; 64 * 64 * 4].into_boxed_slice());
+        let unmade_rt_tex = crate::resource::texture_at(unmade_rt_buf.as_ptr() as u64, &rt_desc).unwrap();
+        assert!(crate::resource::made_copy(unmade_rt_tex).is_none());
+        let h_unmade_rt = records[3].as_mut_ptr() as u64;
+        crate::descriptor::record(h_unmade_rt, View::Shader(unmade_rt_tex as usize, Some(rt_srv)));
+        let key_unmade_rt = record_key(h_unmade_rt);
+        assert!(heap.show_later(8, h_unmade_rt));
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip {
+            after: 0,
+            heap: std::ptr::from_ref(&heap) as usize,
+            index: 8,
+            handle: h_unmade_rt,
+            key: key_unmade_rt,
+            late: Some(1),
+            asked: crate::host::now_ms(),
+            require_uploaded: true,
+        });
+        let _ = heap.texture_slots_flip();
+        assert!(heap.made(8), "made_copy == None 的 RTV 目标纹理必须放行");
+
+        // 回归 2：`texture_slot_flip`（`shows_other` 换图，`late == None`）同样受 `require_uploaded` 保护，
+        // 未完成首传的新纹理必须保留原有效视图并重入队，首传落地后再完成翻页。
+        let newer_buf = Box::leak(vec![0x55u8; stream_bytes].into_boxed_slice());
+        let newer_tex = crate::resource::texture_at(newer_buf.as_ptr() as u64, &stream_desc).unwrap();
+        let newer_copy = crate::resource::host_copy(newer_tex).unwrap();
+        assert!(!newer_copy.is_uploaded_on_gpu());
+        // 槽 6 当前已展示有效 RTV（`key_rt`）；将记录原地替换为未首传新纹理后执行 `late: None` 翻页。
+        crate::descriptor::record(h_rt, View::Shader(newer_tex as usize, Some(srv_desc)));
+        let key_newer = record_key(h_rt);
+        assert_ne!(key_newer, key_rt);
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip {
+            after: 0,
+            heap: std::ptr::from_ref(&heap) as usize,
+            index: 6,
+            handle: h_rt,
+            key: key_newer,
+            late: None,
+            asked: crate::host::now_ms(),
+            require_uploaded: true,
+        });
+        let _ = heap.texture_slots_flip();
+        assert_eq!(heap.made.get(6), Some(key_rt), "未首传新纹理的 shows_other 翻页必须保留完好旧视图");
+        assert!(heap.queued.may(6), "被拦截的 shows_other 槽位必须重入队列");
+        newer_copy.mark_uploaded_ready();
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip {
+            after: 0,
+            heap: std::ptr::from_ref(&heap) as usize,
+            index: 6,
+            handle: h_rt,
+            key: key_newer,
+            late: None,
+            asked: crate::host::now_ms(),
+            require_uploaded: true,
+        });
+        let _ = heap.texture_slots_flip();
+        assert_eq!(heap.made.get(6), Some(key_newer), "新纹理首传落地后 shows_other 翻页立即生效");
     }
 }
 

@@ -1231,29 +1231,39 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
-    upload_from_inner(list, resource, &copy, first);
+    let _ = upload_from_inner(list, resource, &copy, first);
 }
 
+/// 列表内记录该资源已成功挂接有效 `PreludeUpload` 的去重键位（bit 62，与 bit 63/61 互不冲突）。
+const STAGED_ON_LIST: usize = 1 << 62;
+
 /// 已持有 `HostTexture` 副本时的 [`upload_from`] 快速入口，跳过二次 `resource::host_copy` 加锁。
+/// 返回 `true` 表示该纹理对本列表着色器安全可读（已完成过首传、已被 GPU 写入，或已成功为本列表挂接有效序幕上传）；
+/// 返回 `false` 表示该纹理从未首传且本次未能排入有效上传（如 `staging()` 暂挂或上次 `detile_checked` 失败），
+/// 调用方须在动态描述符表中回退 `neutral`，严禁暴露未初始化回收显存。
 pub(crate) fn upload_from_with(
     list: &HostList,
     resource: This,
     copy: &std::sync::Arc<crate::resource::HostTexture>,
     first: u32,
-) {
+) -> bool {
     let first = if crate::resource::held_only() { first } else { 0 };
     let (first_mip_use, first_res_use) =
         list.first_use_pair(1 << 63 | (resource as usize) << 4 | first as usize & 15, resource as usize);
     if !first_mip_use {
-        return;
+        return !copy.is_never_uploaded()
+            || host_wrote(resource as usize)
+            || list.used(STAGED_ON_LIST | resource as usize);
     }
     if !first_res_use && staged_from(resource) <= first {
-        return;
+        return !copy.is_never_uploaded()
+            || host_wrote(resource as usize)
+            || list.used(STAGED_ON_LIST | resource as usize);
     }
     if host_wrote(resource as usize) {
-        return;
+        return true;
     }
-    upload_from_inner(list, resource, copy, first);
+    upload_from_inner(list, resource, copy, first)
 }
 
 fn upload_from_inner(
@@ -1261,10 +1271,10 @@ fn upload_from_inner(
     resource: This,
     copy: &std::sync::Arc<crate::resource::HostTexture>,
     first: u32,
-) {
+) -> bool {
     ahead::listed(copy);
     let Some(staging) = staging(resource, copy, first) else {
-        return;
+        return !copy.is_never_uploaded();
     };
     use std::sync::atomic::Ordering::Relaxed;
     let picking = PICKING.get();
@@ -1312,6 +1322,10 @@ fn upload_from_inner(
     // record `CopyTextureRegion`. This guarantees zero frames of latency when
     // title memory changes (including 3-buffer Bink video rings) and eliminates
     // the race with `VICTORY_JOIN_PARTS` / `VICTORY_THIN`.
+    // 若从未完成首传且上次 `detile_checked` 已失败（`incomplete == true`），仍允许挂接序幕以便自愈重试，
+    // 但向本列表返回 `false`，令动态表槽回退 `neutral` 而非在本次绘制暴露脏回收显存。
+    let prev_incomplete = copy.is_never_uploaded()
+        && staging.last.lock().unwrap_or_else(|e| e.into_inner()).incomplete;
     let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
     list.defer_texture(PreludeUpload {
         staging,
@@ -1325,6 +1339,12 @@ fn upload_from_inner(
             std::sync::atomic::AtomicU64::new(0),
         ]),
     });
+    if !prev_incomplete {
+        list.first_use(STAGED_ON_LIST | resource as usize);
+        true
+    } else {
+        false
+    }
 }
 
 /// A title texture deferred to submission time so `staging.refresh()` runs
@@ -1441,12 +1461,14 @@ impl PreludeUpload {
         } else {
             self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take()
         };
+        let mut copied = false;
         if let Some((levels, bytes)) = prefill {
             let _p2_pf = crate::phase2_prof::span(crate::phase2_prof::t::PREL_PREFILL);
             if prefill_levels(host_list, cmd_list, &self.copy, self.resource, levels, &bytes) {
                 let prefilled_mask = (0..levels.min(SUBS - 1)).fold(0, |subs, level| subs | sub_bit(level));
                 self.copy.card.note_brought(prefilled_mask);
                 crate::texlate::whole(self.resource);
+                copied = true;
             }
         }
         // The staging buffer lives as long as `self.staging`, which the list's
@@ -1476,6 +1498,12 @@ impl PreludeUpload {
             };
             // SAFETY: an open prelude list; both locations name live resources.
             unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            copied = true;
+        }
+        if copied && (self.on_demand.is_none() || self.staging.detiled.load(Relaxed) != 0) {
+            // 直连队列序幕已录制真实拷贝，待本次提交号落地后对共享标题堆全面放行。
+            self.copy
+                .mark_uploaded_in_submission(crate::host::submissions().0);
         }
     }
 }
@@ -1640,6 +1668,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         let write_seq = NEXT_REC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         list.defer_host(move || {
             copy.card.note_card_write(list_rec, write_seq, subs, whole);
+            copy.mark_uploaded_in_submission(crate::host::submissions().0);
         });
     }
     let Some(on_demand) = crate::resource::host_tiled(resource) else {
@@ -1896,15 +1925,7 @@ fn pre_refresh_pool() -> &'static Arc<PreRefreshPool> {
 }
 
 fn pre_refresh_worker(pool: Arc<PreRefreshPool>) {
-    // 后台纹理预刷线程固定低优先级，严防抢占提交、录制及游戏主线程。
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-        };
-        // SAFETY: 仅调整当前后台预刷线程优先级。
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-    }
+    // 维持标准 NORMAL 优先级，避免高 CPU 占用切区时被饿死导致流式纹理预刷断流。
     loop {
         let weak = {
             let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3846,5 +3867,40 @@ mod card_write_tests {
         assert!(!super::prerefresh_can_stamp_non_watched(true, true));
         assert!(!super::prerefresh_can_stamp_non_watched(false, false));
         assert!(!super::prerefresh_can_stamp_non_watched(false, true));
+    }
+
+    #[test]
+    fn upload_from_with_reports_unsafe_on_incomplete_unuploaded_texture_and_recovers_after_upload() {
+        let Some(host) = crate::host::host() else { return };
+        let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let bytes = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        let backing = Box::leak(vec![0x77u8; bytes].into_boxed_slice());
+        let tex = crate::resource::texture_at(backing.as_ptr() as u64, &desc).unwrap();
+        let copy = crate::resource::host_copy(tex).unwrap();
+        assert!(copy.is_never_uploaded());
+
+        // 先构造该纹理的 staging，并模拟上次 `detile_checked` 失败（`incomplete == true`）。
+        let st = super::staging(tex, &copy, 0).expect("staging must allocate for 64x64 BC7");
+        st.last.lock().unwrap_or_else(|e| e.into_inner()).incomplete = true;
+
+        let list1 = host.new_list().unwrap();
+        assert!(
+            !super::upload_from_with(&list1, tex, &copy, 0),
+            "从未首传且上次解平铺失败的纹理必须返回 false 以触发动态表 neutral 回退"
+        );
+        // 同列表二次调用同样必须保持返回 false，不因 first_use 去重误判安全。
+        assert!(!super::upload_from_with(&list1, tex, &copy, 0));
+
+        // 模拟解平铺恢复正常后的新列表：成功挂接序幕上传后立即返回 true。
+        st.last.lock().unwrap_or_else(|e| e.into_inner()).incomplete = false;
+        let list2 = host.new_list().unwrap();
+        assert!(super::upload_from_with(&list2, tex, &copy, 0));
+        assert!(super::upload_from_with(&list2, tex, &copy, 0));
+
+        // 即使再次出现 incomplete，只要纹理已经完成过首传，仍返回 true（不再暴露脏回收显存）。
+        st.last.lock().unwrap_or_else(|e| e.into_inner()).incomplete = true;
+        copy.mark_uploaded_ready();
+        let list3 = host.new_list().unwrap();
+        assert!(super::upload_from_with(&list3, tex, &copy, 0));
     }
 }

@@ -429,7 +429,7 @@ fn early_budgets() -> (u64, u64) {
         let ms = |name: &str, default: u64| {
             std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
         };
-        (ms("VICTORY_EARLY_TEXTURES_MS", 5), ms("VICTORY_BAKE_TEXTURES_MS", 1500))
+        (ms("VICTORY_EARLY_TEXTURES_MS", 12), ms("VICTORY_BAKE_TEXTURES_MS", 1500))
     })
 }
 
@@ -2935,15 +2935,19 @@ fn heap_tex_loop_budget_exceeded(
         || scanned_over_budget >= MAX_FRESH_FLOOR_SCANNED
 }
 
-/// 非烘焙态同步 `heap_textures` 默认单轮时间预算（毫秒），收紧至 5 ms，其余到期纹理交由 `texture::ahead` / `PreRefreshPool` 后台推进。
-const DEFAULT_TEXTURE_STAGE_MS: u64 = 5;
-/// 非烘焙态废除低帧率反向抬升负反馈，与 `DEFAULT_TEXTURE_STAGE_MS` 一致严守 5 ms 上限。
+/// 非烘焙态同步 `heap_textures` 默认单轮上传时间预算（毫秒，仅计上传循环，不含前置 `bk` 账本整理）。
+const DEFAULT_TEXTURE_STAGE_MS: u64 = 16;
+/// 非烘焙态在真实待传积压下的温和追赶时间预算（毫秒），仅由队列积压触发，绝不按慢帧反向抬升。
+const BACKLOG_TEXTURE_STAGE_MS: u64 = 22;
+/// 触发非烘焙态温和追赶的 `on_time` 到期队列积压门槛（排回千级水位后自动回落至常规 16 ms / 1× 预算）。
+const NON_BAKE_BACKLOG_DUE_THRESHOLD: usize = 2048;
+/// 非烘焙态废除低帧率反向抬升负反馈，无积压慢帧恒守 `DEFAULT_TEXTURE_STAGE_MS`。
 #[cfg(test)]
 const LOW_FPS_TEXTURE_STAGE_MS: u64 = DEFAULT_TEXTURE_STAGE_MS;
-/// 历史低帧率帧耗门槛常量（仅单测校验非烘焙不再反向抬升）。
+/// 历史低帧率帧耗门槛常量（仅单测校验非烘焙不再按慢帧反向抬升）。
 #[cfg(test)]
 const LOW_FPS_FRAME_MS_THRESHOLD: u64 = 60;
-/// 触发 `baking` 追赶放大与非烘焙续跑判定的真实 `partly + fresh` 积压门槛。
+/// 触发 `baking` 与非烘焙追赶放大的真实 `partly + fresh` 积压门槛。
 const EARLY_CATCHUP_FRESH_THRESHOLD: usize = 256;
 /// 烘焙态（`baking == true`）默认单轮时间预算（毫秒），完整保留加载与角色面部烘焙精确同步门控。
 const BAKE_TEXTURE_STAGE_MS: u64 = 250;
@@ -2955,10 +2959,16 @@ const AHEAD_DEFER_FP_FRESH_THRESHOLD: usize = 512;
 /// 因此 `2` 在数学上绝不与有效指纹或无复查碰撞。
 const DEFERRED_RECHECK_FINGERPRINT: u64 = 2;
 
-/// 计算非烘焙态的单帧同步纹理时间上限：废除 `frame_time_ms >= 60` 反向抬升负反馈，恒定收紧至 `5 ms`。
+/// 计算非烘焙态常规单帧同步纹理时间上限：废除 `frame_time_ms >= 60` 慢帧负反馈，恒定 `16 ms`。
 #[inline]
 fn adaptive_non_bake_stage_ms(_frame_time_ms: u64, _limited_host_ram: bool) -> u64 {
     DEFAULT_TEXTURE_STAGE_MS
+}
+
+/// 判定非烘焙态当前是否存在真实待传纹理积压（仅看真实 `fresh_due` 与高水位 `on_time`，绝不看帧耗）。
+#[inline]
+const fn is_non_bake_backlog(catchup: bool, on_time: usize, fresh_due: usize) -> bool {
+    catchup && (fresh_due >= EARLY_CATCHUP_FRESH_THRESHOLD || on_time >= NON_BAKE_BACKLOG_DUE_THRESHOLD)
 }
 
 /// 判定 `texture::ahead` 突发上传是否可将 `48 KiB` 同步 `fingerprint()` 延迟至下次安全复查窗口：
@@ -3004,12 +3014,24 @@ struct HeapTextureBudgetInput {
 }
 
 /// 计算单轮 `heap_textures` 的 `(时间上限, 字节上限)`：
-/// - `early_textures` 传入 `pass_budget` 时直接尊重该预算（非烘焙默认 5 ms / 64 MiB，烘焙 1500 ms / 2 GiB），
-///   不再因 `fresh_due >= 256` 或低帧率反向抬升至 24/32 ms 或 3× 字节；
-/// - `baking == true` 完整保留既有 250 ms 默认上限及 `catchup` 3× 时间/字节放大，绝不损伤角色面部精确烘焙；
-/// - 非烘焙态默认收紧至 `5 ms` + `1× per_frame_bytes`，尊重显式 `VICTORY_TEXTURE_STAGE_MS` 与 `remaining_ms` 钳位。
+/// - `baking == true` 及烘焙 `pass_budget` 100% 保持原样（250 / 750 / 1500 ms + 3× 字节），严守角色面部精确烘焙；
+/// - 非烘焙常规帧：`early_textures` 默认 12 ms / 64 MiB，常规 `heap_textures` 16 ms / 1× 字节，绝不按慢帧反向抬升；
+/// - 仅当存在真实待传积压（`fresh_due >= 256` 或 `on_time >= 2048` 且开启 `catchup`）时，将非烘焙上传预算温和放宽至
+///   `22 ms` 与 `2× per_frame_bytes` 以快速排空积压；同时完整尊重显式 `VICTORY_TEXTURE_STAGE_MS` 与 `remaining_ms` 钳位。
 fn heap_texture_pass_budget(input: HeapTextureBudgetInput) -> (std::time::Duration, u64) {
-    if let Some((ms, bytes, _is_bake)) = input.pass_budget {
+    let non_bake_backlog = is_non_bake_backlog(input.catchup, input.on_time, input.fresh_due);
+    if let Some((ms, bytes, is_bake)) = input.pass_budget {
+        if !is_bake && non_bake_backlog {
+            let cap_ms = input
+                .explicit_span_ms
+                .map_or(BACKLOG_TEXTURE_STAGE_MS, |e| e.min(BACKLOG_TEXTURE_STAGE_MS));
+            let upgraded_ms = ms.max(cap_ms);
+            let upgraded_bytes = input
+                .spent_bytes
+                .saturating_add(bytes)
+                .max(input.per_frame_bytes.saturating_mul(2));
+            return (std::time::Duration::from_millis(upgraded_ms), upgraded_bytes);
+        }
         return (
             std::time::Duration::from_millis(ms),
             input.spent_bytes.saturating_add(bytes),
@@ -3027,13 +3049,21 @@ fn heap_texture_pass_budget(input: HeapTextureBudgetInput) -> (std::time::Durati
         };
         return (std::time::Duration::from_millis(span_ms), bytes);
     }
-    let mut span_ms = input
-        .explicit_span_ms
-        .unwrap_or_else(|| adaptive_non_bake_stage_ms(input.frame_time_ms, input.limited_host_ram));
+    let default_ms = if non_bake_backlog {
+        BACKLOG_TEXTURE_STAGE_MS
+    } else {
+        adaptive_non_bake_stage_ms(input.frame_time_ms, input.limited_host_ram)
+    };
+    let mut span_ms = input.explicit_span_ms.unwrap_or(default_ms);
     if let Some(rem) = input.remaining_ms {
         span_ms = span_ms.min(rem);
     }
-    (std::time::Duration::from_millis(span_ms), input.per_frame_bytes)
+    let bytes = if non_bake_backlog {
+        input.per_frame_bytes.saturating_mul(2)
+    } else {
+        input.per_frame_bytes
+    };
+    (std::time::Duration::from_millis(span_ms), bytes)
 }
 
 /// 同帧同堆 `heap_textures` 干净排空记录。
@@ -5571,9 +5601,6 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
         }
-        // 将 `began` 提前至 `HT_BOOKKEEP`（`texture_slots_due` 扫队）之前，使切区 `8–11 ms` `bk`
-        // 严格纳入单轮循环时间上限与 `HEAP_TEX_GATE` 剩余预算统计。
-        let began = std::time::Instant::now();
         let _p2_ht_bk = crate::phase2_prof::span(crate::phase2_prof::t::HT_BOOKKEEP);
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
@@ -5766,6 +5793,8 @@ impl State {
         drop(_p2_ht_bk);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::HT_SLOTS_SCANNED, due.len() as u64);
         let _p2_ht_up = crate::phase2_prof::span(crate::phase2_prof::t::HT_LOOP_UPLOAD);
+        // 预算计时仅覆盖上传循环，与前置 `HT_BOOKKEEP` 账本整理严格分离，防止账本耗时把第 0 步直接判超时。
+        let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
         let mut budget_truncated = false;
@@ -6072,8 +6101,8 @@ impl State {
                     continue;
                 }
             };
-            let texture = match crate::resource::host_resource_outcome(resource) {
-                crate::resource::HostResourceOutcome::Made(tex) => tex,
+            let copy = match crate::resource::host_resource_outcome(resource) {
+                crate::resource::HostResourceOutcome::Made(copy) => copy,
                 crate::resource::HostResourceOutcome::Deferred => {
                     HEAP_TEXTURES_DEFERRED.fetch_add(1, Ordering::Relaxed);
                     refused += 1;
@@ -6101,7 +6130,7 @@ impl State {
                     continue;
                 }
             };
-            if !crate::texture::title_written(&texture) {
+            if copy.flags() & 0x7 != 0 {
                 at_once();
                 queue_ops.push(crate::descriptor::host::TextureQueueOp::Done {
                     index,
@@ -6112,22 +6141,19 @@ impl State {
             }
             // 若本槽系突发期延迟指纹的 `texture::ahead` 复查，且后台拷贝仍在途中（`ahead == PENDING`），
             // 直接续排下次复查，避免重复挂接 `ahead::take` 或丢失复查链。
-            if deferred_recheck
-                && !crate::texture::ahead::there(resource)
-                && crate::resource::made_copy(resource).is_some_and(|copy| {
-                    let st = copy.ahead.load(Ordering::Acquire);
-                    st != crate::texture::ahead::NONE && st != crate::texture::ahead::LISTED
-                })
-            {
-                if let Some(checked) = initial_checked {
-                    queue_ops.push(crate::descriptor::host::TextureQueueOp::Recheck {
-                        index,
-                        write,
-                        due: frame + RECHECK_FRAMES[0],
-                        checked,
-                    });
+            if deferred_recheck && !crate::texture::ahead::there(resource) {
+                let st = copy.ahead.load(Ordering::Acquire);
+                if st != crate::texture::ahead::NONE && st != crate::texture::ahead::LISTED {
+                    if let Some(checked) = initial_checked {
+                        queue_ops.push(crate::descriptor::host::TextureQueueOp::Recheck {
+                            index,
+                            write,
+                            due: frame + RECHECK_FRAMES[0],
+                            checked,
+                        });
+                    }
+                    continue;
                 }
-                continue;
             }
             let tabled = crate::texture::is_staged(resource);
             let first = match (&placed, &view) {
@@ -6146,9 +6172,13 @@ impl State {
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if shows_other && let Some(h) = handle {
-                    let _ = host.mirror(index, h, true);
+                    if !copy.is_uploaded_on_gpu() && !crate::texture::ahead::there(resource) {
+                        host.texture_slot_flip(list, index, h);
+                    } else {
+                        let _ = host.mirror(index, h, true);
+                    }
                 }
-                if late && crate::pool::fresh(&texture) && !crate::texture::ahead::there(resource) {
+                if late && !copy.is_uploaded_on_gpu() && !crate::texture::ahead::there(resource) {
                     if let Some(h) = handle {
                         host.texture_slot_show_after(list, index, h);
                     }
@@ -6169,7 +6199,7 @@ impl State {
                 continue;
             }
             pass_cache.invalidate_unchanged(resource as usize);
-            let ahead = if late && !tabled && crate::pool::fresh(&texture) {
+            let ahead = if late && !tabled && copy.is_never_uploaded() {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
                 None
@@ -6212,9 +6242,9 @@ impl State {
                 host.texture_slot_show_after(list, index, h);
             }
             #[cfg(feature = "diagnostics")]
-            if crate::book::on() && crate::pool::fresh(&texture) {
+            if crate::book::on() && !copy.is_uploaded_on_gpu() {
                 use windows::core::Interface;
-                let raw = texture.as_raw() as usize;
+                let raw = copy.texture.as_raw() as usize;
                 let asked = crate::host::submissions();
                 list.defer_host(move || {
                     let (started, finished) = crate::host::submissions();
@@ -6291,7 +6321,12 @@ impl State {
         }
         host.commit_texture_queue_ops(&queue_ops);
         if should_mark_non_bake_gate(baking, on_time, room) {
-            let full_bytes_cap = per_frame;
+            let non_bake_backlog = is_non_bake_backlog(catchup, on_time, fresh_due);
+            let full_bytes_cap = if non_bake_backlog {
+                per_frame.saturating_mul(2)
+            } else {
+                per_frame
+            };
             if should_grant_non_bake_remaining(
                 room,
                 is_early_pass,
@@ -6302,8 +6337,11 @@ impl State {
                 SPENT.load(Ordering::Relaxed),
                 full_bytes_cap,
             ) {
-                let frame_cap_ms = explicit_span_ms
-                    .unwrap_or_else(|| adaptive_non_bake_stage_ms(current_frame_ms, limited_ram));
+                let frame_cap_ms = explicit_span_ms.unwrap_or(if non_bake_backlog {
+                    BACKLOG_TEXTURE_STAGE_MS
+                } else {
+                    adaptive_non_bake_stage_ms(current_frame_ms, limited_ram)
+                });
                 let used_ms = began.elapsed().as_millis() as u64;
                 let rem_ms = frame_cap_ms.saturating_sub(used_ms);
                 tex_gate.mark_non_bake_remaining(frame, host_id, rem_ms);
@@ -7186,25 +7224,37 @@ impl State {
                         return (true, Some(words));
                     }
                 }
-                if let Some(view) = host.mirror(index, handle, true) {
-                    let (depth, is_buffer, is_depth) = if let Some((hit, is_buf, is_dep)) =
-                        self.srv_readable_hit(words, tested.0, buf_ep, tex_ep)
-                    {
-                        if hit {
-                            TESTED_DEPTH.set((tested.0, true));
-                        }
-                        (hit, is_buf, is_dep)
-                    } else {
-                        TESTED_DEPTH.set((tested.0, false));
-                        let (is_buf, is_dep) = self.readable(list, u.kind, &view);
-                        let depth = TESTED_DEPTH.get().1;
-                        TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                let Some(view) = crate::descriptor::view_words(words) else {
+                    let _ = host.mirror(index, handle, true);
+                    return (false, None);
+                };
+                let (depth, is_buffer, is_depth, tex_safe) = if let Some((hit, is_buf, is_dep)) =
+                    self.srv_readable_hit(words, tested.0, buf_ep, tex_ep)
+                {
+                    if hit {
+                        TESTED_DEPTH.set((tested.0, true));
+                    }
+                    (hit, is_buf, is_dep, true)
+                } else {
+                    TESTED_DEPTH.set((tested.0, false));
+                    let (is_buf, is_dep, tex_safe) = self.readable(list, u.kind, &view);
+                    let depth = TESTED_DEPTH.get().1;
+                    TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                    if tex_safe {
                         let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
                         self.note_srv_readable(words, tested.0, ep_side, is_buf, is_dep, depth);
-                        (depth, is_buf, is_dep)
-                    };
+                    }
+                    (depth, is_buf, is_dep, tex_safe)
+                };
+                if !tex_safe {
+                    // 未首传流式纹理且本次未能排入上传：严禁先 `host.mirror` 写入脏 SRV，
+                    // 直接改走 `texture_slot_show_after` 维持/回退 `neutral` 并入队重试。
+                    host.texture_slot_show_after(list, index, handle);
+                    return (true, None);
+                }
+                if let Some(mirrored) = host.mirror(index, handle, true) {
                     // Up to date by this draw: not the texture pass's to make.
-                    if crate::descriptor::host::is_texture_view(&view) {
+                    if crate::descriptor::host::is_texture_view(&mirrored) {
                         host.texture_slot_tabled(index, true);
                     } else {
                         host.slot_tabled(index);
@@ -7277,6 +7327,7 @@ impl State {
         let depth_before = TESTED_DEPTH.get();
         TESTED_DEPTH.set((depth_before.0, false));
         let mut acc = PopulateAcc { uavs_ok: true, ..PopulateAcc::default() };
+        let mut neutral_overrides: Few<(u32, [u32; 3]), 4> = Few::default();
 
         let run_fallback = |this: &mut Self,
                             k: u32,
@@ -7380,10 +7431,14 @@ impl State {
                         let out = this.readable_and_cache(list, kind, [0; 3], &view);
                         let hit = TESTED_DEPTH.get().1;
                         TESTED_DEPTH.set((depth_before.0, prev || hit));
+                        if !out.tex_safe {
+                            host.make_neutral_dynamic(index, &view, |res| this.keep_dynamic_resource(res));
+                            acc.has_unuploaded_tex = true;
+                        }
                         if hit && used_kind.is_some() {
                             acc.static_depth_hit = true;
                         }
-                        if used_kind == Some(ResourceType::Srv) && group.srv_mask.contains(k) {
+                        if out.tex_safe && used_kind == Some(ResourceType::Srv) && group.srv_mask.contains(k) {
                             if out.is_buffer {
                                 acc.buf_srv_ready_mask.set(k);
                             } else {
@@ -7731,76 +7786,94 @@ impl State {
                                         } else if let Some(target) = resolved.as_ref() {
                                             let prev = TESTED_DEPTH.get().1;
                                             TESTED_DEPTH.set((depth_before.0, false));
-                                            let _ = self.readable_resolved_use(list, kind, target);
+                                            let (_, tex_safe) = self.readable_resolved_use(list, kind, target);
                                             let hit = TESTED_DEPTH.get().1;
                                             TESTED_DEPTH.set((depth_before.0, prev || hit));
                                             if hit && used_kind.is_some() {
                                                 acc.static_depth_hit = true;
                                             }
-                                            let ep_after = if listed.is_buffer {
-                                                list.buf_epoch()
+                                            if tex_safe {
+                                                let ep_after = if listed.is_buffer {
+                                                    list.buf_epoch()
+                                                } else {
+                                                    list.write_epoch()
+                                                };
+                                                listed.ready = (recording_id, ep_after, want_depth, hit);
+                                                self.note_srv_readable(
+                                                    words,
+                                                    depth_before.0,
+                                                    ep_after,
+                                                    listed.is_buffer,
+                                                    listed.is_depth,
+                                                    hit,
+                                                );
+                                                Some(hit)
                                             } else {
-                                                list.write_epoch()
-                                            };
-                                            listed.ready = (recording_id, ep_after, want_depth, hit);
-                                            self.note_srv_readable(
-                                                words,
-                                                depth_before.0,
-                                                ep_after,
-                                                listed.is_buffer,
-                                                listed.is_depth,
-                                                hit,
-                                            );
-                                            Some(hit)
+                                                neutral_overrides.push((first + k, words));
+                                                acc.has_unuploaded_tex = true;
+                                                None
+                                            }
                                         } else if let Some(target) = v.upgrade_resolved_at(slot_idx, words) {
                                             let prev = TESTED_DEPTH.get().1;
                                             TESTED_DEPTH.set((depth_before.0, false));
-                                            let _ = self.readable_resolved_use(list, kind, &target);
+                                            let (_, tex_safe) = self.readable_resolved_use(list, kind, &target);
                                             let hit = TESTED_DEPTH.get().1;
                                             TESTED_DEPTH.set((depth_before.0, prev || hit));
                                             if hit && used_kind.is_some() {
                                                 acc.static_depth_hit = true;
                                             }
-                                            let ep_after = if listed.is_buffer {
-                                                list.buf_epoch()
+                                            if tex_safe {
+                                                let ep_after = if listed.is_buffer {
+                                                    list.buf_epoch()
+                                                } else {
+                                                    list.write_epoch()
+                                                };
+                                                listed.ready = (recording_id, ep_after, want_depth, hit);
+                                                self.note_srv_readable(
+                                                    words,
+                                                    depth_before.0,
+                                                    ep_after,
+                                                    listed.is_buffer,
+                                                    listed.is_depth,
+                                                    hit,
+                                                );
+                                                Some(hit)
                                             } else {
-                                                list.write_epoch()
-                                            };
-                                            listed.ready = (recording_id, ep_after, want_depth, hit);
-                                            self.note_srv_readable(
-                                                words,
-                                                depth_before.0,
-                                                ep_after,
-                                                listed.is_buffer,
-                                                listed.is_depth,
-                                                hit,
-                                            );
-                                            Some(hit)
+                                                neutral_overrides.push((first + k, words));
+                                                acc.has_unuploaded_tex = true;
+                                                None
+                                            }
                                         } else if let Some(view) = crate::descriptor::view_words(words) {
                                             let prev = TESTED_DEPTH.get().1;
                                             TESTED_DEPTH.set((depth_before.0, false));
-                                            let (is_buf, is_dep) = self.readable(list, kind, &view);
+                                            let (is_buf, is_dep, tex_safe) = self.readable(list, kind, &view);
                                             let hit = TESTED_DEPTH.get().1;
                                             TESTED_DEPTH.set((depth_before.0, prev || hit));
                                             if hit && used_kind.is_some() {
                                                 acc.static_depth_hit = true;
                                             }
-                                            let ep_after = if is_buf {
-                                                list.buf_epoch()
+                                            if tex_safe {
+                                                let ep_after = if is_buf {
+                                                    list.buf_epoch()
+                                                } else {
+                                                    list.write_epoch()
+                                                };
+                                                let wd = if is_dep { depth_before.0 } else { 0 };
+                                                listed.ready = (recording_id, ep_after, wd, hit);
+                                                self.note_srv_readable(
+                                                    words,
+                                                    depth_before.0,
+                                                    ep_after,
+                                                    is_buf,
+                                                    is_dep,
+                                                    hit,
+                                                );
+                                                Some(hit)
                                             } else {
-                                                list.write_epoch()
-                                            };
-                                            let wd = if is_dep { depth_before.0 } else { 0 };
-                                            listed.ready = (recording_id, ep_after, wd, hit);
-                                            self.note_srv_readable(
-                                                words,
-                                                depth_before.0,
-                                                ep_after,
-                                                is_buf,
-                                                is_dep,
-                                                hit,
-                                            );
-                                            Some(hit)
+                                                neutral_overrides.push((first + k, words));
+                                                acc.has_unuploaded_tex = true;
+                                                None
+                                            }
                                         } else {
                                             None
                                         };
@@ -7821,7 +7894,7 @@ impl State {
                                             }
                                         }
                                     } else if let Some(target) = resolved.as_ref() {
-                                        if let Some(act) = self.readable_resolved_use(list, kind, target) {
+                                        if let (Some(act), _) = self.readable_resolved_use(list, kind, target) {
                                             if kind == ResourceType::Uav {
                                                 if used_kind.is_some() {
                                                     acc.collected_uavs.push(act);
@@ -7927,6 +8000,13 @@ impl State {
         {
             let _p2_fl = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FLUSH);
             host.flush_copy_batch(&mut copy_batch);
+        }
+        // 对未完成首传且本次 `upload_from` 未能排入上传的动态纹理槽位，在批拷贝落槽后覆写安全 `neutral`，
+        // 绝不污染 `ListViews` 长期缓存，同时严防脏回收显存暴露给着色器。
+        for &(slot_index, words) in neutral_overrides.iter() {
+            host.make_neutral_dynamic_words(slot_index, words, |res| {
+                self.keep_dynamic_resource(res);
+            });
         }
         let table_depth = TESTED_DEPTH.get().1;
         TESTED_DEPTH.set((depth_before.0, depth_before.1 || table_depth));
@@ -8372,6 +8452,7 @@ impl State {
             if let Some((first, need_fill)) = lazy_fill_req {
                 let _p2_fhit = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FRESH_HIT);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_HIT);
+                let mut drop_fresh_entry = false;
                 if let Some((missing, promote_all)) = need_fill {
                     let title_first = heap.index(table).filter(|tf| tf + n <= host.count());
                     let cur_frame = crate::frame::current();
@@ -8400,6 +8481,9 @@ impl State {
                         tex_ep_before,
                         false,
                     );
+                    if fill_acc.has_unuploaded_tex {
+                        drop_fresh_entry = true;
+                    }
                     if let Some(known) = self.fresh_tables.get_mut(&key) {
                         known.populated_mask.or_assign(missing);
                         if promote_all {
@@ -8625,18 +8709,33 @@ impl State {
                                 if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                                     let prev = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((depth_before.0, false));
-                                    let (is_buf, is_dep) = self.readable(list, kind, &view);
+                                    let (is_buf, is_dep, tex_safe) = self.readable(list, kind, &view);
                                     let hit = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((depth_before.0, prev || hit));
-                                    let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
-                                    self.note_srv_readable(w, depth_before.0, ep_side, is_buf, is_dep, hit);
+                                    if tex_safe {
+                                        let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
+                                        self.note_srv_readable(w, depth_before.0, ep_side, is_buf, is_dep, hit);
+                                    } else {
+                                        host.make_neutral_dynamic(first + k, &view, |res| {
+                                            self.keep_dynamic_resource(res);
+                                        });
+                                        drop_fresh_entry = true;
+                                    }
                                 } else {
-                                    let _ = self.readable(list, kind, &view);
+                                    let (_, _, tex_safe) = self.readable(list, kind, &view);
+                                    if !tex_safe {
+                                        host.make_neutral_dynamic(first + k, &view, |res| {
+                                            self.keep_dynamic_resource(res);
+                                        });
+                                        drop_fresh_entry = true;
+                                    }
                                 }
                             }
                         }
                     }
-                    if fast_addr_key.is_none()
+                    if drop_fresh_entry {
+                        self.fresh_tables.remove(&key);
+                    } else if fast_addr_key.is_none()
                         && let Some(bs) = block_snap
                     {
                         self.record_fresh_addr(
@@ -8733,9 +8832,19 @@ impl State {
                         if let Some(view) = crate::descriptor::view_words(w) {
                             let prev = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, false));
-                            let (is_buf, is_dep) = self.readable(list, ResourceType::Srv, &view);
+                            let (is_buf, is_dep, tex_safe) = self.readable(list, ResourceType::Srv, &view);
                             let hit = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
+                            if !tex_safe {
+                                host.make_neutral_dynamic(first + k, &view, |res| {
+                                    self.keep_dynamic_resource(res);
+                                });
+                                drop_fresh_entry = true;
+                                if hit {
+                                    delta_depth_hit = true;
+                                }
+                                return;
+                            }
                             let buf_after = list.buf_epoch();
                             let tex_after = list.write_epoch();
                             let ep_side = if is_buf { buf_after } else { tex_after };
@@ -8835,18 +8944,33 @@ impl State {
                                 if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                                     let prev = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((depth_before.0, false));
-                                    let (is_buf, is_dep) = self.readable(list, kind, &view);
+                                    let (is_buf, is_dep, tex_safe) = self.readable(list, kind, &view);
                                     let hit = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((depth_before.0, prev || hit));
-                                    let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
-                                    self.note_srv_readable(w, depth_before.0, ep_side, is_buf, is_dep, hit);
+                                    if tex_safe {
+                                        let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
+                                        self.note_srv_readable(w, depth_before.0, ep_side, is_buf, is_dep, hit);
+                                    } else {
+                                        host.make_neutral_dynamic(first + k, &view, |res| {
+                                            self.keep_dynamic_resource(res);
+                                        });
+                                        drop_fresh_entry = true;
+                                    }
                                 } else {
-                                    let _ = self.readable(list, kind, &view);
+                                    let (_, _, tex_safe) = self.readable(list, kind, &view);
+                                    if !tex_safe {
+                                        host.make_neutral_dynamic(first + k, &view, |res| {
+                                            self.keep_dynamic_resource(res);
+                                        });
+                                        drop_fresh_entry = true;
+                                    }
                                 }
                             }
                         }
                     }
-                    if fast_addr_key.is_none()
+                    if drop_fresh_entry {
+                        self.fresh_tables.remove(&key);
+                    } else if fast_addr_key.is_none()
                         && let Some(bs) = block_snap
                     {
                         self.record_fresh_addr(
@@ -8916,36 +9040,44 @@ impl State {
                             }
                             let prev = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, false));
-                            let (is_buf, is_dep) = if let Some((_, b, d)) =
+                            let (is_buf, is_dep, tex_safe) = if let Some((_, b, d)) =
                                 self.replay_cached_static_entry(list, entry)
                             {
-                                (b, d)
+                                (b, d, true)
                             } else if let Some(view) = crate::descriptor::view_words(entry.words) {
                                 let out = self.readable_and_cache(list, entry.kind, entry.words, &view);
-                                if let Some(new_entry) = out.cached {
+                                if !out.tex_safe {
+                                    host.make_neutral_dynamic(first + k, &view, |res| {
+                                        self.keep_dynamic_resource(res);
+                                    });
+                                    drop_fresh_entry = true;
+                                    static_cache_valid = false;
+                                } else if let Some(new_entry) = out.cached {
                                     *entry = new_entry;
                                 } else {
                                     static_cache_valid = false;
                                 }
-                                (out.is_buffer, out.is_depth)
+                                (out.is_buffer, out.is_depth, out.tex_safe)
                             } else {
                                 static_cache_valid = false;
-                                (true, false)
+                                (true, false, true)
                             };
                             let hit = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
-                            let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
-                            self.note_srv_readable(entry.words, depth_before.0, ep_side, is_buf, is_dep, hit);
-                            if track_bit {
-                                if is_buf {
-                                    slow_buf_ready.set(k);
-                                } else {
-                                    if is_dep {
-                                        slow_has_depth_tex = true;
-                                    }
-                                    slow_tex_ready.set(k);
-                                    if hit {
-                                        slow_tex_depth.set(k);
+                            if tex_safe {
+                                let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
+                                self.note_srv_readable(entry.words, depth_before.0, ep_side, is_buf, is_dep, hit);
+                                if track_bit {
+                                    if is_buf {
+                                        slow_buf_ready.set(k);
+                                    } else {
+                                        if is_dep {
+                                            slow_has_depth_tex = true;
+                                        }
+                                        slow_tex_ready.set(k);
+                                        if hit {
+                                            slow_tex_depth.set(k);
+                                        }
                                     }
                                 }
                             }
@@ -9025,6 +9157,14 @@ impl State {
                                 let out = self.readable_and_cache(list, u.kind, w, &view);
                                 let hit = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((depth_before.0, prev || hit));
+                                if !out.tex_safe {
+                                    host.make_neutral_dynamic(first + k, &view, |res| {
+                                        self.keep_dynamic_resource(res);
+                                    });
+                                    drop_fresh_entry = true;
+                                    built_static_ok = false;
+                                    continue;
+                                }
                                 let ep_side = if out.is_buffer {
                                     list.buf_epoch()
                                 } else {
@@ -9075,18 +9215,27 @@ impl State {
                                 false
                             };
                             let out = self.readable_and_cache(list, u.kind, w, &view);
+                            if !out.tex_safe {
+                                host.make_neutral_dynamic(first + k, &view, |res| {
+                                    self.keep_dynamic_resource(res);
+                                });
+                                drop_fresh_entry = true;
+                                built_static_ok = false;
+                            }
                             if track_bit {
                                 let hit = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((depth_before.0, prev || hit));
-                                if out.is_buffer {
-                                    slow_buf_ready.set(k);
-                                } else {
-                                    if out.is_depth {
-                                        slow_has_depth_tex = true;
-                                    }
-                                    slow_tex_ready.set(k);
-                                    if hit {
-                                        slow_tex_depth.set(k);
+                                if out.tex_safe {
+                                    if out.is_buffer {
+                                        slow_buf_ready.set(k);
+                                    } else {
+                                        if out.is_depth {
+                                            slow_has_depth_tex = true;
+                                        }
+                                        slow_tex_ready.set(k);
+                                        if hit {
+                                            slow_tex_depth.set(k);
+                                        }
                                     }
                                 }
                             }
@@ -9138,66 +9287,83 @@ impl State {
                         if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                             let prev = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, false));
-                            let (is_buf, is_dep) = self.readable(list, kind, &view);
+                            let (is_buf, is_dep, tex_safe) = self.readable(list, kind, &view);
                             let hit = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((depth_before.0, prev || hit));
-                            let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
-                            self.note_srv_readable(w, depth_before.0, ep_side, is_buf, is_dep, hit);
+                            if tex_safe {
+                                let ep_side = if is_buf { list.buf_epoch() } else { list.write_epoch() };
+                                self.note_srv_readable(w, depth_before.0, ep_side, is_buf, is_dep, hit);
+                            } else {
+                                host.make_neutral_dynamic(first + k, &view, |res| {
+                                    self.keep_dynamic_resource(res);
+                                });
+                                drop_fresh_entry = true;
+                            }
                         } else {
-                            let _ = self.readable(list, kind, &view);
+                            let (_, _, tex_safe) = self.readable(list, kind, &view);
+                            if !tex_safe {
+                                host.make_neutral_dynamic(first + k, &view, |res| {
+                                    self.keep_dynamic_resource(res);
+                                });
+                                drop_fresh_entry = true;
+                            }
                         }
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                if ready_once() && let Some(known) = self.fresh_tables.get_mut(&key) {
-                    let buf_ep = list.buf_epoch();
-                    let tex_ep = list.write_epoch();
-                    known.commit_buf_srv(cur_buf_ep, buf_ep, false, slow_buf_ready);
-                    known.commit_tex_srv(
-                        cur_tex_ep,
-                        tex_ep,
-                        depth_before.0,
-                        false,
-                        slow_tex_ready,
-                        slow_tex_depth,
-                        slow_has_depth_tex,
-                    );
-                    if group.has_high_srv
-                        && fresh_table_can_commit_srv_mask(cur_buf_ep, buf_ep, false)
-                        && fresh_table_can_commit_srv_mask(cur_tex_ep, tex_ep, false)
+                if drop_fresh_entry {
+                    self.fresh_tables.remove(&key);
+                } else {
+                    if ready_once() && let Some(known) = self.fresh_tables.get_mut(&key) {
+                        let buf_ep = list.buf_epoch();
+                        let tex_ep = list.write_epoch();
+                        known.commit_buf_srv(cur_buf_ep, buf_ep, false, slow_buf_ready);
+                        known.commit_tex_srv(
+                            cur_tex_ep,
+                            tex_ep,
+                            depth_before.0,
+                            false,
+                            slow_tex_ready,
+                            slow_tex_depth,
+                            slow_has_depth_tex,
+                        );
+                        if group.has_high_srv
+                            && fresh_table_can_commit_srv_mask(cur_buf_ep, buf_ep, false)
+                            && fresh_table_can_commit_srv_mask(cur_tex_ep, tex_ep, false)
+                        {
+                            known.note_high_srv(buf_ep, tex_ep, reader, static_depth);
+                        }
+                        if uavs_ok && group.has_uav {
+                            let cold = known.cold_mut();
+                            cold.uav_plan = plan_slot;
+                            cold.uavs = Some(collected_uavs);
+                        }
+                        if static_cache_valid && let Some(cached) = cached_static {
+                            known.put_static_plan(plan_slot, cached);
+                        } else if built_static_ok
+                            && !built_static.is_empty()
+                            && built_static.len() == entries.iter().filter(|u| u.kind != ResourceType::Cbv).count()
+                        {
+                            known.put_static_plan(plan_slot, built_static);
+                        }
+                    }
+                    if fast_addr_key.is_none()
+                        && let Some(bs) = block_snap
                     {
-                        known.note_high_srv(buf_ep, tex_ep, reader, static_depth);
+                        self.record_fresh_addr(
+                            addr_state_gen,
+                            addr_rec_id,
+                            list.buf_epoch(),
+                            list.write_epoch(),
+                            self.direct_table_gen,
+                            heap_ptr,
+                            table,
+                            n,
+                            bs,
+                            key,
+                        );
                     }
-                    if uavs_ok && group.has_uav {
-                        let cold = known.cold_mut();
-                        cold.uav_plan = plan_slot;
-                        cold.uavs = Some(collected_uavs);
-                    }
-                    if static_cache_valid && let Some(cached) = cached_static {
-                        known.put_static_plan(plan_slot, cached);
-                    } else if built_static_ok
-                        && !built_static.is_empty()
-                        && built_static.len() == entries.iter().filter(|u| u.kind != ResourceType::Cbv).count()
-                    {
-                        known.put_static_plan(plan_slot, built_static);
-                    }
-                }
-                if fast_addr_key.is_none()
-                    && let Some(bs) = block_snap
-                {
-                    self.record_fresh_addr(
-                        addr_state_gen,
-                        addr_rec_id,
-                        list.buf_epoch(),
-                        list.write_epoch(),
-                        self.direct_table_gen,
-                        heap_ptr,
-                        table,
-                        n,
-                        bs,
-                        key,
-                    );
                 }
                 made.push((slot, first * 32));
                 continue;
@@ -9299,20 +9465,22 @@ impl State {
                     cold.uavs = Some(acc.collected_uavs);
                 }
             }
-            self.fresh_tables.insert(key, fresh_entry);
-            if let Some(bs) = block_snap {
-                self.record_fresh_addr(
-                    addr_state_gen,
-                    addr_rec_id,
-                    list.buf_epoch(),
-                    list.write_epoch(),
-                    self.direct_table_gen,
-                    heap_ptr,
-                    table,
-                    n,
-                    bs,
-                    key,
-                );
+            if !acc.has_unuploaded_tex {
+                self.fresh_tables.insert(key, fresh_entry);
+                if let Some(bs) = block_snap {
+                    self.record_fresh_addr(
+                        addr_state_gen,
+                        addr_rec_id,
+                        list.buf_epoch(),
+                        list.write_epoch(),
+                        self.direct_table_gen,
+                        heap_ptr,
+                        table,
+                        n,
+                        bs,
+                        key,
+                    );
+                }
             }
             made.push((slot, first * 32));
         }
@@ -9401,7 +9569,9 @@ impl State {
             ValidCachedTarget::Texture { resource, first_mip, unordered, is_depth } => {
                 let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
                 if !unordered && entry.kind == ResourceType::Srv {
-                    readable_texture_srv(list, resource, first_mip);
+                    if !readable_texture_srv(list, resource, first_mip) {
+                        return None;
+                    }
                     Some((None, false, is_depth))
                 } else if unordered && entry.kind == ResourceType::Uav {
                     replay_texture_uav(list, resource);
@@ -9414,45 +9584,48 @@ impl State {
     }
 
     /// 利用 `ListViews` Pass 1 单次升级后的瞬态目标执行读取/写入准备（零二次 `Weak::upgrade()`）。
+    /// 返回 `(uav_action, tex_safe)`：`tex_safe == false` 表示流式纹理尚未首传且本次未能排入有效上传。
     fn readable_resolved_use(
         &mut self,
         list: &HostList,
         kind: ResourceType,
         target: &crate::descriptor::host::ResolvedUse,
-    ) -> Option<UavAction> {
+    ) -> (Option<UavAction>, bool) {
         let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
         match target {
             crate::descriptor::host::ResolvedUse::Buffer { shadow, address, len } => {
                 self.refresh_shadow(list, shadow, *address, *len);
                 if kind == ResourceType::Uav {
                     replay_buffer_uav(list, shadow, *address, *len);
-                    return Some(UavAction::Buffer {
-                        shadow: std::sync::Arc::downgrade(shadow),
-                        address: *address,
-                        len: *len,
-                    });
+                    return (
+                        Some(UavAction::Buffer {
+                            shadow: std::sync::Arc::downgrade(shadow),
+                            address: *address,
+                            len: *len,
+                        }),
+                        true,
+                    );
                 }
-                None
+                (None, true)
             }
             crate::descriptor::host::ResolvedUse::Texture { resource, first_mip, unordered } => {
                 if !*unordered && kind == ResourceType::Srv {
-                    readable_texture_srv(list, *resource, *first_mip);
-                    None
+                    (None, readable_texture_srv(list, *resource, *first_mip))
                 } else if *unordered && kind == ResourceType::Uav {
                     replay_texture_uav(list, *resource);
-                    Some(UavAction::Texture(*resource))
+                    (Some(UavAction::Texture(*resource)), true)
                 } else {
-                    None
+                    (None, true)
                 }
             }
-            crate::descriptor::host::ResolvedUse::None => None,
+            crate::descriptor::host::ResolvedUse::None => (None, true),
         }
     }
 
-    /// 执行完整 `readable` 准备，返回 `(is_buffer, is_depth)`。
-    fn readable(&mut self, list: &HostList, kind: ResourceType, view: &View) -> (bool, bool) {
+    /// 执行完整 `readable` 准备，返回 `(is_buffer, is_depth, tex_safe)`。
+    fn readable(&mut self, list: &HostList, kind: ResourceType, view: &View) -> (bool, bool, bool) {
         let out = self.readable_and_cache(list, kind, [0; 3], view);
-        (out.is_buffer, out.is_depth)
+        (out.is_buffer, out.is_depth, out.tex_safe)
     }
 
     /// 执行完整 `readable` 准备，并顺带返回可供 `FreshTable` 复用的 [`CachedStaticEntry`] 及 `(is_buffer, is_depth)`。
@@ -9477,6 +9650,7 @@ impl State {
         let mut cached_target = None;
         let mut is_buffer = false;
         let mut is_depth = false;
+        let mut tex_safe = true;
         if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
             is_buffer = true;
             self.refresh_shadow(list, &shadow, address, len);
@@ -9505,8 +9679,8 @@ impl State {
                     _ => 0,
                 };
                 is_depth = crate::resource::is_depth(*resource as This);
-                readable_texture_srv(list, *resource, first);
-                if want_cache && cached_target.is_none() {
+                tex_safe = readable_texture_srv(list, *resource, first);
+                if tex_safe && want_cache && cached_target.is_none() {
                     let mip_deferred = placed.is_some()
                         && crate::resource::made_copy(*resource as This).is_some_and(|c| c.base > first);
                     if !mip_deferred {
@@ -9544,6 +9718,7 @@ impl State {
             cached,
             is_buffer,
             is_depth,
+            tex_safe,
         }
     }
 
@@ -10386,6 +10561,7 @@ struct PopulateAcc {
     tex_srv_ready_mask: SlotMask,
     tex_srv_depth_mask: SlotMask,
     selected_uav_ran: bool,
+    has_unuploaded_tex: bool,
 }
 
 struct ReadableOutcome {
@@ -10393,6 +10569,7 @@ struct ReadableOutcome {
     cached: Option<CachedStaticEntry>,
     is_buffer: bool,
     is_depth: bool,
+    tex_safe: bool,
 }
 
 /// `FreshTable` 中预解析的静态 UAV 重放动作（命中时仅重放 UAV，跳过全部静态 SRV）。
@@ -10900,8 +11077,9 @@ fn replay_buffer_uav(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Sha
 }
 
 /// 执行纹理 SRV 读取准备（别名拷贝、`upload_from_with`、`twin_use_with` 与状态切换）。
+/// 返回 `true` 表示目标纹理对本列表着色器可读且绝非未初始化回收显存；返回 `false` 表示从未首传且本次未能排入有效上传。
 #[inline]
-fn readable_texture_srv(list: &HostList, resource: usize, first_mip: u32) {
+fn readable_texture_srv(list: &HostList, resource: usize, first_mip: u32) -> bool {
     let this = resource as This;
     let aliased = crate::resource::alias_of(this)
         .is_some_and(|source| crate::texture::alias(list, this, source));
@@ -10910,11 +11088,13 @@ fn readable_texture_srv(list: &HostList, resource: usize, first_mip: u32) {
         if tested != 0 && tested == resource {
             TESTED_DEPTH.set((tested, true));
         }
-        return;
+        return true;
     };
-    if !aliased && copy.flags() & 0x7 == 0 {
-        crate::texture::upload_from_with(list, this, &copy, first_mip);
-    }
+    let tex_safe = if !aliased && copy.flags() & 0x7 == 0 {
+        crate::texture::upload_from_with(list, this, &copy, first_mip)
+    } else {
+        true
+    };
     list.twin_use_with(&copy, twin.as_ref(), false, false);
     let (tested, _) = TESTED_DEPTH.get();
     let state = if tested != 0 && tested == resource {
@@ -10936,6 +11116,7 @@ fn readable_texture_srv(list: &HostList, resource: usize, first_mip: u32) {
         }
     }
     crate::list::ensure_state_with(list, copy, state);
+    tex_safe
 }
 
 #[inline]
@@ -11198,12 +11379,13 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        AHEAD_DEFER_FP_FRESH_THRESHOLD, BAKE_TEXTURE_STAGE_MS, CleanPassOutcome,
-        CleanTexturePassTracker, DEFAULT_TEXTURE_STAGE_MS, DEFERRED_RECHECK_FINGERPRINT,
-        EARLY_CATCHUP_FRESH_THRESHOLD, HeapTextureBudgetInput, HeapTexturePassCache,
-        LOW_FPS_FRAME_MS_THRESHOLD, LOW_FPS_TEXTURE_STAGE_MS, TEXTURE_CATCHUP_THRESHOLD,
-        heap_texture_pass_budget, next_recheck_after_unchanged, next_texture_recheck,
-        recheck_schedule_plan, should_defer_ahead_fingerprint, staging_budget_per_frame,
+        AHEAD_DEFER_FP_FRESH_THRESHOLD, BACKLOG_TEXTURE_STAGE_MS, BAKE_TEXTURE_STAGE_MS,
+        CleanPassOutcome, CleanTexturePassTracker, DEFAULT_TEXTURE_STAGE_MS,
+        DEFERRED_RECHECK_FINGERPRINT, EARLY_CATCHUP_FRESH_THRESHOLD, HeapTextureBudgetInput,
+        HeapTexturePassCache, LOW_FPS_FRAME_MS_THRESHOLD, LOW_FPS_TEXTURE_STAGE_MS,
+        NON_BAKE_BACKLOG_DUE_THRESHOLD, TEXTURE_CATCHUP_THRESHOLD, heap_texture_pass_budget,
+        next_recheck_after_unchanged, next_texture_recheck, recheck_schedule_plan,
+        should_defer_ahead_fingerprint, staging_budget_per_frame,
     };
 
     #[test]
@@ -11586,7 +11768,7 @@ mod tests {
         const MIB: u64 = 1 << 20;
         let per_frame = 256 * MIB;
 
-        // 1. 非烘焙默认态：同步时间预算收敛至 5 ms，彻底斩断 32 ms 负反馈。
+        // 1. 非烘焙默认态（无积压）：同步上传时间预算为 16 ms + 1× 字节，彻底斩断 32 ms 慢帧负反馈。
         let normal = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: None,
@@ -11601,14 +11783,31 @@ mod tests {
             remaining_ms: None,
         });
         assert_eq!(normal, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame));
-        assert_eq!(normal.0, Duration::from_millis(5));
+        assert_eq!(normal.0, Duration::from_millis(16));
 
-        // 2. 非烘焙高积压态：既不放大时间也不放大 3× 字节，剩余到期纹理交由 `texture::ahead` 后台推进。
-        let non_bake_catchup = heap_texture_pass_budget(HeapTextureBudgetInput {
+        // 1b. 非烘焙慢帧（>= 60 ms）但无真实积压：绝不反向抬升，仍守 16 ms + 1× 字节。
+        let slow_no_backlog = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: None,
             catchup: true,
-            on_time: TEXTURE_CATCHUP_THRESHOLD,
+            on_time: NON_BAKE_BACKLOG_DUE_THRESHOLD - 1,
+            fresh_due: EARLY_CATCHUP_FRESH_THRESHOLD - 1,
+            frame_time_ms: LOW_FPS_FRAME_MS_THRESHOLD,
+            limited_host_ram: false,
+            baking: false,
+            pass_budget: None,
+            spent_bytes: 0,
+            remaining_ms: None,
+        });
+        assert_eq!(slow_no_backlog, (Duration::from_millis(LOW_FPS_TEXTURE_STAGE_MS), per_frame));
+        assert_eq!(slow_no_backlog.0, Duration::from_millis(16));
+
+        // 2. 非烘焙真实积压态（fresh_due >= 256 或 on_time >= 2048）：温和放宽至 22 ms + 2× 字节快速排空积压。
+        let non_bake_due_backlog = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: None,
+            catchup: true,
+            on_time: NON_BAKE_BACKLOG_DUE_THRESHOLD,
             fresh_due: 0,
             frame_time_ms: 16,
             limited_host_ram: false,
@@ -11618,12 +11817,30 @@ mod tests {
             remaining_ms: None,
         });
         assert_eq!(
-            non_bake_catchup,
-            (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame)
+            non_bake_due_backlog,
+            (Duration::from_millis(BACKLOG_TEXTURE_STAGE_MS), per_frame * 2)
         );
-        assert_eq!(non_bake_catchup.0, Duration::from_millis(5));
+        assert_eq!(non_bake_due_backlog.0, Duration::from_millis(22));
 
-        // catchup 显式关闭时同样恒定 5 ms + 1× 字节。
+        let non_bake_fresh_backlog = heap_texture_pass_budget(HeapTextureBudgetInput {
+            per_frame_bytes: per_frame,
+            explicit_span_ms: None,
+            catchup: true,
+            on_time: 600,
+            fresh_due: EARLY_CATCHUP_FRESH_THRESHOLD,
+            frame_time_ms: 120,
+            limited_host_ram: false,
+            baking: false,
+            pass_budget: None,
+            spent_bytes: 0,
+            remaining_ms: None,
+        });
+        assert_eq!(
+            non_bake_fresh_backlog,
+            (Duration::from_millis(BACKLOG_TEXTURE_STAGE_MS), per_frame * 2)
+        );
+
+        // catchup 显式关闭时同样恒定 16 ms + 1× 字节。
         let catchup_off = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: None,
@@ -11639,7 +11856,7 @@ mod tests {
         });
         assert_eq!(catchup_off, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame));
 
-        // 3. 显式 VICTORY_TEXTURE_STAGE_MS 覆盖语义：非烘焙态原样尊重且字节不放大 3×。
+        // 3. 显式 VICTORY_TEXTURE_STAGE_MS 覆盖语义：非烘焙态原样尊重时间覆盖（无积压 1×，真实积压 2× 字节）。
         for explicit in [0u64, 16, 40, 120] {
             let plain = heap_texture_pass_budget(HeapTextureBudgetInput {
                 per_frame_bytes: per_frame,
@@ -11660,7 +11877,7 @@ mod tests {
                 per_frame_bytes: per_frame,
                 explicit_span_ms: Some(explicit),
                 catchup: true,
-                on_time: 2048,
+                on_time: NON_BAKE_BACKLOG_DUE_THRESHOLD,
                 fresh_due: 0,
                 frame_time_ms: 16,
                 limited_host_ram: false,
@@ -11669,7 +11886,7 @@ mod tests {
                 spent_bytes: 0,
                 remaining_ms: None,
             });
-            assert_eq!(burst, (Duration::from_millis(explicit), per_frame));
+            assert_eq!(burst, (Duration::from_millis(explicit), per_frame * 2));
         }
 
         // 4. 烘焙态（baking == true）：完整保留原有 250 ms / catchup 750 ms 与 3× 字节高吞吐语义，零损伤角色面部烘焙。
@@ -11721,7 +11938,7 @@ mod tests {
         });
         assert_eq!(bake_explicit, (Duration::from_millis(300), per_frame * 3));
 
-        // 5. early_textures 显式 pass_budget：烘焙与非烘焙均原样尊重（不再反向抬升至 24/32 ms 或 3× 字节）。
+        // 5. early_textures 显式 pass_budget：烘焙原样保留；非烘焙常规帧尊重 12 ms / 64 MiB，真实积压温和放宽至 22 ms / 2×。
         let early_bake = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: Some(16),
@@ -11737,23 +11954,23 @@ mod tests {
         });
         assert_eq!(early_bake, (Duration::from_millis(1500), (2 << 30) + 32 * MIB));
 
-        let early_first = heap_texture_pass_budget(HeapTextureBudgetInput {
+        let early_normal = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: Some(100),
             catchup: true,
-            on_time: 4096,
+            on_time: 1024,
             fresh_due: 0,
-            frame_time_ms: 16,
+            frame_time_ms: 100,
             limited_host_ram: false,
             baking: false,
-            pass_budget: Some((5, 64 * MIB, false)),
+            pass_budget: Some((12, 64 * MIB, false)),
             spent_bytes: 10 * MIB,
             remaining_ms: None,
         });
-        assert_eq!(early_first, (Duration::from_millis(5), 74 * MIB));
+        assert_eq!(early_normal, (Duration::from_millis(12), 74 * MIB));
 
-        // 5b. 即使 fresh >= 256 且帧耗 >= 60 ms，非烘焙也不再反向抬升至 24/32 ms 或 3× 字节。
-        let early_surge_low_fps = heap_texture_pass_budget(HeapTextureBudgetInput {
+        // 5b. 真实 fresh_due >= 256 积压下，early_textures 温和放宽至 22 ms / 2× 字节（绝不涨至 32 ms / 3×）。
+        let early_surge = heap_texture_pass_budget(HeapTextureBudgetInput {
             per_frame_bytes: per_frame,
             explicit_span_ms: None,
             catchup: true,
@@ -11762,26 +11979,11 @@ mod tests {
             frame_time_ms: LOW_FPS_FRAME_MS_THRESHOLD,
             limited_host_ram: false,
             baking: false,
-            pass_budget: Some((5, 64 * MIB, false)),
+            pass_budget: Some((12, 64 * MIB, false)),
             spent_bytes: 0,
             remaining_ms: None,
         });
-        assert_eq!(early_surge_low_fps, (Duration::from_millis(LOW_FPS_TEXTURE_STAGE_MS), 64 * MIB));
-
-        let non_bake_low_fps = heap_texture_pass_budget(HeapTextureBudgetInput {
-            per_frame_bytes: per_frame,
-            explicit_span_ms: None,
-            catchup: true,
-            on_time: 600,
-            fresh_due: EARLY_CATCHUP_FRESH_THRESHOLD,
-            frame_time_ms: 120,
-            limited_host_ram: false,
-            baking: false,
-            pass_budget: None,
-            spent_bytes: 0,
-            remaining_ms: None,
-        });
-        assert_eq!(non_bake_low_fps, (Duration::from_millis(DEFAULT_TEXTURE_STAGE_MS), per_frame));
+        assert_eq!(early_surge, (Duration::from_millis(BACKLOG_TEXTURE_STAGE_MS), per_frame * 2));
 
         // 5c. 续跑通道 `remaining_ms` 严格钳位 `heap_buffers` 耗时，防止超额。
         let continued = heap_texture_pass_budget(HeapTextureBudgetInput {
@@ -11797,7 +11999,7 @@ mod tests {
             spent_bytes: 32 * MIB,
             remaining_ms: Some(3),
         });
-        assert_eq!(continued, (Duration::from_millis(3), per_frame));
+        assert_eq!(continued, (Duration::from_millis(3), per_frame * 2));
 
         // 6. 极端大值使用饱和乘法不溢出。
         let saturated = heap_texture_pass_budget(HeapTextureBudgetInput {

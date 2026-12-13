@@ -622,14 +622,14 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
-            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS))
+            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, HostTexture::UPLOAD_READY))
         })
     } else {
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
+        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, HostTexture::UPLOAD_READY)),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
         plane,
@@ -1239,6 +1239,11 @@ pub(crate) struct HostTexture {
     pub(crate) card: crate::texture::CardState,
     /// 从纹理池（64 MiB 大池或 16 MiB 小池）分配时的编码块号（[`crate::pool::encode_pool_block`]），独立提交为 `None`。
     pool_block: Option<u32>,
+    /// 确定性首传完成状态（替代 `pool::fresh` 1000 ms 墙钟猜期）：
+    /// `UPLOAD_READY (0)` 表示立即可用（RTV/DSV/UAV/孪生/GPU 已写/`ahead` 拷贝围栏已落地）；
+    /// `UPLOAD_PENDING (u64::MAX)` 表示尚未完成首次有效像素填充；
+    /// `1..u64::MAX` 表示已在直连队列提交号 `sub` 录制首传，待 `submissions().1 >= sub` 后对外可见。
+    uploaded_at: std::sync::atomic::AtomicU64,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2042,9 +2047,18 @@ fn hosted_outcome(this: This, make: bool) -> HostedOutcome {
                 );
             }
             let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+            let filled = fills(&r.desc);
+            let cpu_uploadable =
+                texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
+            let uploaded_at = initial_upload_state(
+                filled,
+                r.desc.sample_count,
+                cpu_uploadable,
+                r.host.host_written.load(std::sync::atomic::Ordering::Acquire),
+            );
             let mut host = match tiled {
-                Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-                None => HostTexture::new(texture, state),
+                Some(tiled) => HostTexture::new_tiled(texture, state, tiled, uploaded_at),
+                None => HostTexture::new(texture, state, uploaded_at),
             };
             host.base = base;
             host.pool_block = pool_block;
@@ -2055,7 +2069,7 @@ fn hosted_outcome(this: This, make: bool) -> HostedOutcome {
                 HELD[1].fetch_add(host.bytes, Relaxed);
                 HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
             }
-            host.filled = fills(&r.desc);
+            host.filled = filled;
             if host.filled {
                 KINDS[0].fetch_add(1, Relaxed);
                 KINDS[1].fetch_add(host.bytes, Relaxed);
@@ -4050,13 +4064,113 @@ pub(crate) fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12R
     }
 }
 
+/// 计算新建宿主纹理的首传就绪初始状态：
+/// - RTV/DSV/UAV（`!filled`）、MSAA、不支持 CPU 解平铺布局/XOR，或已由 GPU 写入（`host_written`）
+///   创建即就绪（`UPLOAD_READY`），绝不误拦渲染/计算/拷贝目标；
+/// - 其余可由 CPU 上传的客体流式纹理初始为未上传（`UPLOAD_PENDING`），须完成首次有效像素填充后才放行。
+#[cfg(windows)]
+#[inline]
+pub(crate) const fn initial_upload_state(
+    filled: bool,
+    sample_count: u32,
+    cpu_uploadable_layout: bool,
+    host_written: bool,
+) -> u64 {
+    if !filled || sample_count > 1 || !cpu_uploadable_layout || host_written {
+        HostTexture::UPLOAD_READY
+    } else {
+        HostTexture::UPLOAD_PENDING
+    }
+}
+
+/// 根据 `uploaded_at` 与已完成直连提交号 `finished_submission` 判定纹理首传是否已在 GPU 落地可见。
+#[cfg(windows)]
+#[inline]
+pub(crate) const fn upload_state_gpu_ready(uploaded_at: u64, finished_submission: u64) -> bool {
+    uploaded_at != HostTexture::UPLOAD_PENDING && finished_submission >= uploaded_at
+}
+
+/// 零分配只读判定：若为 `this` 构造宿主副本，其是否必须先完成 CPU 首传方可放行至 SRV
+///（与 `hosted_outcome` 中的 `initial_upload_state` 保持 100% 同口径）。
+#[cfg(windows)]
+pub(crate) fn needs_initial_upload(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    let filled = fills(&r.desc);
+    let cpu_uploadable =
+        texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
+    initial_upload_state(
+        filled,
+        r.desc.sample_count,
+        cpu_uploadable,
+        r.host.host_written.load(std::sync::atomic::Ordering::Acquire),
+    ) == HostTexture::UPLOAD_PENDING
+}
+
+/// 只读判定标题纹理 `this` 当前是否已在 GPU 侧完成首传可见（绝不触发新的宿主副本分配）：
+/// - 已有活跃 `HostTexture` 时直接查 `copy.is_uploaded_on_gpu()`；
+/// - 尚无或已被淘汰（`made_copy == None`）时按 `needs_initial_upload(this)` 判定，
+///   严防 `texture_slots_flip` 在副本被淘汰后绕过首传守卫并由 `make()` 现分配脏显存块。
+#[cfg(windows)]
+pub(crate) fn is_texture_uploaded_on_gpu(this: This) -> bool {
+    if this.is_null() {
+        return true;
+    }
+    match made_copy(this) {
+        Some(copy) => copy.is_uploaded_on_gpu(),
+        None => !needs_initial_upload(this),
+    }
+}
+
 #[cfg(windows)]
 impl HostTexture {
+    pub(crate) const UPLOAD_READY: u64 = 0;
+    pub(crate) const UPLOAD_PENDING: u64 = u64::MAX;
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
 
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+    /// 该宿主副本是否已完成首传/GPU 写入并已在 GPU 侧落地可见（可安全直接绑定至共享标题堆 SRV）。
+    #[inline]
+    pub(crate) fn is_uploaded_on_gpu(&self) -> bool {
+        let at = self.uploaded_at.load(std::sync::atomic::Ordering::Acquire);
+        if at == Self::UPLOAD_READY {
+            return true;
+        }
+        if at == Self::UPLOAD_PENDING {
+            return false;
+        }
+        upload_state_gpu_ready(at, crate::host::submissions().1)
+    }
+
+    /// 该宿主副本是否尚未录制或完成首次有效像素填充（即使等待超过 1000 ms 仍保持 `true`）。
+    #[inline]
+    pub(crate) fn is_never_uploaded(&self) -> bool {
+        self.uploaded_at.load(std::sync::atomic::Ordering::Acquire) == Self::UPLOAD_PENDING
+    }
+
+    /// 标记首次像素填充已在 GPU 侧彻底落地（`ahead` 拷贝队列围栏完成、GPU 目标直写等）。
+    #[inline]
+    pub(crate) fn mark_uploaded_ready(&self) {
+        self.uploaded_at
+            .store(Self::UPLOAD_READY, std::sync::atomic::Ordering::Release);
+    }
+
+    /// 标记首次像素填充已在直连队列提交号 `sub` 录制，待该提交落地后对所有列表可见（单调收缩，绝不倒退）。
+    #[inline]
+    pub(crate) fn mark_uploaded_in_submission(&self, sub: u64) {
+        self.uploaded_at
+            .fetch_min(sub, std::sync::atomic::Ordering::Release);
+    }
+
+    fn new(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+        uploaded_at: u64,
+    ) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
@@ -4079,6 +4193,7 @@ impl HostTexture {
             flags,
             card: crate::texture::CardState::default(),
             pool_block: None,
+            uploaded_at: std::sync::atomic::AtomicU64::new(uploaded_at),
         }
     }
 
@@ -4088,6 +4203,7 @@ impl HostTexture {
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
         tiled: crate::tiles::Tiled,
+        uploaded_at: u64,
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
@@ -4108,6 +4224,7 @@ impl HostTexture {
             flags,
             card: crate::texture::CardState::default(),
             pool_block: None,
+            uploaded_at: std::sync::atomic::AtomicU64::new(uploaded_at),
         }
     }
 }
@@ -4148,19 +4265,20 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
 /// 显式区分已就绪资源、显存高压暂缓（`Deferred`，必须重试而不得标记完成丢弃）与真正无资源（`None`）。
 #[cfg(windows)]
 pub(crate) enum HostResourceOutcome {
-    Made(windows::Win32::Graphics::Direct3D12::ID3D12Resource),
+    Made(std::sync::Arc<HostTexture>),
     Deferred,
     None,
 }
 
-/// 完整结果版本的 [`host_resource`]，供上层在显存高压缺连续空洞时安全暂挂重试而非静默丢槽。
+/// 完整结果版本的 [`host_copy`]，供上层在显存高压缺连续空洞时安全暂挂重试而非静默丢槽，
+/// 同时免二次 `r.host.made` 加锁即可直接读取 [`HostTexture`] 首传状态。
 #[cfg(windows)]
 pub(crate) fn host_resource_outcome(this: This) -> HostResourceOutcome {
     if this.is_null() {
         return HostResourceOutcome::None;
     }
     match hosted_outcome(this, true) {
-        HostedOutcome::Made((host, _)) => HostResourceOutcome::Made(host.texture.clone()),
+        HostedOutcome::Made((host, _)) => HostResourceOutcome::Made(host),
         HostedOutcome::Deferred => HostResourceOutcome::Deferred,
         HostedOutcome::None => HostResourceOutcome::None,
     }
@@ -4511,15 +4629,20 @@ pub(crate) fn host_written_flag(this: This) -> bool {
 }
 
 /// 标记标题资源已被宿主 GPU copy/resolve 写入；返回本次是否为首次置位。
+/// 若已存在活跃宿主副本，同时标记首传就绪以免被流式纹理守卫误拦。
 #[cfg(windows)]
 pub(crate) fn mark_host_written(this: This) -> bool {
     if this.is_null() {
         return false;
     }
-    !resource(this)
+    let first = !resource(this)
         .host
         .host_written
-        .swap(true, std::sync::atomic::Ordering::AcqRel)
+        .swap(true, std::sync::atomic::Ordering::AcqRel);
+    if let Some(copy) = made_copy(this) {
+        copy.mark_uploaded_ready();
+    }
+    first
 }
 
 /// A texture's console memory and description; `None` for buffers.
@@ -8265,5 +8388,70 @@ float4 lit() : SV_Target { return 1.0; }
 
         PINNED_SMALL_BLOCK_UNTIL_MS[SLOT_PINNED].store(0, std::sync::atomic::Ordering::Relaxed);
         PINNED_SMALL_BLOCK_UNTIL_MS[SLOT_EMPTYABLE].store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_texture_upload_state_is_deterministic_and_never_blocks_gpu_targets() {
+        // 1. RTV / DSV / UAV（`!filled`）、MSAA、不可 CPU 解平铺/XOR、以及已由 GPU 写入的目标均创建即就绪。
+        assert_eq!(initial_upload_state(false, 1, true, false), HostTexture::UPLOAD_READY);
+        assert_eq!(initial_upload_state(true, 4, true, false), HostTexture::UPLOAD_READY);
+        assert_eq!(initial_upload_state(true, 1, false, false), HostTexture::UPLOAD_READY);
+        assert_eq!(initial_upload_state(true, 1, true, true), HostTexture::UPLOAD_READY);
+        // 常规可上传客体流式纹理初始严格为 `UPLOAD_PENDING`。
+        assert_eq!(initial_upload_state(true, 1, true, false), HostTexture::UPLOAD_PENDING);
+
+        // 2. 确定性提交号就绪判定：未上传状态永不因墙钟或提交号推进而误放行。
+        assert!(!upload_state_gpu_ready(HostTexture::UPLOAD_PENDING, 0));
+        assert!(!upload_state_gpu_ready(HostTexture::UPLOAD_PENDING, u64::MAX));
+        assert!(upload_state_gpu_ready(HostTexture::UPLOAD_READY, 0));
+        assert!(!upload_state_gpu_ready(10, 9));
+        assert!(upload_state_gpu_ready(10, 10));
+        assert!(upload_state_gpu_ready(10, 100));
+
+        // 3. 实机 D3D12 宿主副本验证：新建流式纹理即使无墙钟超时也保持未上传；首传后立即放行；
+        //    RTV/UAV 目标纹理创建即就绪；`mark_host_written` 立即放行 GPU 拷贝目标。
+        let Some(_host) = crate::host::host() else { return };
+        let stream_desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let stream_bytes = placed_bytes(&stream_desc).unwrap() as usize;
+        let stream_buf = Box::leak(vec![0x33u8; stream_bytes].into_boxed_slice());
+        let stream_tex = texture_at(stream_buf.as_ptr() as u64, &stream_desc).unwrap();
+        // 尚未创建宿主副本（`made_copy == None`）时，只读判定必须识别流式纹理仍未完成首传且不触发分配。
+        assert!(made_copy(stream_tex).is_none());
+        assert!(needs_initial_upload(stream_tex));
+        assert!(!is_texture_uploaded_on_gpu(stream_tex));
+        assert!(made_copy(stream_tex).is_none());
+        let stream_copy = host_copy(stream_tex).unwrap();
+        assert!(stream_copy.is_never_uploaded());
+        assert!(!stream_copy.is_uploaded_on_gpu());
+        // 模拟提交号尚未落地时不可直绑标题堆，落地后立即放行。
+        let future_sub = crate::host::submissions().1.saturating_add(50);
+        stream_copy.mark_uploaded_in_submission(future_sub);
+        assert!(!stream_copy.is_never_uploaded());
+        assert!(!stream_copy.is_uploaded_on_gpu());
+        stream_copy.mark_uploaded_ready();
+        assert!(stream_copy.is_uploaded_on_gpu());
+
+        // GPU 拷贝目标经 `mark_host_written` 立即就绪。
+        let copy_dst_buf = Box::leak(vec![0u8; stream_bytes].into_boxed_slice());
+        let copy_dst = texture_at(copy_dst_buf.as_ptr() as u64, &stream_desc).unwrap();
+        let copy_dst_host = host_copy(copy_dst).unwrap();
+        assert!(copy_dst_host.is_never_uploaded());
+        assert!(mark_host_written(copy_dst));
+        assert!(!copy_dst_host.is_never_uploaded());
+        assert!(copy_dst_host.is_uploaded_on_gpu());
+
+        // RTV / DSV / UAV（flags bit 0..2）创建即就绪，绝不被误拦。
+        for flags in [1u32, 2u32, 4u32] {
+            let mut rt_desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0, flags, 0];
+            if flags == 2 {
+                rt_desc[8] = 40; // DXGI_FORMAT_D32_FLOAT
+            }
+            let rt_buf = Box::leak(vec![0u8; 64 * 64 * 4].into_boxed_slice());
+            let rt_tex = texture_at(rt_buf.as_ptr() as u64, &rt_desc).unwrap();
+            let rt_copy = host_copy(rt_tex).unwrap();
+            assert!(!rt_copy.is_never_uploaded(), "flags={flags} 目标纹理创建即就绪");
+            assert!(rt_copy.is_uploaded_on_gpu(), "flags={flags} 目标纹理绝不被首传守卫拦截");
+        }
     }
 }

@@ -6,7 +6,7 @@
 //! its texture only after its upload ([`crate::descriptor::host::show_after`])
 //! was black or grey in that frame, and in the next.
 //!
-//! Only a texture that no list has used is taken: made in the last second,
+//! Only a texture that no list has used is taken: never uploaded yet,
 //! in the common state, and never asked for an upload before
 //! ([`crate::resource::HostTexture::ahead`]). It stays in the common state
 //! (a copy queue's copies leave it there), from which the card's shaders read
@@ -172,7 +172,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.grown.load(Relaxed)
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || !crate::pool::fresh(&copy.texture)
+        || !copy.is_never_uploaded()
         || super::host_wrote(resource as usize)
         || crate::resource::alias_of(resource).is_some()
     {
@@ -409,6 +409,8 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
                     staging.note_held();
                 }
             }
+            // 拷贝队列围栏等待（`SetEventOnCompletion`）已确认落地，此刻方标记首传就绪。
+            job.copy.mark_uploaded_ready();
             job.copy.ahead.store(DONE, Release);
         } else {
             job.copy.ahead.store(LISTED, Release);
@@ -497,9 +499,8 @@ mod tests {
     fn a_placed_texture_is_filled_ahead_of_the_lists() {
         let Some(host) = crate::host::host() else { return };
         let Some((texture, copy, at, whole)) = placed_texture() else { return };
-        if !crate::pool::fresh(&copy.texture) {
-            return;
-        }
+        assert!(copy.is_never_uploaded());
+        assert!(!copy.is_uploaded_on_gpu());
         assert!(!there(texture));
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
         let (told, heard) = std::sync::mpsc::channel();
@@ -512,6 +513,7 @@ mod tests {
         let wait = std::time::Duration::from_secs(20);
         assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok(1), Ok(2)));
         assert!(there(texture) && claim(texture, 0, u64::MAX).is_none());
+        assert!(copy.is_uploaded_on_gpu() && !copy.is_never_uploaded());
         // Level 0 as the card has it, and as the layout says.
         let layout = crate::resource::texture_memory(texture)
             .and_then(|(_, d)| crate::resource::texture_layout(&d).map(|t| t.planes[0].layout.clone()))
@@ -588,9 +590,7 @@ mod tests {
     fn failed_copy_leaves_texture_unuploaded_and_skips_callbacks() {
         use std::sync::atomic::AtomicBool;
         let Some((texture, copy, _, _)) = placed_texture() else { return };
-        if !crate::pool::fresh(&copy.texture) {
-            return;
-        }
+        assert!(copy.is_never_uploaded());
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
         let ran = Arc::new(AtomicBool::new(false));
         let failed_cb = Arc::new(AtomicBool::new(false));
@@ -608,6 +608,8 @@ mod tests {
         assert!(failed_cb.load(Relaxed));
         assert!(failed_late.load(Relaxed));
         assert!(!there(texture));
+        assert!(copy.is_never_uploaded());
+        assert!(!copy.is_uploaded_on_gpu());
         assert_eq!(copy.ahead.load(Acquire), LISTED);
         assert!(!job.staging.uploaded.load(Acquire));
         assert!(job.staging.dirty.load(Acquire));
@@ -618,9 +620,7 @@ mod tests {
     #[test]
     fn stale_finish_does_not_clear_dirty_after_draw_list_refresh() {
         let Some((texture, copy, _, _)) = placed_texture() else { return };
-        if !crate::pool::fresh(&copy.texture) {
-            return;
-        }
+        assert!(copy.is_never_uploaded());
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
         // Simulate a draw list taking ownership and marking the staging buffer
         // for refresh after `listed` timed out while the early upload was in flight.
